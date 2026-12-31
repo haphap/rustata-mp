@@ -398,7 +398,10 @@ pub fn alloc_elements<T>(rows: usize, cols: usize) -> MataResult<Vec<T>> {
         }
     }
     let mut data = Vec::new();
-    if data.try_reserve_exact(len).is_err() {
+    let padded = len.saturating_add(crate::cells::padding::<T>(len));
+    if data.try_reserve_exact(padded).is_err()
+        && (padded == len || data.try_reserve_exact(len).is_err())
+    {
         if crate::scratch_pool::evict_thread_scratch_pools() {
             data.try_reserve_exact(len)
                 .map_err(|_| alloc_error(rows, cols))?;
@@ -576,7 +579,7 @@ impl MissingState {
 #[derive(Debug)]
 struct DenseBuf<T> {
     missing: AtomicU8,
-    data: Vec<T>,
+    data: crate::cells::Cells<T>,
 }
 
 impl<T> DenseBuf<T> {
@@ -584,7 +587,7 @@ impl<T> DenseBuf<T> {
     fn new_unknown(data: Vec<T>) -> Self {
         Self {
             missing: AtomicU8::new(MissingState::Unknown as u8),
-            data,
+            data: crate::cells::Cells::new(data),
         }
     }
 
@@ -592,7 +595,7 @@ impl<T> DenseBuf<T> {
     fn new_with_state(data: Vec<T>, state: MissingState) -> Self {
         Self {
             missing: AtomicU8::new(state as u8),
-            data,
+            data: crate::cells::Cells::new(data),
         }
     }
 
@@ -617,7 +620,7 @@ impl<T: Clone> Clone for DenseBuf<T> {
     fn clone(&self) -> Self {
         Self {
             missing: AtomicU8::new(self.missing.load(AtomicOrdering::Relaxed)),
-            data: self.data.clone(),
+            data: crate::cells::Cells::new(self.data.to_vec()),
         }
     }
 }
@@ -629,7 +632,7 @@ impl<T: Clone> DenseBuf<T> {
         out.extend_from_slice(&self.data);
         Ok(Self {
             missing: AtomicU8::new(self.missing.load(AtomicOrdering::Relaxed)),
-            data: out,
+            data: crate::cells::Cells::new(out),
         })
     }
 }
@@ -1152,7 +1155,7 @@ impl<T> Matrix<T> {
         match &self.repr {
             MatrixRepr::Scalar(v) => std::slice::from_ref(v),
             MatrixRepr::Empty { .. } => &[],
-            MatrixRepr::Dense { data, .. } => data.data.as_slice(),
+            MatrixRepr::Dense { data, .. } => &data.data,
         }
     }
 
@@ -1233,7 +1236,7 @@ impl<T> Matrix<T> {
             }),
             MatrixRepr::Dense { rows, cols, data } => {
                 let mut out = alloc_elements(*rows, *cols)?;
-                for v in &data.data {
+                for v in data.data.iter() {
                     out.push(f(v)?);
                 }
                 Ok(Matrix {
@@ -1281,7 +1284,7 @@ impl<T: Clone> Matrix<T> {
             MatrixRepr::Dense { data, .. } => {
                 let buf = Arc::make_mut(data);
                 buf.reset_missing();
-                buf.data.as_mut_slice()
+                &mut buf.data
             }
         }
     }
@@ -1301,20 +1304,20 @@ impl<T: Clone> Matrix<T> {
                 }
                 let buf = Arc::get_mut(data).expect("uniquely owned after try_clone");
                 buf.reset_missing();
-                Ok(buf.data.as_mut_slice())
+                Ok(&mut buf.data)
             }
         }
     }
 
-    /// Row-major elements, consuming the matrix (zero-copy if uniquely owned).
+    /// Row-major elements, consuming the matrix (reuses unique storage, removing any alignment prefix).
     #[must_use]
     pub fn into_vec(self) -> Vec<T> {
         match self.repr {
             MatrixRepr::Scalar(v) => vec![v],
             MatrixRepr::Empty { .. } => Vec::new(),
             MatrixRepr::Dense { data, .. } => match Arc::try_unwrap(data) {
-                Ok(buf) => buf.data,
-                Err(arc) => arc.data.clone(),
+                Ok(buf) => buf.data.into_vec(),
+                Err(arc) => arc.data.to_vec(),
             },
         }
     }
@@ -1404,13 +1407,7 @@ impl<T: Clone> Matrix<T> {
         };
         let len = check_virtual_alloc(shape.0, shape.1, std::mem::size_of::<T>())?;
         debug_assert_eq!(len, buf.data.len() + more.len());
-        let spare = more.len().max(buf.data.len() / 4);
-        if buf.data.capacity() < len && buf.data.try_reserve_exact(spare).is_err() {
-            let mut exact = alloc_elements(shape.0, shape.1)?;
-            exact.append(&mut buf.data);
-            buf.data = exact;
-        }
-        buf.data.extend_from_slice(more);
+        buf.data.append(more, shape)?;
         buf.set_missing_state(missing);
         (*rows, *cols) = shape;
         Ok(true)
@@ -1429,13 +1426,13 @@ impl<T: Clone> Matrix<T> {
             MatrixRepr::Dense { rows, cols, data } => {
                 if let Some(buf) = Arc::get_mut(data) {
                     buf.reset_missing();
-                    for slot in &mut buf.data {
+                    for slot in buf.data.iter_mut() {
                         *slot = f(slot.clone());
                     }
                     Ok(self)
                 } else {
                     let mut out = alloc_elements(*rows, *cols)?;
-                    for x in &data.data {
+                    for x in data.data.iter() {
                         out.push(f(x.clone()));
                     }
                     Ok(Self {
@@ -1952,6 +1949,32 @@ impl RealMatrix {
         }
     }
 
+    /// Product kernels have filled the aligned output window directly.
+    pub(crate) fn from_product(
+        rows: usize,
+        cols: usize,
+        data: crate::cells::Cells<MataReal>,
+        has_missing: bool,
+    ) -> Self {
+        debug_assert!(rows * cols > 1 && rows * cols == data.len());
+        debug_assert_eq!(has_missing, data.iter().any(|x| x.is_missing()));
+        let state = if has_missing {
+            MissingState::Any
+        } else {
+            MissingState::None
+        };
+        Self {
+            repr: MatrixRepr::Dense {
+                rows,
+                cols,
+                data: Arc::new(DenseBuf {
+                    missing: AtomicU8::new(state as u8),
+                    data,
+                }),
+            },
+        }
+    }
+
     /// Construct a [`RealMatrix`] from a pre-validated row-major buffer with certified
     /// `has_missing` state (`MissingState::None` or `MissingState::Any`).
     pub(crate) fn from_certified_vec(
@@ -2012,7 +2035,7 @@ impl RealMatrix {
                     return false;
                 };
                 buf.reset_missing();
-                let has_missing = f(buf.data.as_mut_slice());
+                let has_missing = f(&mut buf.data);
                 debug_assert_eq!(
                     has_missing,
                     buf.data.iter().any(|x| x.is_missing()),
@@ -2034,7 +2057,9 @@ impl RealMatrix {
     #[inline]
     pub(crate) fn try_into_unique_vec(self) -> Option<Vec<MataReal>> {
         match self.repr {
-            MatrixRepr::Dense { data, .. } => Arc::try_unwrap(data).ok().map(|buf| buf.data),
+            MatrixRepr::Dense { data, .. } => {
+                Arc::try_unwrap(data).ok().map(|buf| buf.data.recycle())
+            }
             MatrixRepr::Scalar(_) | MatrixRepr::Empty { .. } => None,
         }
     }

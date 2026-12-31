@@ -21,6 +21,7 @@ mod assoc_class;
 pub mod ast;
 #[forbid(unsafe_code)]
 pub(crate) mod bytecode;
+mod cells;
 #[forbid(unsafe_code)]
 pub mod choice_sets;
 #[forbid(unsafe_code)]

@@ -170,3 +170,69 @@ mata: C=A*B"#,
         assert_eq!(z.is_missing(), i == 0 || i / 189 == 2 || i % 189 == 7);
     }
 }
+
+#[test]
+fn aligned_windows_preserve_shape_mutation_and_ownership() {
+    for (n, m) in [(1, 511), (1, 512), (3, 171), (33, 32), (129, 131)] {
+        let original: Vec<_> = (0..n * m).map(|i| MataReal::new(i as f64)).collect();
+        let a = RealMatrix::from_vec(n, m, original.clone()).unwrap();
+        let mut b = a.clone();
+        let mut c = a.clone();
+        b.try_make_mut().unwrap()[0] = MataReal::MISSING;
+        c.as_mut_slice()[n * m - 1] = MataReal::MISSING;
+        assert!(!a.has_missing() && b.has_missing() && c.has_missing());
+        for x in [&a, &b, &c] {
+            assert_eq!(x.shape(), (n, m));
+            assert_eq!(x.as_slice().len(), n * m);
+            if n * m >= 512 && align_of::<MataReal>() == 8 {
+                assert_eq!(x.as_slice().as_ptr().align_offset(64), 0);
+            }
+        }
+        let transposed = a.try_transpose().unwrap();
+        assert_eq!(transposed.try_transpose().unwrap().into_vec(), original);
+        assert_eq!(a.into_vec(), original);
+        assert_eq!(b.into_vec()[1..], original[1..]);
+        assert_eq!(c.into_vec()[..n * m - 1], original[..n * m - 1]);
+    }
+}
+
+#[test]
+fn aligned_inputs_outputs_and_recycled_products() {
+    let mut s = StataSession::new(".");
+    s.run_script("mata: L=(1::129)*(1..129)\nmata: A=mod(L,61)\nmata: B=mod(L,47)")
+        .unwrap();
+    let mut expected = None;
+    for limit in [1, 4, 1, 4] {
+        s.set_processors(limit).unwrap();
+        s.run_script("mata: C=A*B\nmata: C=A*B").unwrap();
+        for name in ["A", "B", "C"] {
+            let Some(MataValue::RealMatrix(x)) = s.mata_vm().global(name) else {
+                panic!("expected a real matrix");
+            };
+            assert_eq!(x.as_slice().len(), 129 * 129);
+            if align_of::<MataReal>() == 8 {
+                assert_eq!(x.as_slice().as_ptr().align_offset(64), 0);
+            }
+        }
+        let c = result(&s).as_slice();
+        assert_eq!(expected.get_or_insert_with(|| c.to_vec()), c);
+    }
+}
+
+#[test]
+fn appending_rows_across_alignment_boundary_keeps_each_cell() {
+    let mut s = StataSession::new(".");
+    s.run_script(
+        r#"mata: C=(1::31)*(1..15)
+mata: for(i=32; i<=160; i++) C=C \ (i*(1..15))"#,
+    )
+    .unwrap();
+    let c = result(&s);
+    assert_eq!(c.shape(), (160, 15));
+    if align_of::<MataReal>() == 8 {
+        assert_eq!(c.as_slice().as_ptr().align_offset(64), 0);
+    }
+    for (i, x) in c.as_slice().iter().enumerate() {
+        assert_eq!(x.value(), Some(((i / 15 + 1) * (i % 15 + 1)) as f64));
+    }
+}

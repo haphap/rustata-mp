@@ -1737,7 +1737,7 @@ pub(crate) fn matmul_finite_simd_with_scratch(
     // scratch beyond `out`).
     #[cfg(not(target_arch = "wasm32"))]
     let scheduler = scratch.as_deref().and_then(|pool| pool.product_rows);
-    let mut out = take_overwritten_reals(scratch, n, m)?;
+    let mut out = crate::cells::Cells::output(take_overwritten_reals(scratch, n, m)?);
     if MatmulSparseRowsOp::is_worth_it(af, k, m) {
         let has_missing = arch().dispatch(MatmulSparseRowsOp {
             k,
@@ -1746,10 +1746,7 @@ pub(crate) fn matmul_finite_simd_with_scratch(
             b: bf,
             out: &mut out,
         });
-        return Ok((
-            RealMatrix::from_certified_vec(n, m, out, has_missing)?,
-            true,
-        ));
+        return Ok((RealMatrix::from_product(n, m, out, has_missing), true));
     }
     let fill = |first: usize, dst: &mut [MataReal]| {
         let rows = dst.len() / m;
@@ -1769,10 +1766,7 @@ pub(crate) fn matmul_finite_simd_with_scratch(
     #[cfg(target_arch = "wasm32")]
     let parallel = None;
     let has_missing = parallel.unwrap_or_else(|| fill(0, &mut out));
-    Ok((
-        RealMatrix::from_certified_vec(n, m, out, has_missing)?,
-        true,
-    ))
+    Ok((RealMatrix::from_product(n, m, out, has_missing), true))
 }
 
 /// Matrix product when an operand has missing values (`n, k, m >= 1`, `a.cols() == b.rows()`). A
