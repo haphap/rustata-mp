@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare two Rustata release CLIs on synthetic data. Write one CSV row per run."""
+"""Compare Rustata builds and optionally Stata/SE on synthetic data. Write one CSV row per run."""
 
 import argparse
 import csv
@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -38,11 +40,15 @@ quietly generate double y = 4 + 2*x - z + mod(_n, 23)/23
 """
 
 
+def square(n, reps):
+    setup = f"mata: L=(1::{n})*(1..{n})\nmata: A=mod(L,61)\nmata: B=mod(L,47)\n"
+    return f"square{n}", MATA + setup, "mata: C=A*B\n", reps, ""
+
+
 def workloads():
     """Yield a name, setup, timed operation, repeat count and untimed result capture."""
     for n, reps in [(64, 256), (128, 128), (256, 32), (512, 8), (1023, 3), (1025, 3)]:
-        setup = f"mata: L=(1::{n})*(1..{n})\nmata: A=mod(L,61)\nmata: B=mod(L,47)\n"
-        yield f"square{n}", MATA + setup, "mata: C=A*B\n", reps, ""
+        yield square(n, reps)
 
     # All three shapes use 512**3 scalar multiplications.
     for name, n, k, m in [
@@ -64,33 +70,73 @@ def workloads():
     yield "ols", DATA, "quietly regress y x z\n", 16, 'mata: C=st_matrix("e(b)")\n'
 
 
-def run(binary, threads, case):
+def single_core_workloads():
+    # Amortize Stata's millisecond timer resolution on short operations.
+    # All four programs use exactly the same repeat count for a given input.
+    repeat = {
+        "square64": 4096, "square128": 512, "square256": 64, "square512": 12,
+        "tall": 12, "wide": 12, "long_dot": 12, "cross": 16, "predict": 128,
+        "loop800": 8, "sort": 3, "ols": 8,
+    }
+    for name, setup, op, reps, capture in workloads():
+        yield name, setup, op, repeat.get(name, reps), capture
+    yield square(1024, 3)
+
+
+def run_stata(binary, version, path):
+    # Use run to suppress command echo. Read only the numeric sidecar.
+    (path / "driver.do").write_text(
+        "assert c(SE) == 1 & c(MP) == 0 & c(processors) == 1\n"
+        f"assert c(stata_version) == {version}\n"
+        'run bench.do\n'
+        'mata: fh=fopen("measurement.bin","w")\n'
+        'mata: fbufput(bufio(),fh,"%8z",(st_numscalar("seconds"),st_numscalar("check")))\n'
+        'mata: fclose(fh)\n',
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [str(binary), "-b", "do", "driver.do"], cwd=path, timeout=120, check=True,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    output = path / "measurement.bin"
+    if not output.is_file():
+        raise RuntimeError(f"Expected Stata/SE {version} with one processor and a completed run")
+    return struct.unpack("<dd", output.read_bytes())
+
+
+def run(binary, threads, case, stata_version=None):
     name, setup, op, reps, capture = case
     source = (
         setup + op + "timer clear 1\ntimer on 1\n" + op * reps + "timer off 1\n"
         + capture + 'mata: st_numscalar("seconds",timer_value(1)[1])\n'
         'mata: st_numscalar("check",sum(C))\n'
-        'display "THREADS " c(processors)\n'
-        'display "TIME " %21.12f scalar(seconds)\n'
-        'display "CHECK " %24.16g scalar(check)\n'
     )
+    if stata_version is None:
+        source += (
+            'display "THREADS " c(processors)\n'
+            'display "TIME " %21.12f scalar(seconds)\n'
+            'display "CHECK " %24.16g scalar(check)\n'
+        )
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
         (path / "bench.do").write_text(source, encoding="utf-8")
-        env = dict(os.environ, HOME=tmp, RUSTATA_STATE_ROOT=str(path / "state"))
-        for key in ("RUSTATA_THREADS", "RAYON_NUM_THREADS", "RUSTATA_MP_THREADS"):
-            env.pop(key, None)
-        result = subprocess.run(
-            [str(binary), "run", "--offline", "--threads", str(threads), "bench.do"],
-            cwd=path, env=env, capture_output=True, text=True, timeout=120,
-        )
-    fields = dict(re.findall(r"^(THREADS|TIME|CHECK) +([^\s]+)", result.stdout, re.M))
-    if result.returncode or fields.get("THREADS") != str(threads):
-        raise RuntimeError(f"{binary} {name}: {result.stderr} {result.stdout[-500:]}")
-    ms = float(fields["TIME"]) * 1000 / reps
-    check = float(fields["CHECK"])
+        if stata_version is not None:
+            seconds, check = run_stata(binary, stata_version, path)
+        else:
+            env = dict(os.environ, HOME=tmp, RUSTATA_STATE_ROOT=str(path / "state"))
+            for key in ("RUSTATA_THREADS", "RAYON_NUM_THREADS", "RUSTATA_MP_THREADS"):
+                env.pop(key, None)
+            result = subprocess.run(
+                [str(binary), "run", "--offline", "--threads", str(threads), "bench.do"],
+                cwd=path, env=env, capture_output=True, text=True, timeout=120,
+            )
+            fields = dict(re.findall(r"^(THREADS|TIME|CHECK) +([^\s]+)", result.stdout, re.M))
+            if result.returncode or fields.get("THREADS") != str(threads):
+                raise RuntimeError(f"{binary} {name}: {result.stderr} {result.stdout[-500:]}")
+            seconds, check = float(fields["TIME"]), float(fields["CHECK"])
+    ms = seconds * 1000 / reps
     if not math.isfinite(ms) or ms <= 0 or not math.isfinite(check):
-        raise ValueError(f"{name}: invalid timing or checksum {fields}")
+        raise ValueError(f"{name}: invalid timing or checksum {seconds}, {check}")
     return ms, check
 
 
@@ -98,10 +144,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", type=Path)
     parser.add_argument("mp", type=Path)
-    parser.add_argument("--threads", type=int, nargs="+", default=[1, 8, 32])
+    parser.add_argument("--threads", type=int, nargs="+")
+    parser.add_argument(
+        "--stata-se", nargs=2, metavar=("STATA14", "STATA17"),
+        help="compare all four builds at one thread using local Stata/SE 14.2 and 17.0",
+    )
     parser.add_argument("--rounds", type=int, default=15)
     parser.add_argument("--pin", action="store_true", help="use the first N allowed CPUs on Linux")
     args = parser.parse_args()
+    if args.threads is None:
+        args.threads = [1] if args.stata_se else [1, 8, 32]
+    if args.stata_se and args.threads != [1]:
+        parser.error("--stata-se requires a single thread for all engines")
     if args.rounds < 1 or min(args.threads) < 1:
         parser.error("rounds and thread counts must be positive")
     if args.pin and not hasattr(os, "sched_setaffinity"):
@@ -109,8 +163,18 @@ def main():
     cpus = sorted(os.sched_getaffinity(0)) if args.pin else []
     if args.pin and max(args.threads) > len(cpus):
         parser.error("fewer CPUs available than requested")
-    builds = [("Rustata", args.upstream.resolve()), ("Rustata/MP", args.mp.resolve())]
-    pairs = [(case, n) for case in workloads() for n in args.threads]
+    builds = [
+        ("Rustata", args.upstream.resolve(), None),
+        ("Rustata/MP", args.mp.resolve(), None),
+    ]
+    if args.stata_se:
+        for command, version in zip(args.stata_se, ("14.2", "17.0")):
+            exe = shutil.which(command)
+            if exe is None:
+                parser.error(f"Stata executable not found: {command}")
+            builds.append((f"Stata/SE {version}", Path(exe).absolute(), version))
+    cases = single_core_workloads() if args.stata_se else workloads()
+    pairs = [(case, n) for case in cases for n in args.threads]
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["round", "workload", "threads", "build", "repetitions", "ms", "checksum"])
     rng = random.Random(745713)
@@ -121,8 +185,8 @@ def main():
             if args.pin:
                 os.sched_setaffinity(0, cpus[:n])
             rng.shuffle(builds)
-            for label, binary in builds:
-                ms, check = run(binary, n, case)
+            for label, binary, version in builds:
+                ms, check = run(binary, n, case, version)
                 reference = checks.setdefault(case[0], check)
                 if not math.isclose(check, reference, rel_tol=1e-12, abs_tol=1e-12):
                     raise ValueError(f"{case[0]}: {check} differs from {reference}")
