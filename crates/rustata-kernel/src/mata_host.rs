@@ -6088,6 +6088,11 @@ impl MataHost for StataSession {
         Self::processors(self)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn product_rows(&self) -> Option<rustata_mata::host::ProductRows> {
+        (self.processors() > 1).then_some(crate::mata_products::dispatch)
+    }
+
     fn cancel_poll(&self) -> Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {
         let token = self.cancel_token().clone();
         Some(std::sync::Arc::new(move || token.is_cancelled()))

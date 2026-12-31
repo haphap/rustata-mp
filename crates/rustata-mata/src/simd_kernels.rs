@@ -1735,6 +1735,8 @@ pub(crate) fn matmul_finite_simd_with_scratch(
     // 1 x k * k x m rowvec-mat AND general n x k * k x m:
     // Row-by-row output-vectorized `i-p-j` SIMD tiled in stack `[f64; STACK_ACC_CAP]` (zero heap
     // scratch beyond `out`).
+    #[cfg(not(target_arch = "wasm32"))]
+    let scheduler = scratch.as_deref().and_then(|pool| pool.product_rows);
     let mut out = take_overwritten_reals(scratch, n, m)?;
     if MatmulSparseRowsOp::is_worth_it(af, k, m) {
         let has_missing = arch().dispatch(MatmulSparseRowsOp {
@@ -1749,16 +1751,24 @@ pub(crate) fn matmul_finite_simd_with_scratch(
             true,
         ));
     }
-    let has_missing = arch().dispatch(MatmulIpjOp {
-        n,
-        k,
-        m,
-        out_cols: m,
-        transpose_a: false,
-        a: af,
-        b: bf,
-        out: &mut out,
-    });
+    let fill = |first: usize, dst: &mut [MataReal]| {
+        let rows = dst.len() / m;
+        arch().dispatch(MatmulIpjOp {
+            n: rows,
+            k,
+            m,
+            out_cols: m,
+            transpose_a: false,
+            a: &af[first * k..(first + rows) * k],
+            b: bf,
+            out: dst,
+        })
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let parallel = scheduler.and_then(|(threads, run)| run(threads, k, m, &mut out, &fill));
+    #[cfg(target_arch = "wasm32")]
+    let parallel = None;
+    let has_missing = parallel.unwrap_or_else(|| fill(0, &mut out));
     Ok((
         RealMatrix::from_certified_vec(n, m, out, has_missing)?,
         true,

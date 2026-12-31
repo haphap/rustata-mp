@@ -30,6 +30,19 @@ use crate::error::{MataError, MataResult};
 use crate::sort_order::SortStream;
 use crate::value::{MataReal, MataString, MataValue, RealMatrix, StringMatrix, ViewHandle};
 
+/// Run independent rows of a real product on a host pool. Arguments are the
+/// session limit, inner dimension, output width, output and a callback taking
+/// a zero-based first row and complete contiguous output rows. Return None
+/// for serial fallback, or Some(any_missing) after writing every row.
+#[cfg(not(target_arch = "wasm32"))]
+pub type ProductRows = fn(
+    usize,
+    usize,
+    usize,
+    &mut [MataReal],
+    &(dyn Fn(usize, &mut [MataReal]) -> bool + Sync),
+) -> Option<bool>;
+
 /// Which observations `st_data`/`st_view`/`st_store` address (Mata's `i` argument), with
 /// 1-based observation numbers. The VM decodes Mata's argument as Stata 19.5 does: `.` is
 /// [`All`](Self::All); a scalar `k` is the range `(k, k)`; a column vector is a
@@ -799,6 +812,13 @@ pub trait MataHost {
     /// Defaults to `1` (serial).
     fn processors(&self) -> usize {
         1
+    }
+
+    /// Optional stateless scheduler for matrix products. No borrow of the
+    /// session or its data crosses the interpreter boundary.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn product_rows(&self) -> Option<ProductRows> {
+        None
     }
 
     /// Optional thread-safe cancellation poll shared with parallel Mata worker threads.

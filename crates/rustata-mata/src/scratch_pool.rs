@@ -218,6 +218,10 @@ pub(crate) fn evict_thread_scratch_pools() -> bool {
 
 #[derive(Debug)]
 pub(crate) struct ScratchPool {
+    // Execution context shared by the tree and bytecode product paths.
+    // Cloning for a worker clears this along with the scratch buffers.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) product_rows: Option<(usize, crate::host::ProductRows)>,
     inner: Arc<Mutex<ScratchPoolInner>>,
     registered: bool,
 }
@@ -226,6 +230,8 @@ impl Default for ScratchPool {
     #[inline]
     fn default() -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            product_rows: None,
             inner: Arc::new(Mutex::new(ScratchPoolInner::default())),
             registered: false,
         }

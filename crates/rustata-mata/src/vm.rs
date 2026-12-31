@@ -3408,6 +3408,8 @@ impl MataVm {
         name: &str,
         args: Vec<MataValue>,
     ) -> MataResult<MataValue> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.refresh_product_pool(host);
         let args: Vec<Arg<'static>> = args.into_iter().map(Arg::Temp).collect();
         self.call_named(host, name, args)
     }
@@ -3421,6 +3423,8 @@ impl MataVm {
         name: &str,
         args: Vec<MataValue>,
     ) -> MataResult<(MataValue, Vec<MataValue>)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.refresh_product_pool(host);
         let mut ids = Vec::with_capacity(args.len());
         for v in args {
             match self.slots.alloc(v) {
@@ -3550,7 +3554,18 @@ impl MataVm {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refresh_product_pool(&mut self, host: &dyn MataHost) {
+        self.scratch_pool.product_rows = if self.in_parallel_worker {
+            None
+        } else {
+            host.product_rows().map(|run| (host.processors(), run))
+        };
+    }
+
     fn run_item(&mut self, host: &mut dyn MataHost, item: &Item) -> MataResult<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.refresh_product_pool(host);
         match &item.kind {
             ItemKind::Function(def) => {
                 self.define_function(def, self.scope.clone(), self.source_sha256.clone());
@@ -10245,7 +10260,11 @@ impl MataVm {
         cmd: &[u8],
         options: ExecStataOptions,
     ) -> MataResult<i32> {
-        host.exec_stata_with_vm(cmd, options, self)
+        let result = host.exec_stata_with_vm(cmd, options, self);
+        // The nested command may have changed set processors.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.refresh_product_pool(host);
+        result
     }
 
     // ----- Subscripts -------------------------------------------------------------------

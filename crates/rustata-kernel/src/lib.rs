@@ -11,6 +11,9 @@ pub mod heap;
 pub mod inspection;
 mod large_blocks;
 pub mod mata_host;
+#[cfg(not(target_arch = "wasm32"))]
+#[forbid(unsafe_code)]
+mod mata_products;
 mod outside;
 pub mod parallel;
 pub mod plot;
