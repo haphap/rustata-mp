@@ -70,9 +70,9 @@ def workloads():
     yield "ols", DATA, "quietly regress y x z\n", 16, 'mata: C=st_matrix("e(b)")\n'
 
 
-def single_core_workloads():
+def stata_workloads():
     # Amortize Stata's millisecond timer resolution on short operations.
-    # All four programs use exactly the same repeat count for a given input.
+    # Use the same repeat counts in the single-core and MP auto runs.
     repeat = {
         "square64": 4096, "square128": 512, "square256": 64, "square512": 12,
         "tall": 12, "wide": 12, "long_dot": 12, "cross": 16, "predict": 128,
@@ -117,6 +117,8 @@ def run(binary, threads, case, stata_version=None):
             'display "TIME " %21.12f scalar(seconds)\n'
             'display "CHECK " %24.16g scalar(check)\n'
         )
+        if threads is None:
+            source += 'display "MODE " c(mpthreads_setting)\ndisplay "LIMIT " c(mpthreads)\n'
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
         (path / "bench.do").write_text(source, encoding="utf-8")
@@ -126,24 +128,35 @@ def run(binary, threads, case, stata_version=None):
             env = dict(os.environ, HOME=tmp, RUSTATA_STATE_ROOT=str(path / "state"))
             for key in ("RUSTATA_THREADS", "RAYON_NUM_THREADS", "RUSTATA_MP_THREADS"):
                 env.pop(key, None)
+            options = ["--mp-threads", "auto"] if threads is None else ["--threads", str(threads)]
             result = subprocess.run(
-                [str(binary), "run", "--offline", "--threads", str(threads), "bench.do"],
+                [str(binary), "run", "--offline", *options, "bench.do"],
                 cwd=path, env=env, capture_output=True, text=True, timeout=120,
             )
-            fields = dict(re.findall(r"^(THREADS|TIME|CHECK) +([^\s]+)", result.stdout, re.M))
-            if result.returncode or fields.get("THREADS") != str(threads):
+            fields = dict(re.findall(r"^(THREADS|TIME|CHECK|MODE|LIMIT) +(\S+)", result.stdout, re.M))
+            if result.returncode or not {"THREADS", "TIME", "CHECK"} <= fields.keys():
                 raise RuntimeError(f"{binary} {name}: {result.stderr} {result.stdout[-500:]}")
+            if threads is None:
+                threads = int(fields["THREADS"])
+                if threads < 1 or fields.get("MODE") != "auto" or fields.get("LIMIT") != str(threads):
+                    raise RuntimeError(f"{name}: unexpected MP auto settings {fields}")
+            elif fields["THREADS"] != str(threads):
+                raise RuntimeError(f"{name}: expected {threads} threads, got {fields['THREADS']}")
             seconds, check = float(fields["TIME"]), float(fields["CHECK"])
     ms = seconds * 1000 / reps
     if not math.isfinite(ms) or ms <= 0 or not math.isfinite(check):
         raise ValueError(f"{name}: invalid timing or checksum {seconds}, {check}")
-    return ms, check
+    return ms, check, threads
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("upstream", type=Path)
+    parser.add_argument("upstream", type=Path, nargs="?", help="omit for --mp-auto-only")
     parser.add_argument("mp", type=Path)
+    parser.add_argument(
+        "--mp-auto-only", action="store_true",
+        help="run just Rustata/MP on the 16 Stata workloads with --mp-threads auto and no --threads",
+    )
     parser.add_argument("--threads", type=int, nargs="+")
     parser.add_argument(
         "--stata-se", nargs=2, metavar=("STATA14", "STATA17"),
@@ -152,6 +165,11 @@ def main():
     parser.add_argument("--rounds", type=int, default=15)
     parser.add_argument("--pin", action="store_true", help="use the first N allowed CPUs on Linux")
     args = parser.parse_args()
+    if args.mp_auto_only:
+        if args.upstream or args.threads or args.stata_se or args.pin:
+            parser.error("--mp-auto-only takes only the MP binary and optional --rounds")
+    elif not args.upstream:
+        parser.error("provide both the upstream and MP binaries")
     if args.threads is None:
         args.threads = [1] if args.stata_se else [1, 8, 32]
     if args.stata_se and args.threads != [1]:
@@ -163,18 +181,22 @@ def main():
     cpus = sorted(os.sched_getaffinity(0)) if args.pin else []
     if args.pin and max(args.threads) > len(cpus):
         parser.error("fewer CPUs available than requested")
-    builds = [
-        ("Rustata", args.upstream.resolve(), None),
-        ("Rustata/MP", args.mp.resolve(), None),
-    ]
+    if args.mp_auto_only:
+        builds = [("Rustata/MP auto", args.mp.resolve(), None)]
+    else:
+        builds = [
+            ("Rustata", args.upstream.resolve(), None),
+            ("Rustata/MP", args.mp.resolve(), None),
+        ]
     if args.stata_se:
         for command, version in zip(args.stata_se, ("14.2", "17.0")):
             exe = shutil.which(command)
             if exe is None:
                 parser.error(f"Stata executable not found: {command}")
             builds.append((f"Stata/SE {version}", Path(exe).absolute(), version))
-    cases = single_core_workloads() if args.stata_se else workloads()
-    pairs = [(case, n) for case in cases for n in args.threads]
+    cases = stata_workloads() if args.stata_se or args.mp_auto_only else workloads()
+    limits = [None] if args.mp_auto_only else args.threads
+    pairs = [(case, n) for case in cases for n in limits]
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["round", "workload", "threads", "build", "repetitions", "ms", "checksum"])
     rng = random.Random(745713)
@@ -186,11 +208,11 @@ def main():
                 os.sched_setaffinity(0, cpus[:n])
             rng.shuffle(builds)
             for label, binary, version in builds:
-                ms, check = run(binary, n, case, version)
+                ms, check, actual = run(binary, n, case, version)
                 reference = checks.setdefault(case[0], check)
                 if not math.isclose(check, reference, rel_tol=1e-12, abs_tol=1e-12):
                     raise ValueError(f"{case[0]}: {check} differs from {reference}")
-                writer.writerow([rd, case[0], n, label, case[3], f"{ms:.9f}", check])
+                writer.writerow([rd, case[0], actual, label, case[3], f"{ms:.9f}", check])
         sys.stdout.flush()
         print(f"Completed round {rd}/{args.rounds}", file=sys.stderr)
 
