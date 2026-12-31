@@ -7207,6 +7207,21 @@ enum MidProbeOutcome {
     StaySerial,
 }
 
+/// A probe at 3/4 of the remaining range gives the cost of a late iteration.
+/// For linear growth the mean is at 1/2, two thirds of the way from the
+/// pilot to the probe. Cap a noisy pilot at the confirmed probe time.
+#[cfg(not(target_arch = "wasm32"))]
+fn growing_loop_worth_dispatching(
+    pilot_ns: u128,
+    probe_ns: u128,
+    remaining: usize,
+    min_iter_ns: u128,
+    min_total_ns: u128,
+) -> bool {
+    let mean_ns = probe_ns - probe_ns.saturating_sub(pilot_ns).div_ceil(3);
+    probe_ns >= min_iter_ns && mean_ns.saturating_mul(remaining as u128) >= min_total_ns
+}
+
 /// Execute 1 (or 2 to filter single-iter jitter) side-effect-free, 2 ms-bounded dry-run worker
 /// iteration(s) at `done + (remaining * 3) / 4` to detect growing-cost loops regardless of syntax
 /// (`for` up/down/shifted, `while`, helper calls, or growing matrix slices).
@@ -7345,7 +7360,7 @@ fn probe_mid_iter_cost(
     let Some((t1, hit_cap)) = run_one(probe_local_0)? else {
         return Ok(MidProbeOutcome::StaySerial);
     };
-    if hit_cap || t1 < min_iter_ns.saturating_mul(2) {
+    if hit_cap || t1 < min_iter_ns {
         return Ok(MidProbeOutcome::Measured(t1));
     }
     // Second confirmation sample at an adjacent index filters single-iter cache/scheduler spikes.
@@ -7575,11 +7590,13 @@ pub(crate) fn try_exec_parallel_for(
                     )? {
                         MidProbeOutcome::Measured(probe_ns) => {
                             probed_trips = total_trips;
-                            let avg_est_ns = probe_ns / 2;
-                            let rem_est_ns = avg_est_ns.saturating_mul(remaining as u128);
-                            if probe_ns >= min_iter_ns.saturating_mul(2)
-                                && rem_est_ns >= min_total_ns
-                            {
+                            if growing_loop_worth_dispatching(
+                                pilot_ns_per_iter,
+                                probe_ns,
+                                remaining,
+                                min_iter_ns,
+                                min_total_ns,
+                            ) {
                                 probe_passed = true;
                                 grew_at_probe = true;
                                 cached_snaps = Some(snaps);
@@ -8262,6 +8279,18 @@ mod tests {
     use crate::vm::RunOptions;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn growing_loop_estimates_the_midpoint_and_respects_both_cost_limits() {
+        // Linear cost 1 -> 5 microseconds. At 75% it costs 4 and the mean is 3.
+        let run = growing_loop_worth_dispatching;
+        assert!(run(1000, 4000, 200, 3500, 600_000));
+        assert!(!run(1000, 4000, 200, 3500, 600_001));
+        assert!(!run(1000, 4000, 200, 4001, 100_000));
+        // A slow first sample alone cannot raise the estimate above the probe.
+        assert!(!run(9000, 1000, 200, 1000, 200_001));
+    }
 
     /// Deterministic SplitMix64-backed mock host supporting both single-thread and genuine
     /// multi-threaded `std::thread::scope` execution, cancellation, and pool-failure simulation!
