@@ -1,6 +1,6 @@
 # Rustata/MP
 
-Rustata/MP is an independent build of [Rustata](https://github.com/AIEconomist/rustata) focused on CPU multithreading. It follows the upstream `master` branch for language support, estimators and fixes. The MP changes are confined to parallel execution and its tests.
+Rustata/MP is an independent build of [Rustata](https://github.com/AIEconomist/rustata) focused on CPU multithreading. It follows the upstream `master` branch for language support, estimators and fixes. MP adds adaptive scheduling for Mata products and loops, plus cache-line alignment for dense real matrices on native builds.
 
 ## Run Rustata/MP
 
@@ -16,7 +16,7 @@ Use `--mp-threads` with `run`, `eval` or `serve`. The same setting is available 
 
 | Value | Behavior |
 | --- | --- |
-| `1` | Use upstream matrix multiplication and loop scheduling. Existing upstream parallel operations remain enabled. |
+| `1` | Keep upstream scheduling for products and loops. Existing upstream parallel operations remain enabled. |
 | `auto` (default) | Let Rustata/MP decide when to split work across the available session workers. |
 | `N` | Allow at most N workers for extra Rustata/MP work, bounded by the current session processor count. Small jobs can still run serially. |
 
@@ -38,11 +38,40 @@ set mpthreads 1
 set mpthreads auto
 ```
 
-The upstream `--threads` option sets the initial session limit. A later `set processors` can raise or lower it. The MP limit follows that change while retaining the requested value. For a fully serial comparison, use `set processors 1`. Keep `set mpthreads` and the two MP queries in Rustata/MP scripts only.
+The upstream `--threads` option sets the initial session limit. A later `set processors` can raise or lower it. The MP limit follows that change while retaining the requested value. For a single-threaded comparison, use `--threads 1` or `set processors 1`. Keep `set mpthreads` and the two MP queries in Rustata/MP scripts only.
 
 Large dense real Mata products such as `C = A * B` split into independent row blocks. Each dot product keeps the upstream SIMD kernel and summation order. Sparse products, missing values and the browser build keep their upstream paths. For loops whose iterations become more expensive, Rustata/MP combines the initial timing with a sample three quarters of the way through the remaining work. Only loops added by this estimate use the MP limit. Loops already eligible for upstream parallelism keep the session limit.
 
-Native dense Mata real matrices with at least 512 elements start on a 64-byte boundary when space permits. The buffer reserves up to seven extra doubles per matrix and keeps rows contiguous. Each row starts on a cache line only when its width is a multiple of eight doubles. This layout applies at every thread setting, including `--mp-threads 1`. The browser build keeps the original allocation size.
+Native dense Mata real matrices with at least 512 elements start on a 64-byte boundary when space permits. The buffer reserves up to seven extra doubles per matrix and keeps rows contiguous. When the width is a multiple of eight doubles, every row retains that alignment. This layout applies at every thread setting, including `--mp-threads 1`. The browser build keeps the original allocation size.
+
+## Mata matrix multiplication benchmarks
+
+On an AMD Ryzen 9 7950X, Rustata/MP multiplied two 1024 × 1024 real matrices in **7.40 ms with eight threads**, down from 8.98 ms in the earlier MP build. Upstream Rustata took 62.32 ms with the same session limit.
+
+The table shows median milliseconds per product with `--mp-threads` omitted. Speedup compares the aligned MP build with upstream at the same `--threads` setting.
+
+| Session threads | [Upstream](https://github.com/AIEconomist/rustata/commit/4ef89a0bec0237a441a62d7527859cd4b2e213e4) | [MP 07455d0](https://github.com/haphap/rustata-mp/commit/07455d066657e13844084d41f786ea1d947aef4d) | [MP before alignment](https://github.com/haphap/rustata-mp/commit/86f87560fbdcbceff2bc9bc44220916bff0fb8b0) | [MP aligned](https://github.com/haphap/rustata-mp/commit/23f244afc8e63753aae08f60438b0b3e46e26f49) | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 62.339 | 62.977 | 52.600 | 51.636 | 1.21× |
+| 8 | 62.316 | 8.984 | 7.458 | 7.396 | 8.43× |
+| 32 | 62.180 | 5.761 | 5.294 | 5.254 | 11.83× |
+
+With the session fixed at eight threads, the aligned build took 52.30 ms with `--mp-threads 1`, 18.21 ms with `--mp-threads 3`, and 7.49 ms with `--mp-threads auto`. Omitting the option selects the same automatic policy.
+
+**What alignment changes.** Earlier builds were sensitive to where the allocator placed the right-hand matrix. In a separate eight-thread test, changing only the spelling from omitted to explicit `auto` reduced the pre-alignment time from 8.80 to 7.46 ms. With alignment, the same pair measured 7.40 and 7.43 ms. A longer follow-up with 48 balanced groups and 32 timed products per run measured a 0.33% difference (95% bootstrap interval −0.40% to +0.83%).
+
+The benefit depends on row width and how often the matrices are reused. Alignment made little difference at widths of 1023 and 1025 doubles. Constructing the inputs alone took about 3–5% longer. Including construction and one 1024 × 1024 product, the eight-thread default went from 15.12 to 13.85 ms.
+
+**Reproduce the table.** Use the same [synthetic do-file](scripts/bench-mp.do) with each release binary. Each run warms up once, times five products and checks the sum of the result. Startup, input construction and the check are outside the timer.
+
+```sh
+./target/release/rustata-cli run --offline --threads 8 scripts/bench-mp.do
+./target/release/rustata-cli run --offline --threads 8 --mp-threads 3 scripts/bench-mp.do
+```
+
+We used Linux x86-64, Rust 1.94.1 and the workspace release profile. Each of 15 rounds ran the configurations in random order, one fresh process at a time. The one-thread run used CPU 0, the eight-thread run used physical cores 0–7 sharing an L3 cache, and the 32-thread run used all logical CPUs. These timings cover dense real Mata products. Other commands can scale differently.
+
+**Numerical checks.** Across 43 synthetic cases (5,899,418 output values per configuration), both MP builds immediately before and after alignment matched each other and Stata 14 bit for bit at 1, 8 and 32 threads, with both default and explicit `auto`. Against Stata 17, 34 cases matched exactly and another eight met `abs(x - ref) <= 1e-12 * max(1, abs(ref))`. One cancellation case already differed before alignment. Stata 17 returned −1 in 16,896 cells where Stata 14 and both MP builds returned 0.
 
 ## Track upstream
 
