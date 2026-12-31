@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="408" viewBox="0 0 390 408" role="img" aria-labelledby="title description">
+  <title id="title">Rustata and Rustata/MP · 1024 × 1024 real matrix multiplication</title>
+  <desc id="description">Median milliseconds per product in 15 runs. Shorter bars are faster. All bars use the same scale. Rustata/MP speedups over Rustata are 1.21× at 1 thread, 8.43× at 8 threads and 11.83× at 32 threads.</desc>
+  <style>
+    text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #1b1b19 }
+    .paper { fill: #fbfaf6 }
+    .rule { stroke: #dbd9d0 }
+    .head { font-size: 13px; fill: #585852; font-weight: 600 }
+    .session { font-size: 17px; font-weight: 700 }
+    .engine { font-size: 15px; font-weight: 600 }
+    .time { font-family: "JetBrains Mono", ui-monospace, Consolas, "Liberation Mono", monospace; font-size: 14px; font-weight: 600 }
+    .ratio { font-family: "Source Serif 4", "DejaVu Serif", Cambria, Georgia, serif; font-size: 25px; font-weight: bold; letter-spacing: -1px; fill: #be3417 }
+    .track { fill: #ebe8e0 }
+    .base { fill: #1e4696 }
+    .mp { fill: #be3417 }
+    .base-text { fill: #163675 }
+    .mp-text { fill: #9e2811 }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #f4f1eb }
+      .paper { fill: #191e25 }
+      .rule { stroke: #3b434d }
+      .head { fill: #c1c8d0 }
+      .track { fill: #303741 }
+      .base { fill: #729feb }
+      .mp { fill: #ff8062 }
+      .base-text { fill: #a1c4ff }
+      .mp-text, .ratio { fill: #ff987f }
+    }
+  </style>
+  <rect class="paper" width="390" height="408" rx="10"/>
+  <text class="head" x="18" y="26" text-anchor="start">Median time · shorter is faster</text>
+  <text class="head" x="372" y="26" text-anchor="end">Speedup</text>
+  <path class="rule" d="M18 42.5H372"/>
+  <!-- 1 thread, scale 0–65 ms -->
+  <text class="session" x="18" y="75" text-anchor="start">1 thread</text>
+  <text class="ratio" x="372" y="76" text-anchor="end">1.21×</text>
+  <text class="engine base-text" x="18" y="108" text-anchor="start">Rustata</text>
+  <rect class="track" x="114" y="97" width="175" height="12"/>
+  <rect class="base" x="114" y="97" width="167.835" height="12"/>
+  <text class="time base-text" x="372" y="108" text-anchor="end">62.34 ms</text>
+  <text class="engine mp-text" x="18" y="138" text-anchor="start">Rustata/MP</text>
+  <rect class="track" x="114" y="127" width="175" height="12"/>
+  <rect class="mp" x="114" y="127" width="139.019" height="12"/>
+  <text class="time mp-text" x="372" y="138" text-anchor="end">51.64 ms</text>
+  <path class="rule" d="M18 162.5H372"/>
+  <!-- 8 threads, scale 0–65 ms -->
+  <text class="session" x="18" y="195" text-anchor="start">8 threads</text>
+  <text class="ratio" x="372" y="196" text-anchor="end">8.43×</text>
+  <text class="engine base-text" x="18" y="228" text-anchor="start">Rustata</text>
+  <rect class="track" x="114" y="217" width="175" height="12"/>
+  <rect class="base" x="114" y="217" width="167.773" height="12"/>
+  <text class="time base-text" x="372" y="228" text-anchor="end">62.32 ms</text>
+  <text class="engine mp-text" x="18" y="258" text-anchor="start">Rustata/MP</text>
+  <rect class="track" x="114" y="247" width="175" height="12"/>
+  <rect class="mp" x="114" y="247" width="19.913" height="12"/>
+  <text class="time mp-text" x="372" y="258" text-anchor="end">7.40 ms</text>
+  <path class="rule" d="M18 282.5H372"/>
+  <!-- 32 threads, scale 0–65 ms -->
+  <text class="session" x="18" y="315" text-anchor="start">32 threads</text>
+  <text class="ratio" x="372" y="316" text-anchor="end">11.83×</text>
+  <text class="engine base-text" x="18" y="348" text-anchor="start">Rustata</text>
+  <rect class="track" x="114" y="337" width="175" height="12"/>
+  <rect class="base" x="114" y="337" width="167.408" height="12"/>
+  <text class="time base-text" x="372" y="348" text-anchor="end">62.18 ms</text>
+  <text class="engine mp-text" x="18" y="378" text-anchor="start">Rustata/MP</text>
+  <rect class="track" x="114" y="367" width="175" height="12"/>
+  <rect class="mp" x="114" y="367" width="14.146" height="12"/>
+  <text class="time mp-text" x="372" y="378" text-anchor="end">5.25 ms</text>
+</svg>
