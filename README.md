@@ -2,7 +2,7 @@
 
 Rustata/MP runs Stata do-files and uses multiple CPU cores for dense Mata matrix products and selected loops. It tracks the `master` branch of [Rustata](https://github.com/AIEconomist/rustata).
 
-[Stata 14 and 17 vs MP auto](#stata-14-and-17-vs-rustatamp-auto) · [15 more workloads](#15-more-workloads) · [Build and run](#run-rustatamp) · [Thread controls](#thread-controls) · [Numerical checks](#numerical-checks) · [Track upstream](#track-upstream)
+[Four-way comparison](#stata-14-and-17-vs-rustata-and-rustatamp) · [15 more workloads](#15-more-workloads) · [Build and run](#run-rustatamp) · [Thread controls](#thread-controls) · [Numerical checks](#numerical-checks) · [Track upstream](#track-upstream)
 
 ## Mata matrix multiplication benchmarks
 
@@ -59,51 +59,53 @@ On native builds, dense real matrices with at least 512 elements reserve up to s
 
 <a name="stata-14-and-17-on-one-core"></a>
 
-## Stata 14 and 17 vs Rustata/MP auto
+<a name="stata-14-and-17-vs-rustatamp-auto"></a>
 
-Rustata/MP with `auto` was faster than single-threaded Rustata/MP on **12 of 16 workloads**. The 1024 × 1024 product fell from **52.15 to 5.69 ms** (9.16×). The 64 × 64 product, cross-product, prediction and 400-iteration loop took longer with `auto`.
+## Stata 14 and 17 vs Rustata and Rustata/MP
 
-The **first four columns** use one thread on the same logical CPU. The **last column** lets Rustata/MP use up to 32 threads. Shorter bars are faster. Each row has its own scale.
+Compare **Rustata** (blue) and **Rustata/MP** (red) at the same limit of **1, 8 or 32 threads**. Both Stata/SE versions used one processor. The separate MP `auto` run allowed up to 32 threads.
+
+For a 1024 × 1024 product, Rustata took **52.22 ms** and MP took **7.93 ms** at 8 threads. At 32 threads they took **53.08 ms** and **5.71 ms**, respectively. The two builds had similar OLS times at 8 threads (0.323 and 0.325 ms).
 
 <picture>
-  <source media="(max-width: 600px)" srcset="docs/images/stata-single-core-mobile.svg">
-  <img src="docs/images/stata-single-core.svg" width="880" alt="Median milliseconds for 16 workloads. The 1024 × 1024 product took 258.67 ms in Stata/SE 14.2, 34.67 in Stata/SE 17.0, 52.77 in Rustata and 52.15 in Rustata/MP on one thread. Rustata/MP auto took 5.69 ms with up to 32 threads. Full table below.">
+  <source media="(max-width: 680px)" srcset="docs/images/stata-rustata-threads-mobile.svg">
+  <img src="docs/images/stata-rustata-threads.svg" width="880" alt="Median milliseconds for 16 workloads. Stata/SE 14.2 and 17.0 appear alongside three pairs of Rustata and Rustata/MP timings at 1, 8 and 32 threads, plus a separate Rustata/MP auto run. The full table follows.">
 </picture>
 
-AMD Ryzen 9 7950X · Linux x86-64 · Median of 15 rounds · Synthetic data
+AMD Ryzen 9 7950X · Linux x86-64 · Median milliseconds per operation over 15 rounds · Synthetic data
 
-Among the single-thread runs, Stata/SE 17.0 was fastest on square products from 256 × 256 up. The OLS fit took **15.38 ms** in Stata/SE 17.0, **1.165 ms** in single-threaded Rustata/MP and **0.419 ms** with `auto`.
+**Shorter bars are faster. Each workload has its own scale.** Among single-threaded runs, Stata/SE 17.0 led on square products from 256 × 256 up. MP `auto` beat single-threaded MP on 12 of 16 workloads. The 64 × 64 product, cross-product, prediction and 400-iteration loop took longer with `auto`.
 
 The [other products](#matrix-shapes) use 128, 128 and 8192 terms per output cell, respectively. The cross-product (`X′X`) and prediction (`Xb`) use a 32,768 × 32 matrix. Sorting and OLS use 262,147 observations. [Numerical checks](#numerical-checks) cover all 16 workloads.
 
 <details>
-<summary><strong>All five timings and repeat counts</strong></summary>
+<summary><strong>All nine timings and repeat counts for each workload</strong></summary>
 
-Times are milliseconds per operation. Each program used the same number of repeats within a row. One sorting operation includes both the sort by key and the return to the original order.
+The 1-, 8- and 32-thread columns show **Rustata → Rustata/MP** in milliseconds. The last timing column shows MP with `--mp-threads auto` and no explicit session limit. Every configuration used the same repeat count within a row. Sorting includes both the sort by key and the return to the original order.
 
-| Workload | Stata/SE 14.2 | Stata/SE 17.0 | Rustata | MP · 1 thread | MP · auto | Repeats |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 × 64 | 0.0723 | 0.0200 | 0.0116 | 0.0107 | 0.0111 | 4096 |
-| 128 × 128 | 0.521 | 0.0957 | 0.0760 | 0.0748 | 0.0695 | 512 |
-| 256 × 256 | 4.031 | 0.625 | 0.665 | 0.658 | 0.204 | 64 |
-| 512 × 512 | 33.08 | 4.667 | 5.777 | 5.644 | 0.812 | 12 |
-| 1023 × 1023 | 255.33 | 30.33 | 56.02 | 56.26 | 5.759 | 3 |
-| 1024 × 1024 | 258.67 | 34.67 | 52.77 | 52.15 | 5.693 | 3 |
-| 1025 × 1025 | 257.67 | 31.33 | 57.29 | 57.05 | 5.806 | 3 |
-| 4096 × 256 · 128 terms | 32.67 | 5.333 | 5.906 | 5.903 | 1.133 | 12 |
-| 256 × 4096 · 128 terms | 33.92 | 5.917 | 9.222 | 7.029 | 1.173 | 12 |
-| 128 × 128 · 8192 terms | 32.75 | 5.750 | 8.506 | 7.352 | 0.778 | 12 |
-| Cross-product | 12.19 | 5.438 | 0.748 | 0.748 | 0.780 | 16 |
-| Prediction | 2.281 | 0.570 | 0.158 | 0.157 | 0.167 | 128 |
-| Loop · 400 | 4.250 | 4.062 | 1.050 | 1.003 | 1.182 | 16 |
-| Loop · 800 | 16.75 | 15.88 | 3.885 | 3.730 | 0.555 | 8 |
-| Sort twice | 119.00 | 42.00 | 7.741 | 7.692 | 6.935 | 3 |
-| OLS | 17.00 | 15.38 | 1.204 | 1.165 | 0.419 | 8 |
+| Workload | SE 14.2 | SE 17.0 | 1 thread | 8 threads | 32 threads | MP auto | Repeats |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 × 64 | 0.0723 | 0.0200 | 0.0116 → 0.0107 | 0.0118 → 0.0110 | 0.0119 → 0.0110 | 0.0111 | 4096 |
+| 128 × 128 | 0.521 | 0.0957 | 0.0760 → 0.0748 | 0.0772 → 0.0191 | 0.0775 → 0.0699 | 0.0695 | 512 |
+| 256 × 256 | 4.031 | 0.625 | 0.665 → 0.658 | 0.686 → 0.112 | 0.694 → 0.207 | 0.204 | 64 |
+| 512 × 512 | 33.08 | 4.667 | 5.777 → 5.644 | 5.951 → 0.849 | 5.957 → 0.823 | 0.812 | 12 |
+| 1023 × 1023 | 255.33 | 30.33 | 56.02 → 56.26 | 56.14 → 8.921 | 56.29 → 5.594 | 5.759 | 3 |
+| 1024 × 1024 | 258.67 | 34.67 | 52.77 → 52.15 | 52.22 → 7.930 | 53.08 → 5.707 | 5.693 | 3 |
+| 1025 × 1025 | 257.67 | 31.33 | 57.29 → 57.05 | 57.48 → 9.590 | 57.81 → 5.648 | 5.806 | 3 |
+| 4096 × 256 · 128 terms | 32.67 | 5.333 | 5.906 → 5.903 | 6.053 → 0.946 | 6.137 → 1.147 | 1.133 | 12 |
+| 256 × 4096 · 128 terms | 33.92 | 5.917 | 9.222 → 7.029 | 9.442 → 1.137 | 9.437 → 1.235 | 1.173 | 12 |
+| 128 × 128 · 8192 terms | 32.75 | 5.750 | 8.506 → 7.352 | 8.586 → 1.237 | 8.621 → 0.782 | 0.778 | 12 |
+| Cross-product | 12.19 | 5.438 | 0.748 → 0.748 | 0.777 → 0.778 | 0.776 → 0.779 | 0.780 | 16 |
+| Prediction | 2.281 | 0.570 | 0.158 → 0.157 | 0.164 → 0.164 | 0.166 → 0.167 | 0.167 | 128 |
+| Loop · 400 | 4.250 | 4.062 | 1.050 → 1.003 | 1.194 → 0.253 | 1.190 → 1.177 | 1.182 | 16 |
+| Loop · 800 | 16.75 | 15.88 | 3.885 → 3.730 | 0.792 → 0.765 | 0.549 → 0.537 | 0.555 | 8 |
+| Sort twice | 119.00 | 42.00 | 7.741 → 7.692 | 3.126 → 3.175 | 6.884 → 6.796 | 6.935 | 3 |
+| OLS | 17.00 | 15.38 | 1.204 → 1.165 | 0.323 → 0.325 | 0.427 → 0.401 | 0.419 | 8 |
 
 </details>
 
 <details>
-<summary><strong>Reproduce the single-thread and auto runs</strong></summary>
+<summary><strong>Reproduce the four-way comparison</strong></summary>
 
 Use the [benchmark script](scripts/bench-mp-workloads.py) with the same [Rustata](https://github.com/AIEconomist/rustata/commit/4ef89a0bec0237a441a62d7527859cd4b2e213e4) and [Rustata/MP](https://github.com/haphap/rustata-mp/commit/23f244afc8e63753aae08f60438b0b3e46e26f49) release builds as above. Replace `stata14` and `stata17` with the commands for your licensed Stata/SE 14.2 and 17.0 installations.
 
@@ -114,18 +116,23 @@ python3 scripts/bench-mp-workloads.py ./upstream/rustata-cli ./target/release/ru
 
 `--stata-se` sets both Rustata builds to one thread and checks the Stata versions, editions and processor counts. On Linux, `--pin` selects the first allowed logical CPU (CPU 0 here). The comparison covers Stata/SE only.
 
-Run the last column separately with the same MP binary. This command needs no Stata installation.
+For the **8- and 32-thread pairs**, `--stata-workloads` selects the same 16 inputs and repeat counts without running Stata. Both builds used CPUs 0–7 at 8 threads and all 32 logical CPUs at 32 threads. MP kept its default automatic scheduling within each session limit. A command may use fewer threads.
+
+```sh
+python3 scripts/bench-mp-workloads.py ./upstream/rustata-cli ./target/release/rustata-cli \
+  --stata-workloads --threads 8 32 --pin --rounds 15 > multi-core.csv
+```
+
+For **MP auto**, the script passes `--mp-threads auto`, leaves `--threads` unset and clears thread overrides from the environment. It verifies the MP setting and records the detected thread limit. All 240 runs reported 32 here.
 
 ```sh
 python3 scripts/bench-mp-workloads.py --mp-auto-only ./target/release/rustata-cli \
   --rounds 15 > mp-auto.csv
 ```
 
-The script passes `--mp-threads auto`, leaves `--threads` unset and clears thread overrides from the environment. It verifies `c(mpthreads_setting)` and records the session limit in the CSV. All 240 auto runs reported a limit of 32. Individual operations can use fewer workers.
+The **2,160 measurements** came from three separate batches using the same inputs and repeat counts. We kept the 960 single-thread and 240 MP auto measurements and added 960 at 8 and 32 threads. Each round shuffled workload and thread combinations. For each pair, the two Rustata builds ran back to back in random order.
 
-The first four columns come from 960 single-thread measurements. The 240 auto measurements used the same inputs and repeat counts in a separate session. Each round shuffled the workloads. The single-thread runs also shuffled the four programs within each workload.
-
-Each measurement used a fresh process and one warm-up. We timed repeated commands, excluding startup, input generation, warm-up and checksums. We divided elapsed time by the repeat count and took the median across 15 rounds. Batching reduces the effect of Stata's millisecond timer resolution. This comparison times three 1024 × 1024 products per run. The [first chart](#mata-matrix-multiplication-benchmarks) times five.
+Each measurement used a fresh process and one warm-up. We timed repeated commands, excluding startup, input generation, warm-up and checksums. We divided elapsed time by the repeat count and took the median across 15 rounds. Batching reduces the effect of Stata's millisecond timer resolution. This comparison times three 1024 × 1024 products per run. The [first chart](#mata-matrix-multiplication-benchmarks) times five in a separate experiment.
 
 </details>
 
@@ -266,7 +273,7 @@ For loops with increasing iteration costs, MP supplements the initial timing wit
 
 ## Numerical checks
 
-**Single-thread and auto runs.** We checked 6,165,517 output values per configuration separately from the timings. Rustata/MP with `auto` matched both single-threaded Rustata builds bit for bit. Against each Stata/SE version, **15 of 16 workloads matched bit for bit and all 16 passed the tolerance below**. Only the three OLS coefficients differed. The maximum normalized error was 4.27 × 10⁻¹⁴.
+**Four-way comparison.** We checked 6,165,517 output values per configuration separately from the timings. Rustata and Rustata/MP matched bit for bit at 1, 8 and 32 threads and in the separate MP `auto` run. Against each Stata/SE version, **15 of 16 workloads matched bit for bit and all 16 passed the tolerance below**. Only the three OLS coefficients differed. The maximum normalized error was 4.27 × 10⁻¹⁴.
 
 **Additional workloads.** In separate checks of the [15 additional workloads](#15-more-workloads), upstream and MP produced identical output bits at all three thread limits. We checked 5,116,941 values per configuration, including full result matrices, loop totals, sorted IDs and keys, and all three OLS coefficients. Against both Stata 14 and Stata 17, 14 of 15 workloads matched bit for bit. Only the OLS coefficients differed, with a maximum normalized error below 4.28 × 10⁻¹⁴.
 

@@ -72,7 +72,7 @@ def workloads():
 
 def stata_workloads():
     # Amortize Stata's millisecond timer resolution on short operations.
-    # Use the same repeat counts in the single-core and MP auto runs.
+    # Use identical batches for the Stata, fixed-thread and MP auto comparisons.
     repeat = {
         "square64": 4096, "square128": 512, "square256": 64, "square512": 12,
         "tall": 12, "wide": 12, "long_dot": 12, "cross": 16, "predict": 128,
@@ -153,12 +153,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", type=Path, nargs="?", help="omit for --mp-auto-only")
     parser.add_argument("mp", type=Path)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--stata-workloads", action="store_true",
+        help="use the 16 Stata comparison workloads for both Rustata builds, without Stata",
+    )
+    mode.add_argument(
         "--mp-auto-only", action="store_true",
         help="run just Rustata/MP on the 16 Stata workloads with --mp-threads auto and no --threads",
     )
     parser.add_argument("--threads", type=int, nargs="+")
-    parser.add_argument(
+    mode.add_argument(
         "--stata-se", nargs=2, metavar=("STATA14", "STATA17"),
         help="compare all four builds at one thread using local Stata/SE 14.2 and 17.0",
     )
@@ -194,7 +199,8 @@ def main():
             if exe is None:
                 parser.error(f"Stata executable not found: {command}")
             builds.append((f"Stata/SE {version}", Path(exe).absolute(), version))
-    cases = stata_workloads() if args.stata_se or args.mp_auto_only else workloads()
+    use_stata_cases = args.stata_se or args.stata_workloads or args.mp_auto_only
+    cases = stata_workloads() if use_stata_cases else workloads()
     limits = [None] if args.mp_auto_only else args.threads
     pairs = [(case, n) for case in cases for n in limits]
     writer = csv.writer(sys.stdout, lineterminator="\n")
