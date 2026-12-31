@@ -42,6 +42,8 @@ The upstream `--threads` option sets the initial session limit. A later `set pro
 
 Large dense real Mata products such as `C = A * B` split into independent row blocks. Each dot product keeps the upstream SIMD kernel and summation order. Sparse products, missing values and the browser build keep their upstream paths. For loops whose iterations become more expensive, Rustata/MP combines the initial timing with a sample three quarters of the way through the remaining work. Only loops added by this estimate use the MP limit. Loops already eligible for upstream parallelism keep the session limit.
 
+Native dense Mata real matrices with at least 512 elements start on a 64-byte boundary when space permits. The buffer reserves up to seven extra doubles per matrix and keeps rows contiguous. Each row starts on a cache line only when its width is a multiple of eight doubles. This layout applies at every thread setting, including `--mp-threads 1`. The browser build keeps the original allocation size.
+
 ## Track upstream
 
 Run `scripts/check-mp-upstream.sh` to fetch `AIEconomist/rustata` into `upstream/master` and preview the merge. Use `--local` for an offline check after fetching. On GitHub, the read-only [upstream check](.github/workflows/mp-upstream.yml) runs daily and on request. Its summary reports incoming commits and possible conflicts. It never merges or pushes.

@@ -10072,8 +10072,12 @@ OUT = f_heavy_polls(16, 15000)
         let vm_cap = MataVm::new();
         let budget = crate::scratch_pool::MAX_SCRATCH_BYTES / 4; // 8 MiB
         let mut w_vm = vm_cap.spawn_parallel_worker(budget, 0);
-        let seed_6m =
-            RealMatrix::from_vec(768, 1024, vec![MataReal::new(1.0); 768 * 1024]).unwrap();
+        // Budget the allocation, including any alignment prefix. Leave
+        // room for that prefix inside the original 6 MiB seed capacity.
+        let cap = 768 * 1024;
+        let mut seed = Vec::with_capacity(cap);
+        seed.resize(cap - crate::cells::padding::<MataReal>(cap), MataReal::ONE);
+        let seed_6m = RealMatrix::from_vec(1, seed.len(), seed).unwrap();
         w_vm.recycle_real_matrix_bounded(seed_6m);
         let retained_before = w_vm.scratch_pool_retained_bytes();
         assert_eq!(retained_before, 6 * 1024 * 1024);
@@ -10097,6 +10101,23 @@ OUT = f_heavy_polls(16, 15000)
             1,
             "second 1.25 MiB buffer must be rejected by capacity check before entering pool"
         );
+    }
+
+    #[test]
+    fn worker_retention_counts_matrix_alignment_space() {
+        let vm = MataVm::new();
+        let len = 768 * 1024;
+        let bytes = len * size_of::<MataReal>();
+        let reserved = (len + crate::cells::padding::<MataReal>(len)) * size_of::<MataReal>();
+        let mut worker = vm.spawn_parallel_worker(reserved, 0);
+        let make = || RealMatrix::filled(768, 1024, MataReal::ONE).unwrap();
+        worker.recycle_real_matrix_bounded(make());
+        assert_eq!(worker.scratch_pool_retained_bytes(), reserved);
+        if reserved > bytes {
+            let mut tight = vm.spawn_parallel_worker(bytes, 0);
+            tight.recycle_real_matrix_bounded(make());
+            assert_eq!(tight.scratch_pool_retained_bytes(), 0);
+        }
     }
 
     #[test]
