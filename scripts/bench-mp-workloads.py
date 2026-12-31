@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Compare two Rustata release CLIs on synthetic data. Write one CSV row per run."""
+
+import argparse
+import csv
+import math
+import os
+from pathlib import Path
+import random
+import re
+import subprocess
+import sys
+import tempfile
+
+MATA = "clear all\nquietly set obs 1\n"
+LOOP = """mata:
+real scalar mp_row(real scalar i) {
+    real scalar j, s
+    s=0
+    for (j=1; j<=i; j++) s=s+sqrt(i*j)
+    return(s)
+}
+real scalar mp_sum(real scalar n) {
+    real scalar i, total
+    total=0
+    for (i=1; i<=n; i++) total=total+mp_row(i)
+    return(total)
+}
+end
+"""
+DATA = """clear all
+quietly set obs 262147
+quietly generate double id = _n
+quietly generate double k = mod(_n*65537, 262147)
+quietly generate double x = mod(_n, 1031)/1031
+quietly generate double z = mod(_n, 7993)/7993
+quietly generate double y = 4 + 2*x - z + mod(_n, 23)/23
+"""
+
+
+def workloads():
+    """Yield a name, setup, timed operation, repeat count and untimed result capture."""
+    for n, reps in [(64, 256), (128, 128), (256, 32), (512, 8), (1023, 3), (1025, 3)]:
+        setup = f"mata: L=(1::{n})*(1..{n})\nmata: A=mod(L,61)\nmata: B=mod(L,47)\n"
+        yield f"square{n}", MATA + setup, "mata: C=A*B\n", reps, ""
+
+    # All three shapes use 512**3 scalar multiplications.
+    for name, n, k, m in [
+        ("tall", 4096, 128, 256),
+        ("wide", 256, 128, 4096),
+        ("long_dot", 128, 8192, 128),
+    ]:
+        setup = f"mata: A=mod((1::{n})*(1..{k}),61)\nmata: B=mod((1::{k})*(1..{m}),47)\n"
+        yield name, MATA + setup, "mata: C=A*B\n", 8, ""
+
+    design = MATA + "mata: X=mod((1::32768)*(1..32),113):-56\n"
+    yield "cross", design, "mata: C=X'*X\n", 8, ""
+    yield "predict", design + "mata: b=(1::32)\n", "mata: C=X*b\n", 32, ""
+    for n in (400, 800):
+        yield f"loop{n}", MATA + LOOP, f"mata: C=mp_sum({n})\n", 16, ""
+    yield "sort", DATA, "sort k\nsort id\n", 4, (
+        'assert id == _n\nassert k == mod(id*65537, 262147)\nmata: C=st_data(.,("id","k"))\n'
+    )
+    yield "ols", DATA, "quietly regress y x z\n", 16, 'mata: C=st_matrix("e(b)")\n'
+
+
+def run(binary, threads, case):
+    name, setup, op, reps, capture = case
+    source = (
+        setup + op + "timer clear 1\ntimer on 1\n" + op * reps + "timer off 1\n"
+        + capture + 'mata: st_numscalar("seconds",timer_value(1)[1])\n'
+        'mata: st_numscalar("check",sum(C))\n'
+        'display "THREADS " c(processors)\n'
+        'display "TIME " %21.12f scalar(seconds)\n'
+        'display "CHECK " %24.16g scalar(check)\n'
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        (path / "bench.do").write_text(source, encoding="utf-8")
+        env = dict(os.environ, HOME=tmp, RUSTATA_STATE_ROOT=str(path / "state"))
+        for key in ("RUSTATA_THREADS", "RAYON_NUM_THREADS", "RUSTATA_MP_THREADS"):
+            env.pop(key, None)
+        result = subprocess.run(
+            [str(binary), "run", "--offline", "--threads", str(threads), "bench.do"],
+            cwd=path, env=env, capture_output=True, text=True, timeout=120,
+        )
+    fields = dict(re.findall(r"^(THREADS|TIME|CHECK) +([^\s]+)", result.stdout, re.M))
+    if result.returncode or fields.get("THREADS") != str(threads):
+        raise RuntimeError(f"{binary} {name}: {result.stderr} {result.stdout[-500:]}")
+    ms = float(fields["TIME"]) * 1000 / reps
+    check = float(fields["CHECK"])
+    if not math.isfinite(ms) or ms <= 0 or not math.isfinite(check):
+        raise ValueError(f"{name}: invalid timing or checksum {fields}")
+    return ms, check
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("upstream", type=Path)
+    parser.add_argument("mp", type=Path)
+    parser.add_argument("--threads", type=int, nargs="+", default=[1, 8, 32])
+    parser.add_argument("--rounds", type=int, default=15)
+    parser.add_argument("--pin", action="store_true", help="use the first N allowed CPUs on Linux")
+    args = parser.parse_args()
+    if args.rounds < 1 or min(args.threads) < 1:
+        parser.error("rounds and thread counts must be positive")
+    if args.pin and not hasattr(os, "sched_setaffinity"):
+        parser.error("--pin requires sched_setaffinity")
+    cpus = sorted(os.sched_getaffinity(0)) if args.pin else []
+    if args.pin and max(args.threads) > len(cpus):
+        parser.error("fewer CPUs available than requested")
+    builds = [("Rustata", args.upstream.resolve()), ("Rustata/MP", args.mp.resolve())]
+    pairs = [(case, n) for case in workloads() for n in args.threads]
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(["round", "workload", "threads", "build", "repetitions", "ms", "checksum"])
+    rng = random.Random(745713)
+    checks = {}
+    for rd in range(1, args.rounds + 1):
+        rng.shuffle(pairs)
+        for case, n in pairs:
+            if args.pin:
+                os.sched_setaffinity(0, cpus[:n])
+            rng.shuffle(builds)
+            for label, binary in builds:
+                ms, check = run(binary, n, case)
+                reference = checks.setdefault(case[0], check)
+                if not math.isclose(check, reference, rel_tol=1e-12, abs_tol=1e-12):
+                    raise ValueError(f"{case[0]}: {check} differs from {reference}")
+                writer.writerow([rd, case[0], n, label, case[3], f"{ms:.9f}", check])
+        sys.stdout.flush()
+        print(f"Completed round {rd}/{args.rounds}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

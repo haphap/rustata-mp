@@ -2,7 +2,7 @@
 
 Rustata/MP runs Stata do-files and uses multiple CPU cores for dense Mata matrix products and selected loops. It tracks the `master` branch of [Rustata](https://github.com/AIEconomist/rustata).
 
-[Build and run](#run-rustatamp) · [Thread controls](#thread-controls) · [Numerical checks](#numerical-checks) · [Track upstream](#track-upstream)
+[15 more workloads](#15-more-workloads) · [Build and run](#run-rustatamp) · [Thread controls](#thread-controls) · [Numerical checks](#numerical-checks) · [Track upstream](#track-upstream)
 
 ## Mata matrix multiplication benchmarks
 
@@ -54,6 +54,86 @@ A separate eight-thread experiment measured the effect on a 1024 × 1024 product
 A longer follow-up with 48 balanced groups and 32 timed products per run measured a **0.33%** difference (95% bootstrap interval −0.40% to +0.83%).
 
 On native builds, dense real matrices with at least 512 elements reserve up to seven extra doubles to align the first element to 64 bytes when space permits. Rows remain contiguous. Widths of 1023 and 1025 doubles saw little benefit. Constructing the inputs alone took about 3–5% longer. Including construction and one 1024 × 1024 product, the eight-thread default went from 15.12 to 13.85 ms.
+
+</details>
+
+## 15 more workloads
+
+[Square matrices](#square-matrices) · [Matrix shapes](#matrix-shapes) · [Loops and data commands](#loops-and-data-commands) · [Benchmark script](scripts/bench-mp-workloads.py)
+
+We compared upstream Rustata with the aligned MP build at the same thread limit. **1× means equal time.** Above 1×, MP was faster. Below 1×, upstream was faster. Small differences around 1× can vary between runs.
+
+### Square matrices
+
+Increasing the thread limit helped larger products. At 256 × 256, MP took **0.117 ms with 8 threads** and **0.212 ms with 32**. At 1025 × 1025, the order reversed. MP took **9.62 ms with 8 threads** and **5.72 ms with 32**.
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/images/mp-square-scaling-mobile.svg">
+  <img src="docs/images/mp-square-scaling.svg" width="880" alt="Speedup over upstream at 1, 8 and 32 threads. The 64 × 64 case stayed near 1×. At 256 × 256 the ratios were 1.02×, 5.93× and 3.31×. At 1024 × 1024 they were 1.21×, 8.43× and 11.83×.">
+</picture>
+
+The 1024 × 1024 row repeats the [original benchmark](#mata-matrix-multiplication-benchmarks). Each cell compares two builds at the thread limit shown above it.
+
+### Matrix shapes
+
+Each product below uses **134,217,728 scalar multiplications**. At 8 threads, the largest speedup came from a wide result with 256 rows and 4096 columns. The 512 × 512 product had the lowest elapsed time.
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/images/mp-shapes-mobile.svg">
+  <img src="docs/images/mp-shapes.svg" width="880" alt="Eight-thread speedups by output shape. 512 × 512 reached 6.73×, 4096 × 256 reached 6.07×, 256 × 4096 reached 7.90× and 128 × 128 reached 6.99×.">
+</picture>
+
+For an output with `n` rows, `m` columns and `k` terms per cell, the inputs are `n × k` and `k × m`. All four rows use the same time scale.
+
+### Loops and data commands
+
+At 8 threads, the 400-iteration Mata loop ran **4.83× as fast** in MP. In separate worker checks, upstream ran this loop serially. At 800 iterations both builds used parallel workers and their times were nearly identical.
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/images/mp-commands-mobile.svg">
+  <img src="docs/images/mp-commands.svg" width="880" alt="Eight-thread speedups. The 400- and 800-iteration loops measured 4.83× and 1.01×. The cross-product and prediction measured 1.00× each, sorting 1.03× and OLS 0.99×.">
+</picture>
+
+Compare bars **within each row**. The cross-product `X′X` and predictions `Xb` use the same 32,768 × 32 matrix. Sorting orders the rows by a permuted key and then restores their original order. Ordinary least squares (OLS) fits two predictors and an intercept.
+
+<details>
+<summary><strong>All 15 workloads at 1, 8 and 32 threads</strong></summary>
+
+Median milliseconds per operation, **Rustata → Rustata/MP**. Ratios in the figures use unrounded medians.
+
+| Workload | 1 thread | 8 threads | 32 threads |
+| --- | ---: | ---: | ---: |
+| 64 × 64 | 0.0114 → 0.0112 | 0.0112 → 0.0111 | 0.0112 → 0.0110 |
+| 128 × 128 | 0.0782 → 0.0769 | 0.0776 → 0.0201 | 0.0789 → 0.0741 |
+| 256 × 256 | 0.691 → 0.675 | 0.696 → 0.117 | 0.700 → 0.212 |
+| 512 × 512 | 5.833 → 5.791 | 5.996 → 0.890 | 6.000 → 0.851 |
+| 1023 × 1023 | 55.904 → 56.191 | 56.333 → 8.888 | 56.422 → 5.645 |
+| 1025 × 1025 | 57.377 → 57.614 | 57.234 → 9.623 | 57.326 → 5.716 |
+| 4096 × 256 · 128 terms | 6.049 → 5.948 | 6.275 → 1.033 | 6.241 → 1.235 |
+| 256 × 4096 · 128 terms | 9.217 → 7.220 | 9.569 → 1.211 | 9.458 → 1.347 |
+| 128 × 128 · 8192 terms | 8.513 → 7.386 | 8.605 → 1.231 | 8.705 → 0.791 |
+| Cross-product | 0.778 → 0.774 | 0.777 → 0.779 | 0.774 → 0.776 |
+| Prediction | 0.164 → 0.165 | 0.164 → 0.164 | 0.165 → 0.164 |
+| Loop · 400 | 1.071 → 1.035 | 1.212 → 0.251 | 1.195 → 1.198 |
+| Loop · 800 | 3.950 → 3.717 | 0.789 → 0.783 | 0.558 → 0.547 |
+| Sort twice | 7.669 → 7.794 | 3.166 → 3.076 | 6.902 → 6.851 |
+| OLS | 1.177 → 1.176 | 0.292 → 0.295 | 0.377 → 0.359 |
+
+</details>
+
+<details>
+<summary><strong>Reproduce the 15-workload comparison</strong></summary>
+
+Use the [Python 3 benchmark script](scripts/bench-mp-workloads.py) with the [upstream](https://github.com/AIEconomist/rustata/commit/4ef89a0bec0237a441a62d7527859cd4b2e213e4) and [MP](https://github.com/haphap/rustata-mp/commit/23f244afc8e63753aae08f60438b0b3e46e26f49) release binaries, in that order. It uses the Python standard library and generates synthetic inputs in temporary directories.
+
+```sh
+python3 scripts/bench-mp-workloads.py ./upstream/rustata-cli ./target/release/rustata-cli \
+  --threads 1 8 32 --rounds 15 --pin > timings.csv
+```
+
+Use thread counts available on your machine. On Linux, `--pin` selects the first N allowed logical CPUs. Omit it on other systems. We used the same Ryzen 9 7950X and CPU placement as the first chart. MP used its default automatic scheduling.
+
+The 15 workloads, three thread limits, two builds and 15 rounds produced **1,350 timings**. Each round shuffled the workload and thread combinations. The two builds ran back to back in random order, each in a fresh process. The script warmed up once and timed repeated operations. Setup, warm-up and checksum checks were outside the timer. The script writes the repeat count, mean milliseconds per operation and checksum for every run to the output CSV.
 
 </details>
 
@@ -114,7 +194,9 @@ For loops with increasing iteration costs, MP supplements the initial timing wit
 
 ## Numerical checks
 
-The two MP builds immediately before and after alignment produced **bit-for-bit identical results** across 43 synthetic cases. We compared 5,899,418 output values per configuration at 1, 8 and 32 threads, with the MP option omitted and with explicit `auto`.
+**Additional workloads.** In separate checks of the 15 workloads above, upstream and MP produced identical output bits at all three thread limits. We checked 5,116,941 values per configuration, including full result matrices, loop totals, sorted IDs and keys, and all three OLS coefficients. Against both Stata 14 and Stata 17, 14 of 15 workloads matched bit for bit. Only the OLS coefficients differed, with a maximum normalized error below 4.28 × 10⁻¹⁴.
+
+**Matrix test suite.** The two MP builds immediately before and after alignment produced **bit-for-bit identical results** across 43 synthetic cases. We compared 5,899,418 output values per configuration at 1, 8 and 32 threads, with the MP option omitted and with explicit `auto`.
 
 | Reference | Bit-for-bit matches | Matches within tolerance |
 | --- | ---: | ---: |

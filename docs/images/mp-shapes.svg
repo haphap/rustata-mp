@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="383" viewBox="0 0 880 383" role="img" aria-labelledby="title description">
+  <title id="title">Four multiplication shapes with the same arithmetic count at 8 threads</title>
+  <desc id="description">All bars share a 10 ms scale. Shorter bars are faster. The ratio compares upstream Rustata with Rustata/MP at eight threads.</desc>
+  <style>
+    text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #1b1b19 }
+    .paper { fill: #fbfaf6 }
+    .rule { stroke: #dbd9d0 }
+    .head { font-size: 14px; fill: #585852; font-weight: 600 }
+    .session { font-size: 19px; font-weight: 700 }
+    .engine { font-size: 17px; font-weight: 600 }
+    .time { font-family: "JetBrains Mono", ui-monospace, Consolas, "Liberation Mono", monospace; font-size: 17px; font-weight: 600 }
+    .ratio { font-family: "Source Serif 4", "DejaVu Serif", Cambria, Georgia, serif; font-size: 32px; font-weight: bold; letter-spacing: -1px; fill: #be3417 }
+    .track { fill: #ebe8e0 }
+    .base { fill: #1e4696 }
+    .mp { fill: #be3417 }
+    .base-text { fill: #163675 }
+    .mp-text { fill: #9e2811 }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #f4f1eb }
+      .paper { fill: #191e25 }
+      .rule { stroke: #3b434d }
+      .head { fill: #c1c8d0 }
+      .track { fill: #303741 }
+      .base { fill: #729feb }
+      .mp { fill: #ff8062 }
+      .base-text { fill: #a1c4ff }
+      .mp-text, .ratio { fill: #ff987f }
+    }
+    .name {font-size: 17px; font-weight: 700}
+    .detail {font-size: 14px; fill: #585852}
+    .ratio {font-size: 30px}
+    .near {fill: #55534e}
+    @media (prefers-color-scheme: dark) {
+      .near, .detail {fill: #c1c8d0}
+    }
+  </style>
+  <rect class="paper" width="880" height="383" rx="10"/>
+  <text class="head" x="26" y="28" text-anchor="start">Output matrix</text>
+  <text class="head" x="214" y="28" text-anchor="start">Build</text>
+  <text class="head" x="328" y="28" text-anchor="start">Median time · shared scale</text>
+  <text class="head" x="795" y="28" text-anchor="middle">Speedup</text>
+  <path class="rule" d="M26 45.5H854"/>
+  <text class="name" x="26" y="82" text-anchor="start">512 × 512</text>
+  <text class="detail" x="26" y="103" text-anchor="start">512 terms per cell</text>
+  <text class="ratio" x="795" y="96" text-anchor="middle">6.73×</text>
+  <text class="engine base-text" x="214" y="78" text-anchor="start">Rustata</text>
+  <rect class="track" x="328" y="65" width="284" height="15"/>
+  <rect class="base" x="328" y="65" width="170.278" height="15"/>
+  <text class="time base-text" x="720" y="78" text-anchor="end">5.996 ms</text>
+  <text class="engine mp-text" x="214" y="106" text-anchor="start">Rustata/MP</text>
+  <rect class="track" x="328" y="93" width="284" height="15"/>
+  <rect class="mp" x="328" y="93" width="25.284" height="15"/>
+  <text class="time mp-text" x="720" y="106" text-anchor="end">0.890 ms</text>
+  <path class="rule" d="M26 127.5H854"/>
+  <text class="name" x="26" y="164" text-anchor="start">4096 × 256</text>
+  <text class="detail" x="26" y="185" text-anchor="start">128 terms per cell</text>
+  <text class="ratio" x="795" y="178" text-anchor="middle">6.07×</text>
+  <text class="engine base-text" x="214" y="160" text-anchor="start">Rustata</text>
+  <rect class="track" x="328" y="147" width="284" height="15"/>
+  <rect class="base" x="328" y="147" width="178.212" height="15"/>
+  <text class="time base-text" x="720" y="160" text-anchor="end">6.275 ms</text>
+  <text class="engine mp-text" x="214" y="188" text-anchor="start">Rustata/MP</text>
+  <rect class="track" x="328" y="175" width="284" height="15"/>
+  <rect class="mp" x="328" y="175" width="29.34" height="15"/>
+  <text class="time mp-text" x="720" y="188" text-anchor="end">1.033 ms</text>
+  <path class="rule" d="M26 209.5H854"/>
+  <text class="name" x="26" y="246" text-anchor="start">256 × 4096</text>
+  <text class="detail" x="26" y="267" text-anchor="start">128 terms per cell</text>
+  <text class="ratio" x="795" y="260" text-anchor="middle">7.90×</text>
+  <text class="engine base-text" x="214" y="242" text-anchor="start">Rustata</text>
+  <rect class="track" x="328" y="229" width="284" height="15"/>
+  <rect class="base" x="328" y="229" width="271.757" height="15"/>
+  <text class="time base-text" x="720" y="242" text-anchor="end">9.569 ms</text>
+  <text class="engine mp-text" x="214" y="270" text-anchor="start">Rustata/MP</text>
+  <rect class="track" x="328" y="257" width="284" height="15"/>
+  <rect class="mp" x="328" y="257" width="34.396" height="15"/>
+  <text class="time mp-text" x="720" y="270" text-anchor="end">1.211 ms</text>
+  <path class="rule" d="M26 291.5H854"/>
+  <text class="name" x="26" y="328" text-anchor="start">128 × 128</text>
+  <text class="detail" x="26" y="349" text-anchor="start">8192 terms per cell</text>
+  <text class="ratio" x="795" y="342" text-anchor="middle">6.99×</text>
+  <text class="engine base-text" x="214" y="324" text-anchor="start">Rustata</text>
+  <rect class="track" x="328" y="311" width="284" height="15"/>
+  <rect class="base" x="328" y="311" width="244.39" height="15"/>
+  <text class="time base-text" x="720" y="324" text-anchor="end">8.605 ms</text>
+  <text class="engine mp-text" x="214" y="352" text-anchor="start">Rustata/MP</text>
+  <rect class="track" x="328" y="339" width="284" height="15"/>
+  <rect class="mp" x="328" y="339" width="34.956" height="15"/>
+  <text class="time mp-text" x="720" y="352" text-anchor="end">1.231 ms</text>
+</svg>

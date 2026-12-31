@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="360" viewBox="0 0 880 360" role="img" aria-labelledby="title description">
+  <title id="title">Speedup over upstream Rustata by square matrix size and session limit</title>
+  <desc id="description">Each cell is the upstream median divided by the Rustata/MP median. A ratio of 1 means equal times. Higher is faster.</desc>
+  <style>
+    text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #1b1b19 }
+    .paper { fill: #fbfaf6 }
+    .rule { stroke: #dbd9d0 }
+    .head { font-size: 14px; fill: #585852; font-weight: 600 }
+    .session { font-size: 19px; font-weight: 700 }
+    .engine { font-size: 17px; font-weight: 600 }
+    .time { font-family: "JetBrains Mono", ui-monospace, Consolas, "Liberation Mono", monospace; font-size: 17px; font-weight: 600 }
+    .ratio { font-family: "Source Serif 4", "DejaVu Serif", Cambria, Georgia, serif; font-size: 32px; font-weight: bold; letter-spacing: -1px; fill: #be3417 }
+    .track { fill: #ebe8e0 }
+    .base { fill: #1e4696 }
+    .mp { fill: #be3417 }
+    .base-text { fill: #163675 }
+    .mp-text { fill: #9e2811 }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #f4f1eb }
+      .paper { fill: #191e25 }
+      .rule { stroke: #3b434d }
+      .head { fill: #c1c8d0 }
+      .track { fill: #303741 }
+      .base { fill: #729feb }
+      .mp { fill: #ff8062 }
+      .base-text { fill: #a1c4ff }
+      .mp-text, .ratio { fill: #ff987f }
+    }
+    .size {font-size: 17px; font-weight: 600}
+    .value {font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums}
+    .low {fill: #ebe8e0}
+    .mid {fill: #f3c6b5}
+    .strong {fill: #bd492a}
+    .high {fill: #aa2e17}
+    .on-red {fill: #fff}
+    .on-peach {fill: #662511}
+    @media (prefers-color-scheme: dark) {
+      .low {fill: #303741}
+      .mid {fill: #6a362b}
+      .on-peach {fill: #ffe6dd}
+    }
+  </style>
+  <rect class="paper" width="880" height="360" rx="10"/>
+  <text class="head" x="26" y="30" text-anchor="start">Matrix size</text>
+  <text class="head" x="308" y="30" text-anchor="middle">1 thread</text>
+  <text class="head" x="523" y="30" text-anchor="middle">8 threads</text>
+  <text class="head" x="738" y="30" text-anchor="middle">32 threads</text>
+  <text class="size" x="26" y="71" text-anchor="start">64 × 64</text>
+  <rect class="low" x="203" y="48" width="211" height="39"/>
+  <text class="value" x="308" y="73" text-anchor="middle">1.02×</text>
+  <rect class="low" x="418" y="48" width="211" height="39"/>
+  <text class="value" x="523" y="73" text-anchor="middle">1.01×</text>
+  <rect class="low" x="633" y="48" width="211" height="39"/>
+  <text class="value" x="738" y="73" text-anchor="middle">1.02×</text>
+  <text class="size" x="26" y="114" text-anchor="start">128 × 128</text>
+  <rect class="low" x="203" y="91" width="211" height="39"/>
+  <text class="value" x="308" y="116" text-anchor="middle">1.02×</text>
+  <rect class="mid" x="418" y="91" width="211" height="39"/>
+  <text class="value on-peach" x="523" y="116" text-anchor="middle">3.86×</text>
+  <rect class="low" x="633" y="91" width="211" height="39"/>
+  <text class="value" x="738" y="116" text-anchor="middle">1.07×</text>
+  <text class="size" x="26" y="157" text-anchor="start">256 × 256</text>
+  <rect class="low" x="203" y="134" width="211" height="39"/>
+  <text class="value" x="308" y="159" text-anchor="middle">1.02×</text>
+  <rect class="strong" x="418" y="134" width="211" height="39"/>
+  <text class="value on-red" x="523" y="159" text-anchor="middle">5.93×</text>
+  <rect class="mid" x="633" y="134" width="211" height="39"/>
+  <text class="value on-peach" x="738" y="159" text-anchor="middle">3.31×</text>
+  <text class="size" x="26" y="200" text-anchor="start">512 × 512</text>
+  <rect class="low" x="203" y="177" width="211" height="39"/>
+  <text class="value" x="308" y="202" text-anchor="middle">1.01×</text>
+  <rect class="strong" x="418" y="177" width="211" height="39"/>
+  <text class="value on-red" x="523" y="202" text-anchor="middle">6.73×</text>
+  <rect class="strong" x="633" y="177" width="211" height="39"/>
+  <text class="value on-red" x="738" y="202" text-anchor="middle">7.05×</text>
+  <text class="size" x="26" y="243" text-anchor="start">1023 × 1023</text>
+  <rect class="low" x="203" y="220" width="211" height="39"/>
+  <text class="value" x="308" y="245" text-anchor="middle">0.99×</text>
+  <rect class="strong" x="418" y="220" width="211" height="39"/>
+  <text class="value on-red" x="523" y="245" text-anchor="middle">6.34×</text>
+  <rect class="high" x="633" y="220" width="211" height="39"/>
+  <text class="value on-red" x="738" y="245" text-anchor="middle">9.99×</text>
+  <text class="size" x="26" y="286" text-anchor="start">1024 × 1024</text>
+  <rect class="mid" x="203" y="263" width="211" height="39"/>
+  <text class="value on-peach" x="308" y="288" text-anchor="middle">1.21×</text>
+  <rect class="high" x="418" y="263" width="211" height="39"/>
+  <text class="value on-red" x="523" y="288" text-anchor="middle">8.43×</text>
+  <rect class="high" x="633" y="263" width="211" height="39"/>
+  <text class="value on-red" x="738" y="288" text-anchor="middle">11.83×</text>
+  <text class="size" x="26" y="329" text-anchor="start">1025 × 1025</text>
+  <rect class="low" x="203" y="306" width="211" height="39"/>
+  <text class="value" x="308" y="331" text-anchor="middle">1.00×</text>
+  <rect class="strong" x="418" y="306" width="211" height="39"/>
+  <text class="value on-red" x="523" y="331" text-anchor="middle">5.95×</text>
+  <rect class="high" x="633" y="306" width="211" height="39"/>
+  <text class="value on-red" x="738" y="331" text-anchor="middle">10.03×</text>
+</svg>

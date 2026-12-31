@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="704" viewBox="0 0 390 704" role="img" aria-labelledby="title description">
+  <title id="title">Mata loops, matrix operations, sorting and OLS at 8 threads</title>
+  <desc id="description">Each pair has its own scale. Shorter bars are faster. The ratio compares upstream Rustata with Rustata/MP at eight threads.</desc>
+  <style>
+    text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #1b1b19 }
+    .paper { fill: #fbfaf6 }
+    .rule { stroke: #dbd9d0 }
+    .head { font-size: 13px; fill: #585852; font-weight: 600 }
+    .session { font-size: 17px; font-weight: 700 }
+    .engine { font-size: 15px; font-weight: 600 }
+    .time { font-family: "JetBrains Mono", ui-monospace, Consolas, "Liberation Mono", monospace; font-size: 14px; font-weight: 600 }
+    .ratio { font-family: "Source Serif 4", "DejaVu Serif", Cambria, Georgia, serif; font-size: 25px; font-weight: bold; letter-spacing: -1px; fill: #be3417 }
+    .track { fill: #ebe8e0 }
+    .base { fill: #1e4696 }
+    .mp { fill: #be3417 }
+    .base-text { fill: #163675 }
+    .mp-text { fill: #9e2811 }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #f4f1eb }
+      .paper { fill: #191e25 }
+      .rule { stroke: #3b434d }
+      .head { fill: #c1c8d0 }
+      .track { fill: #303741 }
+      .base { fill: #729feb }
+      .mp { fill: #ff8062 }
+      .base-text { fill: #a1c4ff }
+      .mp-text, .ratio { fill: #ff987f }
+    }
+    .name {font-size: 16px; font-weight: 700}
+    .detail {font-size: 13px; fill: #585852}
+    .ratio {font-size: 23px}
+    .near {fill: #55534e}
+    @media (prefers-color-scheme: dark) {
+      .near, .detail {fill: #c1c8d0}
+    }
+  </style>
+  <rect class="paper" width="390" height="704" rx="10"/>
+  <text class="head" x="15" y="25" text-anchor="start">8 threads · median time</text>
+  <text class="head" x="375" y="25" text-anchor="end">Speedup</text>
+  <path class="rule" d="M15 40.5H375"/>
+  <text class="name" x="15" y="69" text-anchor="start">Mata loop</text>
+  <text class="detail" x="134" y="69" text-anchor="start">400 iterations</text>
+  <text class="ratio" x="375" y="70" text-anchor="end">4.83×</text>
+  <text class="engine base-text" x="15" y="100" text-anchor="start">Rustata</text>
+  <rect class="track" x="112" y="89" width="173" height="12"/>
+  <rect class="base" x="112" y="89" width="173.0" height="12"/>
+  <text class="time base-text" x="375" y="100" text-anchor="end">1.212 ms</text>
+  <text class="engine mp-text" x="15" y="128" text-anchor="start">Rustata/MP</text>
+  <rect class="track" x="112" y="117" width="173" height="12"/>
+  <rect class="mp" x="112" y="117" width="35.845" height="12"/>
+  <text class="time mp-text" x="375" y="128" text-anchor="end">0.251 ms</text>
+  <path class="rule" d="M15 149.5H375"/>
+  <text class="name" x="15" y="178" text-anchor="start">Mata loop</text>
+  <text class="detail" x="134" y="178" text-anchor="start">800 iterations</text>
+  <text class="ratio near" x="375" y="179" text-anchor="end">1.01×</text>
+  <text class="engine base-text" x="15" y="209" text-anchor="start">Rustata</text>
+  <rect class="track" x="112" y="198" width="173" height="12"/>
+  <rect class="base" x="112" y="198" width="173.0" height="12"/>
+  <text class="time base-text" x="375" y="209" text-anchor="end">0.789 ms</text>
+  <text class="engine mp-text" x="15" y="237" text-anchor="start">Rustata/MP</text>
+  <rect class="track" x="112" y="226" width="173" height="12"/>
+  <rect class="mp" x="112" y="226" width="171.543" height="12"/>
+  <text class="time mp-text" x="375" y="237" text-anchor="end">0.783 ms</text>
+  <path class="rule" d="M15 258.5H375"/>
+  <text class="name" x="15" y="287" text-anchor="start">X′X</text>
+  <text class="detail" x="134" y="287" text-anchor="start">32,768 × 32</text>
+  <text class="ratio near" x="375" y="288" text-anchor="end">1.00×</text>
+  <text class="engine base-text" x="15" y="318" text-anchor="start">Rustata</text>
+  <rect class="track" x="112" y="307" width="173" height="12"/>
+  <rect class="base" x="112" y="307" width="172.652" height="12"/>
+  <text class="time base-text" x="375" y="318" text-anchor="end">0.777 ms</text>
+  <text class="engine mp-text" x="15" y="346" text-anchor="start">Rustata/MP</text>
+  <rect class="track" x="112" y="335" width="173" height="12"/>
+  <rect class="mp" x="112" y="335" width="173.0" height="12"/>
+  <text class="time mp-text" x="375" y="346" text-anchor="end">0.779 ms</text>
+  <path class="rule" d="M15 367.5H375"/>
+  <text class="name" x="15" y="396" text-anchor="start">Xb</text>
+  <text class="detail" x="134" y="396" text-anchor="start">32,768 rows</text>
+  <text class="ratio near" x="375" y="397" text-anchor="end">1.00×</text>
+  <text class="engine base-text" x="15" y="427" text-anchor="start">Rustata</text>
+  <rect class="track" x="112" y="416" width="173" height="12"/>
+  <rect class="base" x="112" y="416" width="173.0" height="12"/>
+  <text class="time base-text" x="375" y="427" text-anchor="end">0.164 ms</text>
+  <text class="engine mp-text" x="15" y="455" text-anchor="start">Rustata/MP</text>
+  <rect class="track" x="112" y="444" width="173" height="12"/>
+  <rect class="mp" x="112" y="444" width="172.439" height="12"/>
+  <text class="time mp-text" x="375" y="455" text-anchor="end">0.164 ms</text>
+  <path class="rule" d="M15 476.5H375"/>
+  <text class="name" x="15" y="505" text-anchor="start">Sort twice</text>
+  <text class="detail" x="134" y="505" text-anchor="start">262,147 rows</text>
+  <text class="ratio near" x="375" y="506" text-anchor="end">1.03×</text>
+  <text class="engine base-text" x="15" y="536" text-anchor="start">Rustata</text>
+  <rect class="track" x="112" y="525" width="173" height="12"/>
+  <rect class="base" x="112" y="525" width="173.0" height="12"/>
+  <text class="time base-text" x="375" y="536" text-anchor="end">3.166 ms</text>
+  <text class="engine mp-text" x="15" y="564" text-anchor="start">Rustata/MP</text>
+  <rect class="track" x="112" y="553" width="173" height="12"/>
+  <rect class="mp" x="112" y="553" width="168.097" height="12"/>
+  <text class="time mp-text" x="375" y="564" text-anchor="end">3.076 ms</text>
+  <path class="rule" d="M15 585.5H375"/>
+  <text class="name" x="15" y="614" text-anchor="start">OLS</text>
+  <text class="detail" x="134" y="614" text-anchor="start">262,147 rows</text>
+  <text class="ratio near" x="375" y="615" text-anchor="end">0.99×</text>
+  <text class="engine base-text" x="15" y="645" text-anchor="start">Rustata</text>
+  <rect class="track" x="112" y="634" width="173" height="12"/>
+  <rect class="base" x="112" y="634" width="171.297" height="12"/>
+  <text class="time base-text" x="375" y="645" text-anchor="end">0.292 ms</text>
+  <text class="engine mp-text" x="15" y="673" text-anchor="start">Rustata/MP</text>
+  <rect class="track" x="112" y="662" width="173" height="12"/>
+  <rect class="mp" x="112" y="662" width="173.0" height="12"/>
+  <text class="time mp-text" x="375" y="673" text-anchor="end">0.295 ms</text>
+</svg>
