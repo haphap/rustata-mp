@@ -1,4 +1,37 @@
-# Rustata
+# Rustata/MP
+
+Rustata/MP is an independent build of [Rustata](https://github.com/AIEconomist/rustata) focused on CPU multithreading. It follows the upstream `master` branch for language support, estimators and fixes. The MP changes are confined to parallel execution and its tests.
+
+## Run Rustata/MP
+
+```sh
+git config core.hooksPath .githooks
+cargo build --locked --release --bin rustata-cli
+./target/release/rustata-cli run analysis.do
+```
+
+Native Mata sessions split large, dense real matrix products such as `C = A * B` into independent groups of rows. Each dot product keeps the upstream SIMD kernel and its summation order. The scheduler uses the existing worker pool, honors `set processors` and falls back to serial execution for small products or an unavailable pool. Use `set processors 1` to compare with a single thread. Sparse products, missing values and the browser build keep their upstream paths.
+
+## Track upstream
+
+Run `scripts/check-mp-upstream.sh` to fetch `AIEconomist/rustata` into `upstream/master` and preview the merge. Use `--local` for an offline check after fetching. On GitHub, the read-only [upstream check](.github/workflows/mp-upstream.yml) runs daily and on request. Its summary reports incoming commits and possible conflicts. It never merges or pushes.
+
+Review incoming changes on a separate branch. Keep the original upstream commits and use a merge commit to make the next comparison straightforward.
+
+```sh
+git switch main
+scripts/check-mp-upstream.sh
+git switch -c sync/rustata-$(git rev-parse --short upstream/master)
+git merge --no-ff upstream/master
+cargo test --locked -p rustata-kernel --test adaptive_mata_products
+scripts/run-gates.sh
+```
+
+If the preview reports conflicts, inspect them on the sync branch and resolve them before testing. Compare the result with `git diff upstream/master...HEAD` before integrating it into `main`. The [upstream contribution guide](CONTRIBUTING.md) covers the clean-room rules.
+
+## Upstream Rustata
+
+The documentation below describes the upstream project. Its hosted app, installers and benchmarks belong to upstream. Build the source above to run Rustata/MP.
 
 Rustata runs Stata do-files without Stata. It's a free, open-source engine written in Rust, with a browser version, a desktop app and a command-line program.
 

@@ -1,0 +1,31 @@
+name: Check Rustata upstream
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check upstream history and merge conflicts
+        shell: bash
+        run: |
+          set -o pipefail
+          scripts/check-mp-upstream.sh 2>&1 | tee "$RUNNER_TEMP/mp-upstream.txt"
+      - name: Summarize upstream changes
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/mp-upstream.txt" ]]; then
+            sed 's/^/    /' "$RUNNER_TEMP/mp-upstream.txt" >> "$GITHUB_STEP_SUMMARY"
+          fi
