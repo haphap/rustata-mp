@@ -1765,7 +1765,7 @@ pub(crate) fn matmul_finite_simd_with_scratch(
         })
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let parallel = scheduler.and_then(|(threads, run)| run(threads, k, m, &mut out, &fill));
+    let parallel = scheduler.and_then(|(pool, limit, run)| run(pool, limit, k, m, &mut out, &fill));
     #[cfg(target_arch = "wasm32")]
     let parallel = None;
     let has_missing = parallel.unwrap_or_else(|| fill(0, &mut out));

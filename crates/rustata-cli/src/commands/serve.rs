@@ -168,6 +168,9 @@ pub struct ServeArgs {
     /// `RUSTATA_THREADS` and `RAYON_NUM_THREADS`).
     #[arg(long, value_name = "N")]
     pub threads: Option<usize>,
+
+    #[command(flatten)]
+    pub mp: super::MpOptions,
 }
 
 /// Run `rustata-cli serve` until the process is terminated.
@@ -235,6 +238,7 @@ struct ServeConfig {
     shell_policy: ShellPolicy,
     network_policy: NetworkPolicy,
     threads: Option<usize>,
+    mp_threads: rustata_kernel::parallel::MpThreads,
 }
 
 impl ServeConfig {
@@ -293,6 +297,7 @@ impl ServeConfig {
             shell_policy,
             network_policy,
             threads: args.threads,
+            mp_threads: args.mp.mp_threads,
         })
     }
 }
@@ -930,6 +935,7 @@ async fn serve(config: ServeConfig, mode: OutputMode) -> Result<(), StartupError
     protocol.shell_policy = config.shell_policy;
     protocol.network_policy = config.network_policy;
     protocol.threads = config.threads;
+    protocol.mp_threads = config.mp_threads;
     let session = Arc::new(ProtocolSession::start(protocol).map_err(|err| {
         StartupError::new(
             RC_IO,

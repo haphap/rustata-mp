@@ -6088,9 +6088,13 @@ impl MataHost for StataSession {
         Self::processors(self)
     }
 
+    fn mp_threads(&self) -> usize {
+        Self::mp_threads(self)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn product_rows(&self) -> Option<rustata_mata::host::ProductRows> {
-        (self.processors() > 1).then_some(crate::mata_products::dispatch)
+        (self.mp_threads() > 1).then_some(crate::mata_products::dispatch)
     }
 
     fn cancel_poll(&self) -> Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {

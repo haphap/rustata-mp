@@ -41,6 +41,9 @@ pub struct RunCommandArgs {
     #[arg(long, value_name = "N")]
     pub threads: Option<usize>,
 
+    #[command(flatten)]
+    pub mp: super::MpOptions,
+
     /// Disable live network package fetches (`ssc` / `net` over HTTPS); only local mirrors and
     /// built-in native companions are permitted.
     #[arg(long)]
@@ -78,6 +81,7 @@ pub fn run(args: RunCommandArgs, mode: OutputMode) -> CliResult {
     {
         return emit_error("eval", err.rc(), err.to_string(), mode);
     }
+    session.set_mp_threads(args.mp.mp_threads);
     let policy = if args.prefer_ado {
         CommunityDispatchPolicy::PreferAdo
     } else if args.prefer_native {

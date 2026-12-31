@@ -1131,6 +1131,7 @@ pub struct StataSession {
     processors_max: usize,
     /// Active CPU processor count (`c(processors)`, controlled by `set processors` / `--threads` / `RUSTATA_THREADS`).
     processors: usize,
+    mp_threads: crate::parallel::MpThreads,
 }
 
 /// Most graphs a session retains; older ones are dropped first.
@@ -1336,6 +1337,7 @@ impl StataSession {
             readable_workbook: None.into(),
             processors_max,
             processors,
+            mp_threads: crate::parallel::MpThreads::Auto,
         }
     }
 
@@ -2840,6 +2842,25 @@ impl StataSession {
     #[must_use]
     pub const fn processors(&self) -> usize {
         self.processors
+    }
+
+    /// Change the Rustata/MP limit without resizing the upstream session pool.
+    pub fn set_mp_threads(&mut self, mode: crate::parallel::MpThreads) {
+        self.mp_threads = mode;
+    }
+
+    #[must_use]
+    pub const fn mp_threads_setting(&self) -> crate::parallel::MpThreads {
+        self.mp_threads
+    }
+
+    /// Effective limit for additional work admitted by Rustata/MP.
+    #[must_use]
+    pub fn mp_threads(&self) -> usize {
+        match self.mp_threads {
+            crate::parallel::MpThreads::Auto => self.processors,
+            crate::parallel::MpThreads::Limit(n) => self.processors.min(n.get()),
+        }
     }
 
     /// Maximum logical CPU processors available on this host (`c(processors_max)`).

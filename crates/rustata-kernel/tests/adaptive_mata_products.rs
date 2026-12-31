@@ -12,6 +12,37 @@ fn result(session: &StataSession) -> &RealMatrix {
 }
 
 #[test]
+fn mp_limits_follow_the_session_ceiling_without_changing_it() {
+    let mut s = StataSession::new(".");
+    let max = s.set_processors(8).unwrap();
+    for (cmd, session, effective, mode) in [
+        ("clear all", max, max, "auto"),
+        ("set mpthreads 1", max, 1, "1"),
+        ("set mpthreads 3", max, max.min(3), "3"),
+        ("set processors 1", 1, 1, "3"),
+        ("set processors 8", max, max.min(3), "3"),
+        ("set mpthreads AUTO", max, max, "auto"),
+        ("mata: stata(\"set mpthreads 1\")", max, 1, "1"),
+        ("clear all", max, 1, "1"),
+    ] {
+        s.run_script(cmd).unwrap();
+        assert_eq!(s.processors(), session);
+        assert_eq!(s.mp_threads(), effective);
+        assert_eq!(s.product_rows().is_some(), effective > 1);
+        s.run_script(&format!(
+            "assert c(mpthreads) == {effective}\nassert c(mpthreads_setting) == \"{mode}\""
+        ))
+        .unwrap();
+    }
+    for bad in ["0", "-1", "1.5", "x", "", "auto 2", "1, permanently"] {
+        let err = s.eval(&format!("set mpthreads {bad}")).unwrap_err();
+        assert_eq!(err.rc(), 198);
+        assert_eq!(s.mp_threads(), 1);
+        assert_eq!(s.processors(), max);
+    }
+}
+
+#[test]
 fn dispatch_boundary_and_full_traversal() {
     let mut s = StataSession::new(".");
     s.set_processors(1).unwrap();
@@ -30,10 +61,15 @@ fn dispatch_boundary_and_full_traversal() {
         }
         first == 0
     };
-    assert_eq!(run(cap, 31, 128, &mut out, &fill), None);
+    assert_eq!(run(cap, cap, 31, 128, &mut out, &fill), None);
     assert_eq!(calls.load(Ordering::Relaxed), 0);
-    assert_eq!(run(cap, 32, 128, &mut out, &fill), Some(true));
+    assert_eq!(run(cap, cap, 32, 128, &mut out, &fill), Some(true));
     assert!(calls.load(Ordering::Relaxed) > 1);
+    if cap > 2 {
+        calls.store(0, Ordering::Relaxed);
+        assert_eq!(run(cap, 2, 2048, 128, &mut out, &fill), Some(true));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
     for (i, z) in out.iter().enumerate() {
         assert_eq!(z.value(), Some((i / 128 + 1) as f64));
     }

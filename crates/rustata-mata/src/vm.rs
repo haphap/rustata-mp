@@ -3556,11 +3556,18 @@ impl MataVm {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn refresh_product_pool(&mut self, host: &dyn MataHost) {
-        self.scratch_pool.product_rows = if self.in_parallel_worker {
+        let next = if self.in_parallel_worker {
             None
         } else {
-            host.product_rows().map(|run| (host.processors(), run))
+            host.product_rows()
+                .map(|run| (host.processors(), host.mp_threads(), run))
         };
+        // A site rejected under a different worker budget must get another
+        // probe when the user switches back to adaptive scheduling.
+        if self.scratch_pool.product_rows.map(|(_, n, _)| n) != next.map(|(_, n, _)| n) {
+            self.parallel_site_backoff.clear();
+        }
+        self.scratch_pool.product_rows = next;
     }
 
     fn run_item(&mut self, host: &mut dyn MataHost, item: &Item) -> MataResult<()> {
@@ -10261,7 +10268,7 @@ impl MataVm {
         options: ExecStataOptions,
     ) -> MataResult<i32> {
         let result = host.exec_stata_with_vm(cmd, options, self);
-        // The nested command may have changed set processors.
+        // The nested command may have changed processors or mpthreads.
         #[cfg(not(target_arch = "wasm32"))]
         self.refresh_product_pool(host);
         result

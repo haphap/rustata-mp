@@ -491,6 +491,50 @@ fn cli_threads_flag_and_env_precedence() {
     assert_eq!(j0["rc"], 198);
 }
 
+#[test]
+fn mp_threads_is_independent_of_the_session_processor_limit() {
+    let dir = tempdir().unwrap();
+    let show = r#"display c(processors) "/" c(mpthreads) "/" c(mpthreads_setting)"#;
+    fs::write(dir.path().join("threads.do"), show).unwrap();
+    let cpu = rustata_kernel::parallel::host_processors_max().min(8);
+    for (command, input, setting, limit, mode) in [
+        ("run", "threads.do", "1", 1, "1"),
+        ("eval", show, "3", cpu.min(3), "3"),
+        ("eval", show, "AuTo", cpu, "auto"),
+        ("eval", show, "99", cpu, "99"),
+    ] {
+        let out = Command::new(cli_bin())
+            .current_dir(dir.path())
+            .env("RUSTATA_STATE_ROOT", dir.path().join("state"))
+            .env("RUSTATA_THREADS", "1")
+            .args([
+                "--json",
+                command,
+                "--threads",
+                "8",
+                "--mp-threads",
+                setting,
+                input,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["payload"]["output"], format!("{cpu}/{limit}/{mode}\n"));
+    }
+    for bad in ["0", "-1", "2.5", "automatic"] {
+        let output = Command::new(cli_bin())
+            .args(["eval", "--mp-threads", bad, show])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+    }
+}
+
 fn text_run(dir: &std::path::Path, script: &str) -> Command {
     fs::write(dir.join("x.do"), script).unwrap();
     let mut command = Command::new(cli_bin());

@@ -1044,6 +1044,7 @@ impl StataSession {
             pending_r_returns,
             ado_context,
             processors,
+            mp_threads,
             // What `etable` would show. Runs that each show something of their own differ in no way
             // that a later one can read.
             displayed_etable,
@@ -1093,6 +1094,7 @@ impl StataSession {
             && *else_skip == base.else_skip
             && *ado_context == base.ado_context
             && *processors == base.processors
+            && *mp_threads == base.mp_threads
             && displayed_etable.is_some() == base.displayed_etable.is_some()
             && *r_returns_etable_grace == base.r_returns_etable_grace
     }

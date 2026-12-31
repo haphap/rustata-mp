@@ -32,15 +32,21 @@ fn block_rows(threads: usize, n: usize, k: usize, m: usize) -> Option<usize> {
 }
 
 pub(crate) fn dispatch(
+    pool_threads: usize,
     threads: usize,
     k: usize,
     m: usize,
     out: &mut [MataReal],
     fill: &(dyn Fn(usize, &mut [MataReal]) -> bool + Sync),
 ) -> Option<bool> {
-    let rows = block_rows(threads, out.len().checked_div(m)?, k, m)?;
-    // Reuse the session's single cached pool even when fewer tasks suffice.
-    crate::parallel::try_run_in_pool(threads, || {
+    let n = out.len().checked_div(m)?;
+    let mut rows = block_rows(threads, n, k, m)?;
+    // A smaller MP cap must not evict the session's pool. Submit at most
+    // one row block per permitted worker when the pool is larger.
+    if threads < pool_threads {
+        rows = rows.max(n.div_ceil(threads).next_multiple_of(ROW_TILE));
+    }
+    crate::parallel::try_run_in_pool(pool_threads, || {
         out.par_chunks_mut(rows * m)
             .enumerate()
             .map(|(i, dst)| fill(i * rows, dst))

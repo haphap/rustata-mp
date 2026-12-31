@@ -79,6 +79,8 @@ pub struct ProtocolConfig {
     /// Optional explicit CPU processor limit (`set processors <N>` / `--threads <N>`).
     /// `None` uses the kernel's `RUSTATA_THREADS` / `RAYON_NUM_THREADS` / host CPU default.
     pub threads: Option<usize>,
+    /// Additional Rustata/MP work is bounded by the session processor limit.
+    pub mp_threads: rustata_kernel::parallel::MpThreads,
     pub event_capacity: usize,
     pub max_output_bytes: usize,
     /// Stack size of the worker thread (deeply nested programs recurse).
@@ -98,6 +100,7 @@ impl ProtocolConfig {
             shell_policy: rustata_kernel::ShellPolicy::Denied,
             network_policy: rustata_kernel::NetworkPolicy::Offline,
             threads: None,
+            mp_threads: rustata_kernel::parallel::MpThreads::Auto,
             event_capacity: DEFAULT_EVENT_CAPACITY,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             worker_stack_bytes: 64 * 1024 * 1024,
@@ -356,6 +359,7 @@ impl ProtocolSession {
         let shell_policy = config.shell_policy;
         let network_policy = config.network_policy;
         let threads = config.threads;
+        let mp_threads = config.mp_threads;
         let worker = std::thread::Builder::new()
             .name(format!("rustata-session-{session_id}"))
             .stack_size(config.worker_stack_bytes.max(2 * 1024 * 1024))
@@ -367,6 +371,7 @@ impl ProtocolSession {
                 session.set_shell_policy(shell_policy);
                 session.set_network_policy(network_policy);
                 session.set_shows_windows(true);
+                session.set_mp_threads(mp_threads);
                 if let Some(n) = threads {
                     let _ = session.set_processors(n.max(1));
                 }

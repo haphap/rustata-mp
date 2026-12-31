@@ -31,11 +31,12 @@ use crate::sort_order::SortStream;
 use crate::value::{MataReal, MataString, MataValue, RealMatrix, StringMatrix, ViewHandle};
 
 /// Run independent rows of a real product on a host pool. Arguments are the
-/// session limit, inner dimension, output width, output and a callback taking
+/// pool size, MP worker limit, inner dimension, output width, output and a callback taking
 /// a zero-based first row and complete contiguous output rows. Return None
 /// for serial fallback, or Some(any_missing) after writing every row.
 #[cfg(not(target_arch = "wasm32"))]
 pub type ProductRows = fn(
+    usize,
     usize,
     usize,
     usize,
@@ -812,6 +813,12 @@ pub trait MataHost {
     /// Defaults to `1` (serial).
     fn processors(&self) -> usize {
         1
+    }
+
+    /// Maximum workers for additional MP dispatches. A limit of 1 keeps
+    /// the original parallel loop policy and serial matrix products.
+    fn mp_threads(&self) -> usize {
+        self.processors()
     }
 
     /// Optional stateless scheduler for matrix products. No borrow of the

@@ -20,6 +20,40 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// Limit only work added by Rustata/MP. Resolve against the current session
+/// ceiling at dispatch time, so changes to `set processors` remain reversible.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MpThreads {
+    #[default]
+    Auto,
+    Limit(std::num::NonZeroUsize),
+}
+
+impl std::str::FromStr for MpThreads {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        if value.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(n) = value.parse()
+        {
+            return Ok(Self::Limit(n));
+        }
+        Err("expected auto or a positive integer")
+    }
+}
+
+impl std::fmt::Display for MpThreads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Limit(n) => n.fmt(f),
+        }
+    }
+}
+
 /// Fixed chunk size for deterministic chunk-ordered reductions (aligned with `fixreg-core`).
 pub(crate) const CHUNK_SIZE: usize = 16_384;
 

@@ -223,6 +223,16 @@ pub(crate) fn exec_set_option(
             session.set_community_dispatch_policy(policy);
             return Ok(true);
         }
+        "mpthreads" => {
+            if let Some(opt) = parsed_opts.first() {
+                return Err(SessionError::option_not_allowed(&opt.name));
+            }
+            let mode = value
+                .parse()
+                .map_err(|err| SessionError::syntax(format!("set mpthreads: {err}")))?;
+            session.set_mp_threads(mode);
+            return Ok(true);
+        }
         k if opt_is(k, "processors", 4) => {
             let trimmed = value.trim();
             if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
@@ -289,6 +299,8 @@ pub(crate) fn c_setting(session: &StataSession, name: &str) -> Option<StataValue
             }
             .to_string(),
         ),
+        "mpthreads" => StataValue::Numeric(StataNum::Finite(session.mp_threads() as f64)),
+        "mpthreads_setting" => StataValue::Str(session.mp_threads_setting().to_string()),
         "processors" => StataValue::Numeric(StataNum::Finite(session.processors() as f64)),
         "processors_max" => StataValue::Numeric(StataNum::Finite(session.processors_max() as f64)),
         "processors_lic" => StataValue::Numeric(StataNum::Finite(session.processors_lic() as f64)),

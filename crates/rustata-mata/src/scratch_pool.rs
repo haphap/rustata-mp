@@ -221,7 +221,7 @@ pub(crate) struct ScratchPool {
     // Execution context shared by the tree and bytecode product paths.
     // Cloning for a worker clears this along with the scratch buffers.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) product_rows: Option<(usize, crate::host::ProductRows)>,
+    pub(crate) product_rows: Option<(usize, usize, crate::host::ProductRows)>,
     inner: Arc<Mutex<ScratchPoolInner>>,
     registered: bool,
 }

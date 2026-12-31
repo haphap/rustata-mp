@@ -124,6 +124,37 @@ struct Launch<'a> {
     token: Option<String>,
 }
 
+#[test]
+fn served_session_keeps_mp_threads_separate_from_processors() {
+    let _shared = shared();
+    let workspace = tempfile::tempdir().unwrap();
+    let server = Server::launch_with(
+        workspace.path(),
+        Launch {
+            extra: ["--threads", "8", "--mp-threads", "1"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            ..Launch::default()
+        },
+    );
+    let cookie = server.login();
+    let cpu = rustata_kernel::parallel::host_processors_max().min(8);
+    let show = r#"display c(processors) "/" c(mpthreads) "/" c(mpthreads_setting)"#;
+    assert_eq!(
+        server.eval(&cookie, "initial", show)["output"],
+        format!("{cpu}/1/1\n")
+    );
+    assert_eq!(
+        server.eval(&cookie, "change", "set mpthreads auto")["rc"],
+        0
+    );
+    assert_eq!(
+        server.eval(&cookie, "after", show)["output"],
+        format!("{cpu}/{cpu}/auto\n")
+    );
+}
+
 struct Server {
     child: Child,
     addr: SocketAddr,

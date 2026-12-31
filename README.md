@@ -10,7 +10,37 @@ cargo build --locked --release --bin rustata-cli
 ./target/release/rustata-cli run analysis.do
 ```
 
-Native Mata sessions split large, dense real matrix products such as `C = A * B` into independent groups of rows. Each dot product keeps the upstream SIMD kernel and its summation order. The scheduler uses the existing worker pool, honors `set processors` and falls back to serial execution for small products or an unavailable pool. Use `set processors 1` to compare with a single thread. Sparse products, missing values and the browser build keep their upstream paths.
+### Choose how many workers Rustata/MP can use
+
+Use `--mp-threads` with `run`, `eval` or `serve`. The same setting is available in the workbench command window and do-files as `set mpthreads`.
+
+| Value | Behavior |
+| --- | --- |
+| `1` | Use upstream matrix multiplication and loop scheduling. Existing upstream parallel operations remain enabled. |
+| `auto` (default) | Let Rustata/MP decide when to split work across the available session workers. |
+| `N` | Allow at most N workers for extra Rustata/MP work, bounded by the current session processor count. Small jobs can still run serially. |
+
+For example, keep the upstream session at eight processors in all three runs.
+
+```sh
+./target/release/rustata-cli run --threads 8 --mp-threads 1 analysis.do
+./target/release/rustata-cli run --threads 8 --mp-threads auto analysis.do
+./target/release/rustata-cli run --threads 8 --mp-threads 3 analysis.do
+```
+
+```stata
+set processors 8
+set mpthreads 3
+display c(processors)          // current session limit
+display c(mpthreads_setting)   // requested MP setting, "auto" or a number as text
+display c(mpthreads)           // effective MP limit
+set mpthreads 1
+set mpthreads auto
+```
+
+The upstream `--threads` option sets the initial session limit. A later `set processors` can raise or lower it. The MP limit follows that change while retaining the requested value. For a fully serial comparison, use `set processors 1`. Keep `set mpthreads` and the two MP queries in Rustata/MP scripts only.
+
+Large dense real Mata products such as `C = A * B` split into independent row blocks. Each dot product keeps the upstream SIMD kernel and summation order. Sparse products, missing values and the browser build keep their upstream paths. For loops whose iterations become more expensive, Rustata/MP combines the initial timing with a sample three quarters of the way through the remaining work. Only loops added by this estimate use the MP limit. Loops already eligible for upstream parallelism keep the session limit.
 
 ## Track upstream
 

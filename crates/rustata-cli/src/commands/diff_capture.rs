@@ -37,6 +37,9 @@ pub struct DiffCaptureArgs {
     /// Optional explicit CPU thread limit overriding `RUSTATA_THREADS` / `RAYON_NUM_THREADS`.
     #[arg(long, value_name = "N")]
     pub threads: Option<usize>,
+
+    #[command(flatten)]
+    pub mp: super::MpOptions,
 }
 
 /// Typed request written by the harness.
@@ -214,7 +217,7 @@ pub fn run(args: DiffCaptureArgs) -> CliResult {
         return Err(CliError::ExecutionFailed);
     }
 
-    let response = execute(&request, args.threads);
+    let response = execute(&request, args.threads, args.mp.mp_threads);
     let json = serde_json::to_vec(&response)?;
     if let Err(err) = fs::write(&args.response, json) {
         eprintln!(
@@ -246,13 +249,18 @@ pub fn session_id_for_case(case_id: &str) -> String {
     format!("diffcap-{sanitized}")
 }
 
-fn execute(request: &DiffCaptureRequest, threads: Option<usize>) -> DiffCaptureResponse {
+fn execute(
+    request: &DiffCaptureRequest,
+    threads: Option<usize>,
+    mp_threads: rustata_kernel::parallel::MpThreads,
+) -> DiffCaptureResponse {
     let session_id = session_id_for_case(&request.case_id);
     let mut session = StataSession::with_id(&session_id, &request.working_directory);
     // Differential captures are strictly offline and deterministic.
     session.set_network_policy(rustata_kernel::NetworkPolicy::Offline);
     // As the driver script of the reference engine sets it.
     session.set_linesize(255);
+    session.set_mp_threads(mp_threads);
     if let Some(n) = threads {
         let _ = session.set_processors(n.max(1));
     }

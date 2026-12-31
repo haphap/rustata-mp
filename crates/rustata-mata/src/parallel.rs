@@ -7222,6 +7222,40 @@ fn growing_loop_worth_dispatching(
     probe_ns >= min_iter_ns && mean_ns.saturating_mul(remaining as u128) >= min_total_ns
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn loop_min_total_ns(threads: usize, remaining: usize) -> u128 {
+    let workers = threads.min(remaining).max(1);
+    MIN_PARALLEL_TOTAL_BASE_NS
+        .saturating_add((workers as u128).saturating_mul(MIN_PARALLEL_TOTAL_PER_WORKER_NS))
+}
+
+/// Keep the full session limit whenever upstream would parallelize this
+/// loop. Only the additional growing-cost cases use the MP worker budget.
+#[cfg(not(target_arch = "wasm32"))]
+fn growing_loop_workers(
+    threads: usize,
+    mp_threads: usize,
+    pilot_ns: u128,
+    probe_ns: u128,
+    remaining: usize,
+    min_iter_ns: u128,
+) -> Option<usize> {
+    if probe_ns >= min_iter_ns.saturating_mul(2)
+        && (probe_ns / 2).saturating_mul(remaining as u128) >= loop_min_total_ns(threads, remaining)
+    {
+        return Some(threads);
+    }
+    (mp_threads > 1
+        && growing_loop_worth_dispatching(
+            pilot_ns,
+            probe_ns,
+            remaining,
+            min_iter_ns,
+            loop_min_total_ns(mp_threads, remaining),
+        ))
+    .then_some(mp_threads)
+}
+
 /// Execute 1 (or 2 to filter single-iter jitter) side-effect-free, 2 ms-bounded dry-run worker
 /// iteration(s) at `done + (remaining * 3) / 4` to detect growing-cost loops regardless of syntax
 /// (`for` up/down/shifted, `while`, helper calls, or growing matrix slices).
@@ -7398,7 +7432,7 @@ pub(crate) fn try_exec_parallel_for(
     sc: &mut BcExecScratch,
     next_birth: &mut u32,
 ) -> MataResult<Option<usize>> {
-    let threads = host.processors();
+    let mut threads = host.processors();
     if threads <= 1 || vm.in_parallel_worker || vm.suppress_parallel_dispatch {
         return Ok(None);
     }
@@ -7533,10 +7567,7 @@ pub(crate) fn try_exec_parallel_for(
         } else {
             MIN_PARALLEL_ITER_DISJOINT_NS
         };
-        let n_workers_est = threads.min(remaining).max(1);
-        let min_total_ns = MIN_PARALLEL_TOTAL_BASE_NS.saturating_add(
-            (n_workers_est as u128).saturating_mul(MIN_PARALLEL_TOTAL_PER_WORKER_NS),
-        );
+        let min_total_ns = loop_min_total_ns(threads, remaining);
         if remaining < 2 {
             return Ok(None);
         }
@@ -7575,6 +7606,13 @@ pub(crate) fn try_exec_parallel_for(
             let mut probed_trips: usize = 0;
             if allow_mid_probe && remaining >= 4 {
                 if let Some(snaps) = build_parallel_exec_snapshots(vm, &sc.regs, plan) {
+                    let mp_threads = host.mp_threads().min(threads);
+                    // Upstream only takes a second sample above twice the floor.
+                    let probe_floor = if mp_threads <= 1 {
+                        min_iter_ns.saturating_mul(2)
+                    } else {
+                        min_iter_ns
+                    };
                     match probe_mid_iter_cost(
                         vm,
                         host,
@@ -7586,17 +7624,19 @@ pub(crate) fn try_exec_parallel_for(
                         remaining,
                         &schedule,
                         &snaps,
-                        min_iter_ns,
+                        probe_floor,
                     )? {
                         MidProbeOutcome::Measured(probe_ns) => {
                             probed_trips = total_trips;
-                            if growing_loop_worth_dispatching(
+                            if let Some(workers) = growing_loop_workers(
+                                threads,
+                                mp_threads,
                                 pilot_ns_per_iter,
                                 probe_ns,
                                 remaining,
                                 min_iter_ns,
-                                min_total_ns,
                             ) {
+                                threads = workers;
                                 probe_passed = true;
                                 grew_at_probe = true;
                                 cached_snaps = Some(snaps);
@@ -8290,6 +8330,23 @@ mod tests {
         assert!(!run(1000, 4000, 200, 4001, 100_000));
         // A slow first sample alone cannot raise the estimate above the probe.
         assert!(!run(9000, 1000, 200, 1000, 200_001));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mp_limit_applies_only_to_additional_loop_dispatches() {
+        let workers = |cap, probe| growing_loop_workers(8, cap, 1000, probe, 200, 2500);
+        for cap in [1, 3, 8] {
+            assert_eq!(workers(cap, 5400), Some(8));
+            assert_eq!(workers(cap, 2499), None);
+        }
+        assert_eq!(workers(1, 5399), None);
+        assert_eq!(workers(1, 4000), None);
+        assert_eq!(workers(3, 4000), Some(3));
+        assert_eq!(workers(8, 4000), Some(8));
+        // The extra loop is worth dispatching with 3 workers but not 8.
+        assert_eq!(workers(3, 3000), Some(3));
+        assert_eq!(workers(8, 3000), None);
     }
 
     /// Deterministic SplitMix64-backed mock host supporting both single-thread and genuine
