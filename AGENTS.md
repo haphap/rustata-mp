@@ -2,6 +2,15 @@
 
 Rustata runs Stata do-files. Read [CONTRIBUTING.md](CONTRIBUTING.md) before you change anything: it explains how to write a test, record what Stata does and check a fix. [GLOSSARY.md](GLOSSARY.md) defines the project's terms.
 
+## Rustata/MP performance changes
+
+- Preserve upstream precision and floating-point evaluation order, including the order of each reduction. Do not trade accuracy for speed with narrower types, approximate arithmetic, reassociation or a different summation tree. Keep any path that cannot preserve results disabled by default.
+- Prefer parallel work on independent outputs, exact SIMD operations, better memory layout and cache locality, and bounded scratch-buffer reuse. Refresh data on every fit. Preserve missing values, sample selection and column order.
+- Keep MP changes localized so upstream updates stay easy to merge. Respect the session limit and the separate MP limit. With `--mp-threads 1`, keep upstream scheduling available to the rest of the session.
+- Compare the previous and candidate release builds on identical inputs at 1, 8, 16 and 32 threads and in a separate `auto` run. For MP auto, pass `--mp-threads auto`, omit `--threads`, clear thread overrides and record the detected limit. Report the revisions, hardware, run counts and any unavailable configurations.
+- Require bit-for-bit agreement before and after optimization and across thread settings on the same platform. For regressions check the sample, coefficients and full covariance matrix. Investigate any mismatch before enabling the optimization.
+- Validate against Stata/SE 14.2 and 17.0 on the same synthetic inputs. Distinguish exact agreement between Rust builds from differences against Stata. State the tolerances, largest errors and any checks that could not be run.
+
 ## The clean-room rule
 
 This rule has no exceptions. Never read, trace, quote or commit:
