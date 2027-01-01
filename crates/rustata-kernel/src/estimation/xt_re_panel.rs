@@ -1,5 +1,5 @@
-//! `xttobit` and `xtologit`: tobit and ordered logistic regression with a normal random effect for
-//! every panel.
+//! `xttobit` and `xtologit`, `xtlogit, re` and `xtprobit, re`: tobit, ordered and binary regression
+//! with a normal random effect for every panel.
 //!
 //! Gauss-Hermite quadrature integrates the effect out. Every rule named "black-box" was measured on
 //! Stata 19.5 with synthetic data.
@@ -19,23 +19,24 @@ use crate::estimation::heavy_math::{
     resolve_single_var, weighted_ols,
 };
 use crate::estimation::ml_common::{
-    MlDerivs, MlProblem, ModelData, ModelDataSpec, VceSpec, abbrev, build_model_data, chi2_tail,
-    cluster_groups, embed, fmt_value, gather_x, is_ignorable_ml_option, kept_values, parse_iterate,
-    parse_vce, put, put_macros, row_matrix, sym_invsym_pivoted,
+    MlDerivs, MlFit, MlProblem, ModelData, ModelDataSpec, VceSpec, abbrev, build_model_data,
+    chi2_tail, cluster_groups, embed, fmt_value, gather_x, is_ignorable_ml_option, kept_values,
+    parse_iterate, parse_vce, put, put_macros, row_matrix, sym_invsym_pivoted,
 };
 use crate::estimation::panel_sums::{Cells, Outers, PanelShares, add_rows_by_node, same_bits};
 use crate::estimation::result::{
     DEFAULT_CONFIDENCE_LEVEL, DisplayOptions, EstimationResult, PredictionLink, is_level_option,
     parse_level_option,
 };
+use crate::estimation::row_lls::{Link, PanelRows};
 use crate::estimation::sample::{SampleRoleSpec, WeightKind};
 use crate::estimation::xtreg::{XtModel, float_matrix, resolve_panel_time, valid_panel_time};
 use crate::estimation::zero_inflated::{
-    DEFAULT_STOP, Stop, main_levels, maximize, named_base, refuse_other_forms, screen_by_size,
-    typed_number,
+    DEFAULT_STOP, Stop, main_levels, maximize, named_base, number, refuse_other_forms,
+    screen_by_size, typed_number,
 };
 use crate::runtime::ado_loader::{OptionToken, split_option_tokens};
-use crate::session::{SessionError, StataSession, format_macro_number};
+use crate::session::{CancelToken, SessionError, StataSession, format_macro_number};
 
 const LN_SQRT_2PI: f64 = 0.918_938_533_204_672_7;
 
@@ -64,15 +65,30 @@ struct Point {
     second: [[f64; 3]; 3],
 }
 
-/// The parameters are the coefficients, then `sigma_u` and `sigma_e` for `xttobit`, or the cutpoints
-/// and the variance of the effect for `xtologit`.
+impl Point {
+    /// Only the index counts.
+    fn alone(first: f64, second: f64) -> Self {
+        Self {
+            at: [None; 2],
+            first: [first, 0.0, 0.0],
+            second: [[second, 0.0, 0.0], [0.0; 3], [0.0; 3]],
+        }
+    }
+}
+
+/// The parameters are the coefficients, then `sigma_u` and `sigma_e` for `xttobit`, the cutpoints and
+/// the variance of the effect for `xtologit`, or the log of that variance for a binary outcome.
 struct PanelMl<'a> {
     x: &'a [f64],
     px: usize,
     y: Vec<Outcome>,
     off: &'a [f64],
-    /// Number of cutpoints, 0 for `xttobit`.
+    /// Number of cutpoints, 0 for all but `xtologit`.
     cuts: usize,
+    /// The link of a binary outcome, and 1 or -1 for each row in place of `y`.
+    binary: Option<(Link, Vec<f64>)>,
+    /// The weight of each panel, if there are weights.
+    weight: Option<&'a [f64]>,
     /// The rows of each panel.
     panels: &'a [Vec<usize>],
     /// The nodes for a standard normal effect, and the logs of their weights.
@@ -147,6 +163,30 @@ impl PanelMl<'_> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The log likelihood of a panel with a binary outcome for each of the `effects`, and the first two
+    /// derivatives of its rows by the index if there is room for them in `derivs`.
+    fn binary_rows(
+        &self,
+        panel: usize,
+        eta: &[f64],
+        effects: &[f64],
+        derivs: Option<[&mut [f64]; 2]>,
+    ) -> Option<Vec<f64>> {
+        let (link, signs) = self.binary.as_ref()?;
+        let of = |all: &[f64]| -> Vec<f64> { self.panels[panel].iter().map(|&i| all[i]).collect() };
+        let rows = PanelRows {
+            link: *link,
+            signs: &of(signs),
+            index: &of(eta),
+        };
+        let mut sums = vec![0.0; effects.len()];
+        match derivs {
+            Some(derivs) => rows.add_lls_with_derivs(effects, &mut sums, derivs),
+            None => rows.add_lls(effects, &mut sums),
+        }
+        Some(sums)
+    }
+
     /// Whether the nodes stay for good, see [`State::last`].
     fn still(&self) -> Option<bool> {
         self.state().last.1
@@ -154,6 +194,7 @@ impl PanelMl<'_> {
 
     fn sigma_u(&self, b: &[f64]) -> f64 {
         match self.cuts {
+            _ if self.binary.is_some() => (0.5 * b[self.effect()]).exp(),
             // Black-box: the optimizer may cross 0.
             0 => b[self.effect()].abs(),
             _ => b[self.effect()].sqrt(),
@@ -244,24 +285,30 @@ impl PanelMl<'_> {
         self.off.iter().enumerate().map(index).collect()
     }
 
-    /// Black-box: `xttobit` keeps the nodes of the effect where they are when `sigma_u` changes, so
-    /// that only their density does, unless `sigma_u` is next to 0. `xtologit` keeps the nodes of the
-    /// standardized effect.
+    /// Black-box: all but `xtologit` keep the nodes of the effect where they are when `sigma_u` changes, so
+    /// that only their density does, unless that of `xttobit` is next to 0. `xtologit` keeps the
+    /// nodes of the standardized effect.
     fn density(&self, b: &[f64]) -> bool {
         let moves = self.cuts > 0 || !self.adaptive || self.still() == Some(false);
-        !moves && self.sigma_u(b) > 5e-6
+        !moves && (self.binary.is_some() || self.sigma_u(b) > 5e-6)
     }
 
     fn integrate(&self, panel: usize, eta: &[f64], b: &[f64], [mean, sd]: [f64; 2]) -> Integral {
         let (z, ln_w) = &self.nodes;
         let sigma_u = self.sigma_u(b);
         let v: Vec<f64> = z.iter().map(|z| mean + sd * z).collect();
-        let node = |((v, z), ln_w): ((&f64, &f64), &f64)| {
-            let given = |&i: &usize| self.loglik_at(i, eta[i] + sigma_u * v, b);
-            let ll: f64 = self.panels[panel].iter().map(given).sum();
+        let effects: Vec<f64> = v.iter().map(|v| sigma_u * v).collect();
+        let at = |u: &f64| {
+            let given = |&i: &usize| self.loglik_at(i, eta[i] + u, b);
+            self.panels[panel].iter().map(given).sum()
+        };
+        let lls = self.binary_rows(panel, eta, &effects, None);
+        let lls: Vec<f64> = lls.unwrap_or_else(|| effects.iter().map(at).collect());
+        let node = |(((v, z), ln_w), ll): (((&f64, &f64), &f64), &f64)| {
             ln_w + f64::ln(sd) + 0.5 * (z * z - v * v) + ll
         };
-        let mut weight: Vec<f64> = v.iter().zip(z).zip(ln_w).map(node).collect();
+        let nodes = v.iter().zip(z).zip(ln_w).zip(&lls);
+        let mut weight: Vec<f64> = nodes.map(node).collect();
         let most = weight.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         weight.iter_mut().for_each(|t| *t = (*t - most).exp());
         let total: f64 = weight.iter().sum();
@@ -270,7 +317,8 @@ impl PanelMl<'_> {
             |f: &dyn Fn(f64) -> f64| -> f64 { v.iter().zip(&weight).map(|(v, w)| w * f(*v)).sum() };
         let mean = average(&|v| v);
         // A single node with all the weight says only that the others are too far away.
-        let spread = average(&|v| (v - mean).powi(2)).sqrt().max(0.3 * sd);
+        let least = if self.binary.is_some() { 0.01 } else { 0.3 };
+        let spread = average(&|v| (v - mean).powi(2)).sqrt().max(least * sd);
         Integral {
             ll: most + total.ln(),
             v,
@@ -279,15 +327,42 @@ impl PanelMl<'_> {
         }
     }
 
+    /// Where the nodes of a panel come to from `at`.
+    ///
+    /// Black-box: they stop when neither mean nor spread changes by more than a `share`, 2^-17 for
+    /// the likelihood.
+    fn settle_panel(
+        &self,
+        panel: usize,
+        (eta, b): (&[f64], &[f64]),
+        mut at: [f64; 2],
+        share: f64,
+    ) -> [f64; 2] {
+        let mut before = [f64::NAN; 2];
+        for pass in 1..=1000 {
+            let next = self.integrate(panel, eta, b, at).next;
+            let near =
+                |(new, old): (&f64, &f64)| (new - old).abs() <= old.abs() * share + 1e-14 * at[1];
+            let settled = next.iter().zip(&at).all(near);
+            // They may also jump to and fro between two places.
+            let cycle = pass % 2 == 0 && same_bits(&next, &before);
+            (before, at) = (at, next);
+            if settled || cycle || !next.iter().all(|t| t.is_finite()) {
+                break;
+            }
+        }
+        at
+    }
+
     /// Where the nodes of the panels stand, for the standardized effect.
     ///
-    /// Black-box: they `follow` mean and spread of the effect given the outcomes, all panels at a
-    /// time, at most 1000 times. `xtologit` goes on from the last step until the log likelihood
-    /// settles, and keeps the nodes while the optimizer looks for the length of a step. `xttobit`
-    /// starts at 0 and 1, in units of the effect, until no node moves; once a step has changed the
-    /// likelihood by less than `1e-6`, the nodes stay for good.
+    /// Black-box: they `follow` mean and spread of the effect given the outcomes, at most 1000 times.
+    /// `xtologit` goes on from the last step with all panels at a time until the log likelihood
+    /// settles, and keeps the nodes while the optimizer looks for the length of a step. The others
+    /// start at 0 and 1, in units of the effect, and every panel stops for itself; once a step has
+    /// changed the likelihood by less than `1e-6`, the nodes stay for good.
     fn settle(&self, eta: &[f64], b: &[f64], follow: bool) -> Vec<[f64; 2]> {
-        let (tobit, unit, density) = (self.cuts == 0, self.sigma_u(b), self.density(b));
+        let (restart, unit, density) = (self.cuts == 0, self.sigma_u(b), self.density(b));
         let mut at = {
             let state = self.state();
             for (known, same, at) in state.settled.iter().flatten() {
@@ -296,7 +371,7 @@ impl PanelMl<'_> {
                 }
             }
             match self.adaptive {
-                true if tobit && follow => vec![[0.0, unit.recip().min(20.0)]; self.panels.len()],
+                true if restart && follow => vec![[0.0, unit.recip().min(20.0)]; self.panels.len()],
                 true if !state.at.is_empty() => {
                     let unit = if density { unit } else { 1.0 };
                     state.at.iter().map(|at| at.map(|t| t / unit)).collect()
@@ -304,26 +379,25 @@ impl PanelMl<'_> {
                 _ => vec![[0.0, 1.0]; self.panels.len()],
             }
         };
-        let mut before = [f64::NAN; 2];
-        for pass in 1..=if self.adaptive && follow { 1000 } else { 0 } {
-            let (mut ll, mut moved) = (0.0, false);
+        let (moves, mut before) = (self.adaptive && follow, [f64::NAN; 2]);
+        if moves && restart {
+            let share = f64::powi(2.0, -17);
+            let own = |panel: usize| Some(self.settle_panel(panel, (eta, b), at[panel], share));
+            at = self.shares.map(own).unwrap_or_default();
+        }
+        let passes = if moves && !restart { 1000 } else { 0 };
+        for pass in 1..=passes {
+            let mut ll = 0.0;
             let own = |panel: usize| {
                 let integral = self.integrate(panel, eta, b, at[panel]);
                 Some((integral.ll, integral.next))
             };
             let all = self.shares.map(own).unwrap_or_default();
             for (at, (own, next)) in at.iter_mut().zip(all) {
-                let far = |(new, old): (&f64, &f64)| {
-                    (new - old).abs() > 7.2e-6 * old.abs() + 1e-12 * at[1]
-                };
-                moved |= next.iter().zip(&*at).any(far);
                 ll += own;
                 *at = next;
             }
-            let settled = match tobit {
-                true => !moved,
-                false => (ll - before[1]).abs() < 1e-8 * (1.0 + before[1].abs()),
-            };
+            let settled = (ll - before[1]).abs() < 1e-8 * (1.0 + before[1].abs());
             // They may also jump to and fro between two places.
             let cycle = pass % 2 == 0 && (ll - before[0]).abs() <= 1e-14 * ll.abs();
             if settled || cycle || !ll.is_finite() {
@@ -337,28 +411,76 @@ impl PanelMl<'_> {
         at
     }
 
+    /// The nodes for `vce(robust)` and `vce(cluster)` of a binary outcome, or `None` if those of a
+    /// panel can come to rest at more than one place.
+    ///
+    /// Black-box: they settle completely. With an effect so large that the last nodes of the fit
+    /// lead elsewhere than the usual start, no start has given the variance of Stata.
+    fn sandwich_places(&self, b: &[f64]) -> Option<Vec<[f64; 2]>> {
+        if !self.adaptive {
+            return Some(vec![[0.0, 1.0]; self.panels.len()]);
+        }
+        let (eta, unit) = (self.indices(b), self.sigma_u(b));
+        let last = self.state().at.clone();
+        let own = |panel: usize| {
+            let settle = |at| self.settle_panel(panel, (&eta, b), at, f64::powi(2.0, -24));
+            let at = settle([0.0, unit.recip().min(20.0)]);
+            let other = settle(last[panel].map(|t| t / unit));
+            let apart = at.iter().zip(&other).map(|(a, b)| (a - b).abs());
+            Some((at, apart.fold(0.0, f64::max) > 1e-3 * at[1]))
+        };
+        let all = self.shares.map(own)?;
+        let alone = |(at, apart): ([f64; 2], bool)| (!apart).then_some(at);
+        all.into_iter().map(alone).collect()
+    }
+
     /// The derivatives, and the scores of each panel.
     fn evaluate(&self, b: &[f64]) -> (MlDerivs, Vec<f64>) {
+        self.evaluate_for(b, None)
+    }
+
+    /// The same, or what `vce(robust)` and `vce(cluster)` of a binary outcome are made of, from the
+    /// nodes of [`Self::sandwich_places`]. These stay where they are for the standardized effect.
+    fn evaluate_for(&self, b: &[f64], places: Option<Vec<[f64; 2]>>) -> (MlDerivs, Vec<f64>) {
+        let sandwich = places.is_some();
         let (p, px, u, eta) = (b.len(), self.px, self.effect(), self.indices(b));
-        let (sigma_u, density) = (self.sigma_u(b), self.density(b));
+        let (sigma_u, density) = (self.sigma_u(b), self.density(b) && !sandwich);
         let (mut ll, mut grad, mut neg_h) = (0.0, vec![0.0; p], vec![0.0; p * p]);
         let mut scores = Vec::with_capacity(self.panels.len() * p);
-        let places = self.settle(&eta, b, self.still().is_none());
+        let places = places.unwrap_or_else(|| self.settle(&eta, b, self.still().is_none()));
         let nq = self.nodes.0.len();
         let own = |panel: usize, parts: &mut PanelParts, by_index: &mut Vec<f64>| {
             let rows = &self.panels[panel];
-            let Integral { v, weight, ll, .. } = self.integrate(panel, &eta, b, places[panel]);
+            let integral = self.integrate(panel, &eta, b, places[panel]);
+            let Integral {
+                v,
+                mut weight,
+                mut ll,
+                ..
+            } = integral;
+            let seconds = parts.rows.len();
             // By Louis: the mean second derivatives given the outcomes, plus the variance of the first.
             let (first, first_mean) = (parts.dev.len(), parts.mean.len());
             parts.dev.resize(first + nq * p, 0.0);
             parts.mean.resize(first_mean + p, 0.0);
             let dev = &mut parts.dev[first..];
             by_index.resize(nq * rows.len(), 0.0);
+            let known = if self.binary.is_some() {
+                nq * rows.len()
+            } else {
+                0
+            };
+            let (mut d1, mut d2) = (vec![0.0; known], vec![0.0; known]);
+            let effects: Vec<f64> = v.iter().map(|v| sigma_u * v).collect();
+            self.binary_rows(panel, &eta, &effects, Some([&mut d1, &mut d2]));
             for (k, &i) in rows.iter().enumerate() {
                 let (mut mean, mut at) = ([[0.0; 4]; 4], [None; 2]);
                 let nodes = v.iter().zip(&weight).zip(dev.chunks_exact_mut(p));
                 for (node, ((v, w), score)) in nodes.enumerate() {
-                    let point = self.point(i, eta[i] + sigma_u * v, b);
+                    let point = match d1.get(node * rows.len() + k) {
+                        Some(d1) => Point::alone(*d1, d2[node * rows.len() + k]),
+                        None => self.point(i, eta[i] + effects[node], b),
+                    };
                     at = point.at;
                     let by_u = if density { 0.0 } else { *v };
                     let [d, others @ ..] = point.first;
@@ -390,6 +512,15 @@ impl PanelMl<'_> {
             }
             for score in dev.chunks_exact_mut(p) {
                 score.iter_mut().zip(&*mean).for_each(|(s, m)| *s -= m);
+            }
+            if let Some(scale) = self.weight.map(|weight| weight[panel]) {
+                let rows = parts.rows[seconds..].iter_mut();
+                let cells = rows.flat_map(|(mean, _)| mean.iter_mut().flatten());
+                cells
+                    .chain(mean)
+                    .chain(&mut weight)
+                    .for_each(|t| *t *= scale);
+                ll *= scale;
             }
             parts.ll.push(ll);
             parts.v.extend(v);
@@ -458,21 +589,30 @@ impl PanelMl<'_> {
         let (last, still) = self.state().last;
         // Places are kept only where the likelihood is concave: Stata does not look, and then it can
         // end at a likelihood that is not possible.
-        let settled = (ll - last).abs() < 1e-6 * ll.abs() && (!density || neg_h[u * (p + 1)] > 0.0);
+        let concave = !density || self.binary.is_some() || neg_h[u * (p + 1)] > 0.0;
+        let settled = (ll - last).abs() < 1e-6 * ll.abs() && concave;
         let still = still.or((self.cuts == 0 && settled).then_some(density));
         *self.state() = State {
             at: places,
             last: (ll, still),
             ..State::default()
         };
-        // From `sigma_u` to the parameter: its square, or itself with a sign.
-        let slope = [0.5 / sigma_u, b[u].signum()][usize::from(self.cuts == 0)];
+        // From `sigma_u` to the parameter: the log of its square, its square, or itself with a sign.
+        let slope = match self.cuts {
+            _ if self.binary.is_some() => 0.5 * sigma_u,
+            0 => b[u].signum(),
+            _ => 0.5 / sigma_u,
+        };
         for a in 0..p {
             neg_h[u * p + a] *= slope;
             neg_h[a * p + u] *= slope;
         }
         if self.cuts > 0 {
             neg_h[u * (p + 1)] += 2.0 * slope.powi(3) * grad[u];
+        } else if self.binary.is_some() {
+            // Black-box: with the opposite sign in the sandwich.
+            let sign = if sandwich { -1.0 } else { 1.0 };
+            neg_h[u * (p + 1)] -= sign * 0.5 * slope * grad[u];
         }
         grad[u] *= slope;
         scores[u..].iter_mut().step_by(p).for_each(|s| *s *= slope);
@@ -490,18 +630,27 @@ impl PanelMl<'_> {
 
 impl MlProblem for PanelMl<'_> {
     fn dim(&self) -> usize {
-        self.px + self.cuts + if self.cuts == 0 { 2 } else { 1 }
+        self.px
+            + self.cuts
+            + if self.cuts == 0 && self.binary.is_none() {
+                2
+            } else {
+                1
+            }
     }
 
     fn loglik(&self, b: &[f64]) -> f64 {
         // `sigma_e`, or the variance of the effect.
-        if b[self.px + self.cuts.max(1)] <= 0.0 {
+        if self.binary.is_none() && b[self.px + self.cuts.max(1)] <= 0.0 {
             return f64::NEG_INFINITY;
         }
         let eta = self.indices(b);
         let follow = self.cuts == 0 && self.still().is_none();
         let places = self.settle(&eta, b, follow);
-        let own = |panel| Some(self.integrate(panel, &eta, b, places[panel]).ll);
+        let own = |panel: usize| {
+            let ll = self.integrate(panel, &eta, b, places[panel]).ll;
+            Some(ll * self.weight.map_or(1.0, |weight| weight[panel]))
+        };
         let ll: f64 = self.shares.map(own).into_iter().flatten().sum();
         if ll.is_nan() { f64::NEG_INFINITY } else { ll }
     }
@@ -509,6 +658,142 @@ impl MlProblem for PanelMl<'_> {
     fn derivs(&self, b: &[f64]) -> MlDerivs {
         self.evaluate(b).0
     }
+}
+
+/// The rows of `xtlogit, re` or `xtprobit, re`.
+pub(crate) struct BinaryPanels<'a> {
+    pub(crate) x: &'a [f64],
+    pub(crate) px: usize,
+    pub(crate) y: &'a [f64],
+    pub(crate) off: &'a [f64],
+    pub(crate) link: Link,
+    /// The rows of each panel, and its weight.
+    pub(crate) panels: &'a [Vec<usize>],
+    pub(crate) weight: Option<&'a [f64]>,
+}
+
+/// Read `word(arg)` into `stop` if it says how the optimizer goes on or when it stops. -1 leaves the
+/// default, and `qtolerance()` is only checked.
+pub(crate) fn stop_option(
+    stop: &mut Stop,
+    word: &str,
+    arg: Option<&str>,
+) -> Result<bool, SessionError> {
+    let mut other = 0.0;
+    let limits = [
+        ("qtolerance", 4, &mut other),
+        ("tolerance", 3, &mut stop.tol),
+        ("ltolerance", 4, &mut stop.ltol),
+        ("nrtolerance", 5, &mut stop.nrtol),
+        ("gtolerance", 4, &mut stop.gtol),
+    ];
+    for (name, least, limit) in limits {
+        if abbrev(word, name, least) {
+            let invalid = || SessionError::runtime(198, format!("{name}() invalid"));
+            if let Some(value) = number(name, arg.ok_or_else(invalid)?.trim())? {
+                *limit = value;
+            }
+            return Ok(true);
+        }
+    }
+    let (difficult, never) = (
+        abbrev(word, "difficult", 3),
+        abbrev(word, "nonrtolerance", 7),
+    );
+    if !difficult && !never {
+        return Ok(false);
+    }
+    if arg.is_some() {
+        return Err(SessionError::option_not_allowed(word));
+    }
+    if difficult {
+        stop.hybrid = true;
+    } else {
+        stop.nrtol = f64::INFINITY;
+    }
+    Ok(true)
+}
+
+/// What `vce(robust)` and `vce(cluster)` are made of: the information and the scores of the panels.
+type Sandwich = (MlDerivs, Vec<f64>);
+
+/// Fit a binary outcome with a normal effect for every panel, by quadrature with `points` nodes that
+/// follow mean and variance of the effect if they are `adaptive`. The parameters are the
+/// coefficients, from `pooled` on, and the log of the variance.
+pub(crate) fn fit_binary(
+    data: &BinaryPanels<'_>,
+    pooled: &[f64],
+    (points, adaptive): (usize, bool),
+    stop: Stop,
+    robust: bool,
+    threads: usize,
+    cancel: &CancelToken,
+) -> Result<(MlFit, Option<Sandwich>), SessionError> {
+    let sign = |y: &f64| if *y != 0.0 { 1.0 } else { -1.0 };
+    let mut problem = PanelMl {
+        x: data.x,
+        px: data.px,
+        y: Vec::new(),
+        off: data.off,
+        cuts: 0,
+        binary: Some((data.link, data.y.iter().map(sign).collect())),
+        weight: data.weight,
+        panels: data.panels,
+        nodes: gauss_hermite_normal_log(points),
+        adaptive: false,
+        shares: PanelShares::new(threads, data.panels.iter().map(Vec::len), points, |rows| {
+            18 * rows + points * (data.px + 4)
+        }),
+        state: Mutex::default(),
+    };
+    // Black-box (`iterate(0)`): a share of the variance of .1, .2, and so on to .7, for as long as
+    // the likelihood grows, with nodes that do not adapt.
+    let at = |tenth: u8| {
+        let mut start = pooled.to_vec();
+        start.push((f64::from(tenth) / f64::from(10 - tenth)).ln());
+        let ll = problem.loglik(&start);
+        (start, ll)
+    };
+    let (mut start, mut best) = at(1);
+    for tenth in 2..=7 {
+        cancel.check()?;
+        let (next, ll) = at(tenth);
+        if ll <= best {
+            break;
+        }
+        (start, best) = (next, ll);
+    }
+    problem.adaptive = adaptive;
+    problem.state = Mutex::default();
+    let (fit, _) = maximize(&problem, start, stop, cancel)?;
+    if !robust {
+        return Ok((fit, None));
+    }
+    // Measured on 924 fits: Stata's variance is known up to a `lnsig2u` of 2, and up to 4 if no panel
+    // has more than 8 rows, as long as the nodes of each panel have one place, change the likelihood
+    // by no more than .5, and leave a bread that is positive definite. Nodes that do not adapt, and
+    // 30 of them or more, need no such limit: 121 of 141 larger effects agree. With odd `points`, the
+    // likelihood of an effect next to zero holds a constant that the other nodes do not have. There,
+    // rounding takes the diagonal of the bread, too, and a coefficient without a maximum is left out
+    // of the information of the fit as well.
+    let effect = fit.b[fit.b.len() - 1];
+    let short = data.panels.iter().all(|rows| rows.len() <= 8);
+    let known = !adaptive || points >= 30 || effect <= if short { 4.0 } else { 2.0 };
+    let places = known.then(|| problem.sandwich_places(&fit.b));
+    let parts = places
+        .flatten()
+        .map(|places| problem.evaluate_for(&fit.b, Some(places)));
+    let sound = |(at, _): &Sandwich| {
+        let p = fit.b.len();
+        let [bread, own] = [at, &fit.derivs].map(|at| sym_invsym_pivoted(&at.neg_h, p).0);
+        let open = |k: usize| bread[k] == 0.0 && own[k] != 0.0 && at.neg_h[k].abs() > 1e-6;
+        let moved = effect > 0.0 && (at.ll - fit.derivs.ll).abs() > 0.5;
+        !moved && !(0..p).any(|k| open(k * (p + 1)))
+    };
+    let text = "vce(robust) and vce(cluster) are not supported for this fit: the random effects are too large, or their quadrature is not stable enough, for a reliable variance";
+    let parts = parts.filter(sound);
+    let parts = parts.ok_or_else(|| SessionError::runtime(498, text))?;
+    Ok((fit, Some(parts)))
 }
 
 /// What the options ask for.
@@ -550,6 +835,9 @@ impl Options {
         {
             let lower = option.to_ascii_lowercase();
             let arg = arg.as_deref().map(str::trim);
+            if stop_option(&mut out.stop, &lower, arg)? {
+                continue;
+            }
             let refused = || SessionError::runtime(198, format!("option {option} not allowed"));
             let deferred = || SessionError::not_implemented(format!("{name} with {option}"));
             let number = || {
@@ -616,10 +904,6 @@ impl Options {
                 (word, _) if abbrev(word, "iterate", 4) => {
                     (out.stop.iterate, out.limited) = (parse_iterate(arg)?, true);
                 }
-                (word, None) if abbrev(word, "difficult", 3) => out.stop.hybrid = true,
-                (word, Some(_)) if abbrev(word, "tolerance", 3) => out.stop.tol = number()?,
-                (word, Some(_)) if abbrev(word, "ltolerance", 4) => out.stop.ltol = number()?,
-                (word, Some(_)) if abbrev(word, "nrtolerance", 5) => out.stop.nrtol = number()?,
                 (word, Some("nr")) if abbrev(word, "technique", 4) => {}
                 (word, Some(_)) if abbrev(word, "technique", 4) => return Err(deferred()),
                 (word, _) if is_level_option(word) => out.level = parse_level_option(arg)?,
@@ -629,7 +913,6 @@ impl Options {
                 | ("from" | "constraints", Some(_)) => return Err(deferred()),
                 ("nogroup", None) if !tobit => {}
                 ("vsquish" | "nolstretch" | "lstretch" | "shownrtolerance" | "dots", None) => {}
-                ("nonrtolerance", None) => out.stop.nrtol = f64::INFINITY,
                 (word, _) if is_ignorable_ml_option(word) => {}
                 _ => return Err(refused()),
             }
@@ -646,7 +929,7 @@ fn refuse_lists(name: &str, data: &ModelData, dataset: &StataDataset) -> Result<
     use FactorAtom::{Continuous, Factor, SingleLevel};
     let (terms, spec) = (&data.parsed_rhs.terms, &data.expanded.spec);
     // Fine in the only term of its only variable (`o.x`, `io(2 3).f`). `1b.f` counts as omitted too.
-    let marked = |InteractionTerm { atoms }: &InteractionTerm| {
+    let marked = |InteractionTerm { atoms, .. }: &InteractionTerm| {
         let own = |a: &FactorAtom| a.var_name() == atoms[0].var_name();
         let alike = |a: &FactorAtom| a.is_factor() && own(a);
         let users = terms.iter().filter(|term| term.atoms.iter().any(own));
@@ -663,14 +946,14 @@ fn refuse_lists(name: &str, data: &ModelData, dataset: &StataDataset) -> Result<
         _ => true,
     };
     // A cell of bases, or a level that may be the base since `fvset`.
-    let based = |InteractionTerm { atoms }: &InteractionTerm| {
+    let based = |InteractionTerm { atoms, .. }: &InteractionTerm| {
         let mut levels = atoms.iter().filter(|a| matches!(a, SingleLevel { .. }));
         levels.clone().count() > 1 && atoms.iter().all(at_base)
             || levels.any(|a| dataset.characteristic(a.var_name(), "_fv_base").is_some())
     };
     // No factor should be listed as a whole and by single level.
     let mains = main_levels(&data.parsed_rhs);
-    let whole = |InteractionTerm { atoms }: &InteractionTerm| {
+    let whole = |InteractionTerm { atoms, .. }: &InteractionTerm| {
         let lone = atoms.len() == 1 && matches!(atoms[0], Factor { .. });
         lone && mains.contains_key(atoms[0].var_name())
     };
@@ -883,6 +1166,8 @@ fn fit(
             .collect(),
         off: &off,
         cuts,
+        binary: None,
+        weight: None,
         panels: &panels,
         nodes: gauss_hermite_normal_log(points),
         adaptive,

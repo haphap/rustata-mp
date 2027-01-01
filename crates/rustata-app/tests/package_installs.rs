@@ -13,6 +13,7 @@ use rustata_app::commands::{self, DesktopConfig, DesktopState, TelemetryConfigSt
 use rustata_kernel::StataSession;
 use rustata_kernel::runtime::ado_loader::source_sha256_hex;
 use rustata_kernel::session::AdoSysdirs;
+use rustata_protocol::paths;
 use serde_json::json;
 
 const DEMO_ADO: &str = "program define deskdemo\n    display \"DESKDEMO_OK\"\nend\n";
@@ -27,7 +28,7 @@ struct Desk {
 impl Desk {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let base = fs::canonicalize(tmp.path()).unwrap();
+        let base = paths::plain(&fs::canonicalize(tmp.path()).unwrap());
         let desk = Self {
             home: base.join("home"),
             workspace: base.join("projects/paper"),

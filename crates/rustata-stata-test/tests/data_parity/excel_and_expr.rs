@@ -1866,3 +1866,77 @@ scalar cnt_pos = r(N)
         .require_scalars(scalars(&["cnt_pos"]));
     run(&case);
 }
+
+/// `missing()` with a number, periods outside the calendar, `%tg`, and rows without a value.
+#[test]
+fn export_excel_writes_numbers_for_missing_and_keeps_empty_rows() {
+    let script = r#"
+clear all
+program readback
+    args what how
+    preserve
+    import excel using t.xlsx, clear `how'
+    display `"`what' `how' "' _N _continue
+    foreach v of varlist _all {
+        display " | `v' `: type `v'' `: format `v''" _continue
+        forvalues i = 1/`=_N' {
+            display " <" `v'[`i'] ">" _continue
+        }
+    }
+    display
+    restore
+end
+program both
+    args what options
+    quietly export excel using t.xlsx, replace `options'
+    display `"`options'"'
+    readback "`what'" allstring
+    readback "`what'"
+end
+set obs 6
+generate double v = .
+label define L 1 "Yes" 5 "Five"
+foreach format in %9.0g %9.2f %td %-td %tc %tC %tw %tq %tg {
+    replace v = 1500 in 1
+    replace v = 1234567 in 2
+    replace v = -1e6 in 3
+    replace v = . in 4
+    replace v = .a in 5
+    replace v = 1.5 in 6
+    label values v
+    if inlist("`format'", "%tg", "%tw") label values v L
+    format v `format'
+    foreach missing in "" "-99" `"" 1e3""' "5a" {
+        local option
+        if `"`missing'"' != "" local option missing(`missing')
+        both "`format'" `"`option'"'
+    }
+}
+drop _all
+set obs 5
+generate double u = .
+generate double w = .
+both "all empty"
+both "all empty" "firstrow(variables)"
+both "all empty" "cell(B3)"
+replace u = 2 in 3
+both "middle"
+format u %td
+both "date"
+keep in 1/2
+both "two"
+drop _all
+set obs 12
+generate u = _n if inlist(_n, 5, 10)
+generate w = .
+both "long" "missing(-1)"
+quietly export excel using t.xlsx, replace
+import excel using t.xlsx, clear
+display _N " " c(k)
+* @OBSERVE
+"#;
+    let name = "excel_export_missing_numbers_and_empty_rows";
+    run(&DiffCase::new(name, script)
+        .compare_dataset(true)
+        .compare_stdout(true));
+}

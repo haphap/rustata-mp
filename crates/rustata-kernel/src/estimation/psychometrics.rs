@@ -17,6 +17,7 @@ use crate::commands::{
 use crate::dataset::{ColumnData, StataNum, StataValue, StataVariable};
 use crate::estimation::factor::FittedDesignSpec;
 use crate::estimation::ml_common::sym_eigen;
+use crate::estimation::multivariate_tables::{self, Item, ScaleReport, Shown, blanks_option};
 use crate::estimation::pairwise::{sums_of_pairs, sums_side_by_side};
 use crate::estimation::pca::{jacobi_eigen, parse_score_targets};
 use crate::estimation::postest::arranged_eigen;
@@ -25,6 +26,7 @@ use crate::estimation::sample::{
     SampleRoleSpec, WeightKind, WeightSpec, build_estimation_sample, extract_weight_clause,
 };
 use crate::parallel::for_each_task;
+use crate::session::column_summary::compensated_sum;
 use crate::session::{
     MatrixCell, ReturnStore, SessionError, StataMatrix, StataMissing, StataScalar, StataSession,
 };
@@ -222,8 +224,8 @@ fn polar_orthogonal(m: &[f64], f: usize) -> Result<Vec<f64>, SessionError> {
 pub fn exec_alpha(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
     let (main_raw, opts_raw) = split_options_relocated(rest)?;
     let (varlist_raw, if_expr, in_range) = extract_if_in(&main_raw)?;
-    let vars = resolve_varlist(session.dataset(), varlist_raw.trim(), false)?;
-    let k = vars.len();
+    let mut vars = resolve_varlist(session.dataset(), varlist_raw.trim(), false)?;
+    let mut k = vars.len();
     if k < 2 {
         return Err(SessionError::runtime(102, "too few variables specified"));
     }
@@ -239,9 +241,9 @@ pub fn exec_alpha(session: &mut StataSession, rest: &str) -> Result<(), SessionE
 
     let mut asis = false;
     let mut casewise = false;
-    let mut _detail = false;
+    let mut detail = false;
     let mut item = false;
-    let mut _label = false;
+    let mut label = false;
     let mut std_items = false;
     let mut min_items: Option<usize> = None;
     let mut gen_name: Option<String> = None;
@@ -254,11 +256,11 @@ pub fn exec_alpha(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         } else if opt_is(n, "casewise", 1) && opt.arg.is_none() {
             casewise = true;
         } else if opt_is(n, "detail", 1) && opt.arg.is_none() {
-            _detail = true;
+            detail = true;
         } else if opt_is(n, "item", 1) && opt.arg.is_none() {
             item = true;
         } else if opt_is(n, "label", 1) && opt.arg.is_none() {
-            _label = true;
+            label = true;
         } else if opt_is(n, "std", 1) && opt.arg.is_none() {
             std_items = true;
         } else if opt_is(n, "min", 1) {
@@ -314,8 +316,11 @@ pub fn exec_alpha(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?
     };
 
+    // Also a call that is refused from here on leaves no results of an earlier one.
+    session.r_returns_mut().clear();
+
     // The items over the active rows, NaN where they are missing: all rows with an item, or with
-    // `casewise` those with all items.
+    // `min()` as many, or with `casewise` all of them. Constant items count too.
     let mut columns: Vec<Vec<f64>> = Vec::with_capacity(k);
     let mut items_of_row = vec![0usize; n_obs];
     for name in &vars {
@@ -329,10 +334,10 @@ pub fn exec_alpha(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         }
         columns.push(column);
     }
-    let least = if casewise { k } else { 1 };
+    let least = if casewise { k } else { min_items.unwrap_or(1) };
     let active_rows: Vec<usize> = (0..n_obs).filter(|&r| items_of_row[r] >= least).collect();
-    if active_rows.len() < 2 {
-        return Err(SessionError::runtime(2001, "insufficient observations"));
+    if active_rows.is_empty() {
+        return Err(SessionError::runtime(2000, "no observations"));
     }
     if active_rows.len() < n_obs {
         for column in &mut columns {
@@ -340,10 +345,68 @@ pub fn exec_alpha(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         }
     }
 
+    let varies = |column: &Vec<f64>| {
+        let mut known = column.iter().filter(|x| !x.is_nan());
+        let first = known.next();
+        known.any(|x| Some(x) != first)
+    };
+    let kept: Vec<bool> = columns.iter().map(varies).collect();
+    if kept.contains(&false) {
+        let constant = vars.iter().zip(&kept).filter(|(_, kept)| !**kept);
+        let constant: Vec<&str> = constant.map(|(name, _)| name.as_str()).collect();
+        k -= constant.len();
+        if session.output_enabled() {
+            let [variables, are, have] = if constant.len() > 1 {
+                ["variables", "are", "have"]
+            } else {
+                ["variable", "is", "has"]
+            };
+            let note = format!(
+                "note: {variables} {} {are} constant in the estimation sample and {have} been dropped",
+                constant.join(", "),
+            );
+            for line in multivariate_tables::note(&note, session.linesize()) {
+                session.write_output_line(&line);
+            }
+        }
+        if k < 2 {
+            let left = if k == 1 {
+                "one variable remains"
+            } else {
+                "no variables remain"
+            };
+            return Err(SessionError::runtime(
+                102,
+                format!(
+                    "{left} after dropping constant variables; at least two variables\nare required"
+                ),
+            ));
+        }
+        let mut keep = kept.iter();
+        vars.retain(|_| *keep.next().unwrap_or(&true));
+        let mut keep = kept.iter();
+        columns.retain(|_| *keep.next().unwrap_or(&true));
+    }
+
+    // Determine item signs (+1 or -1).
+    let signs: Vec<f64> = if let Some(ref rev) = rev_set {
+        vars.iter()
+            .map(|v| if rev.contains(v) { -1.0 } else { 1.0 })
+            .collect()
+    } else if asis {
+        vec![1.0; k]
+    } else {
+        signs_of_items(&columns)?
+    };
+
     // Each item over its own rows, and each pair of items over the rows that both have.
     let sums = sums_of_pairs(session.processors(), &columns, None);
-    if sums.iter().any(|both| both.rows < 2) {
-        return Err(SessionError::runtime(2001, "insufficient observations"));
+    if let Some(both) = sums.iter().find(|both| both.rows < 2) {
+        return Err(if both.rows == 0 {
+            SessionError::runtime(2000, "no observations")
+        } else {
+            SessionError::runtime(2001, "insufficient observations")
+        });
     }
     let of_item = |j: usize| &sums[place_of_pair(j, j)];
     let item_mean: Vec<f64> = (0..k).map(|j| of_item(j).mean_x).collect();
@@ -371,29 +434,6 @@ pub fn exec_alpha(session: &mut StataSession, rest: &str) -> Result<(), SessionE
             pair_n[j * k + i] = both.rows;
         }
     }
-
-    // Determine item signs (+1 or -1).
-    let signs: Vec<f64> = if let Some(ref rev) = rev_set {
-        vars.iter()
-            .map(|v| if rev.contains(v) { -1.0 } else { 1.0 })
-            .collect()
-    } else if asis {
-        vec![1.0; k]
-    } else {
-        // Default empirical sign reversal via first eigenvector of correlation matrix.
-        let (_, evecs) = jacobi_eigen(&cor_raw, k)?;
-        let mut s: Vec<f64> = (0..k)
-            .map(|i| if evecs[i * k] < 0.0 { -1.0 } else { 1.0 })
-            .collect();
-        // Flip so the majority of signs are positive (tie keeps first positive).
-        let neg_count = s.iter().filter(|&&v| v < 0.0).count();
-        if neg_count * 2 > k || (neg_count * 2 == k && s[0] < 0.0) {
-            for v in &mut s {
-                *v = -*v;
-            }
-        }
-        s
-    };
 
     // Signed covariances / correlations.
     let mut metric = vec![0.0; k * k];
@@ -463,8 +503,7 @@ pub fn exec_alpha(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     }
     let with_items = item && k > 2;
     let scale = if with_items || gen_name.is_some() {
-        let least = if casewise { k } else { min_items.unwrap_or(1) };
-        Scale::new(session.processors(), &columns, least, with_items)
+        Scale::new(session.processors(), &columns, with_items)
     } else {
         Scale::default()
     };
@@ -500,6 +539,7 @@ pub fn exec_alpha(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         r_store.set_scalar("cov", StataScalar::Float(avg_interitem));
     }
 
+    let mut items_shown = Vec::new();
     if with_items {
         let mut alpha_del = Vec::with_capacity(k);
         let mut mean_cov_del = Vec::with_capacity(k);
@@ -520,12 +560,24 @@ pub fn exec_alpha(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         let items: Vec<&[f64]> = columns.iter().map(Vec::as_slice).collect();
         let others: Vec<&[f64]> = scale.others.iter().map(Vec::as_slice).collect();
         let correlations = |partners: &[&[f64]]| -> Vec<MatrixCell> {
-            let sums = sums_side_by_side(session.processors(), &items, partners);
+            let sums = sums_side_by_side(session.processors(), &items, partners, None);
             sums.iter().map(correlation_cell).collect()
         };
         let it_corr = correlations(&vec![&scale.score[..]; k]);
         let ir_corr = correlations(&others);
 
+        let value = |cell: &MatrixCell| match cell {
+            MatrixCell::Finite(x) => *x,
+            MatrixCell::Missing(_) => f64::NAN,
+        };
+        items_shown.extend((0..k).map(|j| Item {
+            rows: pair_n[j * k + j],
+            is_reversed: signs[j] < 0.0,
+            with_scale: value(&it_corr[j]),
+            with_others: value(&ir_corr[j]),
+            between_others: value(&mean_cov_del[j]),
+            alpha_of_others: value(&alpha_del[j]),
+        }));
         let r1 = plain(["r1".to_string()]);
         let col_stripes = plain(vars.clone());
         r_store.set_matrix("Alpha", make_matrix(&r1, &col_stripes, alpha_del));
@@ -539,38 +591,107 @@ pub fn exec_alpha(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         r_store.set_matrix(mean_key, make_matrix(&r1, &col_stripes, mean_cov_del));
     }
 
-    if session.output_enabled() {
-        session.write_output_line("");
-        session.write_output_line(if std_items {
-            "Test scale = mean(standardized items)"
-        } else {
-            "Test scale = mean(unstandardized items)"
-        });
-        let reversed: Vec<&str> = vars
-            .iter()
-            .zip(&signs)
-            .filter_map(|(v, &s)| (s < 0.0).then_some(v.as_str()))
-            .collect();
-        if !reversed.is_empty() {
-            session.write_output_line(&format!("Reversed items:  {}", reversed.join(" ")));
-        }
-        session.write_output_line("");
-        let metric_lbl = if std_items {
-            "Average interitem correlation:"
-        } else {
-            "Average interitem covariance:"
-        };
-        session.write_output_line(&format!("{metric_lbl:<32}{avg_interitem:>10.6}"));
-        session.write_output_line(&format!("{:<32}{k:>10}", "Number of items in the scale:"));
-        let a_str = match overall_alpha {
-            Some(a) => format!("{a:>10.4}"),
-            None => format!("{:>10}", "."),
-        };
-        session.write_output_line(&format!("{:<32}{a_str}", "Scale reliability coefficient:"));
+    if item && !with_items && session.output_enabled() {
+        session.write_output_line("note: option item ignored with 2 variables");
     }
+    let labels = label.then(|| {
+        let of = |name: &String| {
+            session
+                .dataset()
+                .variable(name)
+                .and_then(|v| v.label.clone())
+        };
+        vars.iter()
+            .map(|name| of(name).unwrap_or_default())
+            .collect()
+    });
+    let reversed: Vec<bool> = signs.iter().map(|&s| s < 0.0).collect();
+    ScaleReport {
+        names: &vars,
+        reversed: &reversed,
+        standardized: std_items,
+        between_items: avg_interitem,
+        alpha: overall_alpha.unwrap_or(f64::NAN),
+        items: &items_shown,
+        labels,
+        detail: detail.then_some((&metric[..], &pair_n[..])),
+    }
+    .print(session);
 
     *session.r_returns_mut() = r_store;
     Ok(())
+}
+
+/// The signs with which the items of `alpha` enter the scale: those of the loadings on the first
+/// principal factor of the rows that have all items. A constant item there keeps its sign.
+fn signs_of_items(columns: &[Vec<f64>]) -> Result<Vec<f64>, SessionError> {
+    let unknown = || {
+        SessionError::runtime(
+            459,
+            "cannot determine the sense empirically; must specify option asis or reverse()",
+        )
+    };
+    let complete: Vec<usize> = (0..columns[0].len())
+        .filter(|&row| columns.iter().all(|column| !column[row].is_nan()))
+        .collect();
+    let n = complete.len() as f64;
+    let mut deviations: Vec<(usize, Vec<f64>)> = Vec::with_capacity(columns.len());
+    for (item, column) in columns.iter().enumerate() {
+        if complete
+            .iter()
+            .any(|&row| column[row] != column[complete[0]])
+        {
+            let mean = complete.iter().map(|&row| column[row]).sum::<f64>() / n;
+            deviations.push((
+                item,
+                complete.iter().map(|&row| column[row] - mean).collect(),
+            ));
+        }
+    }
+    let p = deviations.len();
+    if p < 2 {
+        return Err(unknown());
+    }
+    let product = |i: usize, j: usize| -> f64 {
+        let pairs = deviations[i].1.iter().zip(&deviations[j].1);
+        pairs.map(|(a, b)| a * b).sum()
+    };
+    let squares: Vec<f64> = (0..p).map(|i| product(i, i)).collect();
+    let mut reduced = vec![1.0; p * p];
+    for i in 0..p {
+        for j in 0..i {
+            let r = (product(i, j) / (squares[i] * squares[j]).sqrt()).clamp(-1.0, 1.0);
+            reduced[i * p + j] = r;
+            reduced[j * p + i] = r;
+        }
+    }
+    let common = squared_multiple_correlations(&reduced, p);
+    for i in 0..p {
+        reduced[i * p + i] = common[i];
+    }
+    let (eigenvalues, vectors) = jacobi_eigen(&reduced, p)?;
+    // Without a factor there are no loadings.
+    if eigenvalues[0] < 5e-6 {
+        return Err(unknown());
+    }
+    let mut signs = vec![1.0; columns.len()];
+    let sum: f64 = (0..p).map(|i| vectors[i * p]).sum();
+    for (i, (item, _)) in deviations.iter().enumerate() {
+        if (vectors[i * p] < 0.0) != (sum < 0.0) {
+            signs[*item] = -1.0;
+        }
+    }
+    Ok(signs)
+}
+
+/// `1 - 1 / diag(R^{-1})`, or the largest correlation of the variable where that is not known.
+fn squared_multiple_correlations(corr: &[f64], p: usize) -> Vec<f64> {
+    let inverse = invert_matrix(corr, p);
+    let of = |i: usize| match inverse.as_ref().map(|inverse| inverse[i * p + i]) {
+        Some(d) if d.is_finite() && d > 1.0 => (1.0 - 1.0 / d).clamp(0.0, 1.0),
+        _ => max_abs_offdiag(corr, p, i),
+    };
+    (0..p).map(of).collect()
 }
 
 /// The scale of `alpha`, by active row; NaN where it is missing.
@@ -584,7 +705,7 @@ struct Scale {
 
 impl Scale {
     /// `items` are NaN where they are missing. A score needs `least` of them.
-    fn new(threads: usize, items: &[Vec<f64>], least: usize, with_others: bool) -> Self {
+    fn new(threads: usize, items: &[Vec<f64>], with_others: bool) -> Self {
         struct Block<'a> {
             from: usize,
             score: &'a mut [f64],
@@ -624,8 +745,11 @@ impl Scale {
                 }
             }
             for (score, &known) in block.score.iter_mut().zip(&known) {
-                let is_enough = known >= least as f64;
-                *score = if is_enough { *score / known } else { f64::NAN };
+                *score = if known > 0.0 {
+                    *score / known
+                } else {
+                    f64::NAN
+                };
             }
             if block.others.is_empty() {
                 return;
@@ -691,6 +815,11 @@ impl FactorMethod {
 #[allow(clippy::too_many_lines)]
 pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
     let (main_raw, opts_raw) = split_options_relocated(rest)?;
+    if main_raw.trim().is_empty() {
+        multivariate_tables::replay(session, "factor", &opts_raw)?;
+        session.r_returns_mut().clear();
+        return Ok(());
+    }
     let (body_no_wt, wt_clause) = extract_weight_clause(&main_raw)?;
     let weight: Option<WeightSpec> = match wt_clause {
         Some(ws) => {
@@ -709,8 +838,7 @@ pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), Session
     let mut factors_opt: Option<usize> = None;
     let mut mineigen_opt: Option<f64> = None;
     let mut citerate_opt: Option<usize> = None;
-    let mut blanks: Option<f64> = None;
-    let mut altdivisor = false;
+    let mut shown = Shown::default();
     let mut protect: usize = 0;
     let mut max_iter: usize = 300;
     let mut ptol: f64 = 1e-6;
@@ -766,15 +894,9 @@ pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), Session
                 .map_err(|_| SessionError::runtime(198, format!("citerate({arg}) invalid")))?;
             citerate_opt = Some(v.max(1));
         } else if opt_is(n, "blanks", 2) {
-            let arg = opt.arg.as_deref().unwrap_or("").trim();
-            let v: f64 = arg
-                .parse()
-                .ok()
-                .filter(|x: &f64| x.is_finite() && *x >= 0.0)
-                .ok_or_else(|| SessionError::runtime(198, format!("blanks({arg}) invalid")))?;
-            blanks = Some(v);
+            shown.blanks = blanks_option(opt.arg.as_deref())?;
         } else if opt_is(n, "altdivisor", 6) && opt.arg.is_none() {
-            altdivisor = true;
+            shown.by_variables = true;
         } else if opt_is(n, "protect", 2) {
             let arg = opt.arg.as_deref().unwrap_or("").trim();
             protect = arg
@@ -808,7 +930,6 @@ pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), Session
                 .ok_or_else(|| SessionError::runtime(198, format!("nrtolerance({arg}) invalid")))?;
         } else if (opt_is(n, "random", 1) && opt.arg.is_none())
             || n == "seed"
-            || (opt_is(n, "norotated", 5) && opt.arg.is_none())
             || opt_is(n, "nolog", 5)
             || opt_is(n, "trace", 2)
             || opt_is(n, "difficult", 4)
@@ -842,6 +963,7 @@ pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), Session
         return Err(SessionError::runtime(2001, "insufficient observations"));
     }
 
+    let mut notes = Vec::new();
     // Build observation weights (`w_i`) and effective sample size `N`.
     let (weights, n_eff, denom_var): (Vec<f64>, f64, f64) = match &weight {
         None => (vec![1.0; n_rows], n_rows as f64, (n_rows - 1) as f64),
@@ -850,6 +972,11 @@ pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), Session
             let sum_w: f64 = raw_w.iter().sum();
             if sum_w <= 0.0 || !sum_w.is_finite() {
                 return Err(SessionError::runtime(2001, "insufficient observations"));
+            }
+            if ws.kind == WeightKind::Analytic {
+                let sum = compensated_sum(raw_w.iter().copied());
+                let sum = multivariate_tables::number(sum, "%18.0gc");
+                notes.push(format!("(sum of wgt is {})", sum.trim()));
             }
             match ws.kind {
                 WeightKind::Frequency => {
@@ -885,6 +1012,7 @@ pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), Session
         );
     }
 
+    notes.push(format!("(obs={})", multivariate_tables::count(n_eff)));
     // Drop constant variables (matching Stata).
     let mut vars: Vec<String> = Vec::with_capacity(all_vars.len());
     let mut data: Vec<Vec<f64>> = Vec::with_capacity(all_vars.len());
@@ -893,13 +1021,17 @@ pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), Session
         if col.iter().any(|&x| x != first) {
             vars.push(name.clone());
             data.push(col);
-        } else if session.output_enabled() {
-            session.write_output_line(&format!("(variable {name} is constant; dropped)"));
+        } else {
+            notes.push(format!("note:  {name} dropped because of zero variance"));
         }
     }
     let p = vars.len();
     if p < 2 {
-        return Err(SessionError::runtime(102, "too few variables specified"));
+        write_notes(session, &notes);
+        return Err(match p {
+            0 => SessionError::runtime(498, "all variables dropped because of zero variance"),
+            _ => SessionError::runtime(102, "too few variables specified"),
+        });
     }
 
     // Weighted means, sds, and correlation matrix C (p x p).
@@ -954,20 +1086,11 @@ pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), Session
         None => (f64::NAN, f64::NAN, f64::NAN),
     };
 
-    // Initial communalities: SMC = 1 - 1 / diag(R^{-1}), fallback to max |r_ij|.
-    let smc: Vec<f64> = match invert_matrix(&corr, p) {
-        Some(rinv) => (0..p)
-            .map(|i| {
-                let d = rinv[i * p + i];
-                if d.is_finite() && d > 1.0 {
-                    (1.0 - 1.0 / d).clamp(0.0, 1.0)
-                } else {
-                    max_abs_offdiag(&corr, p, i)
-                }
-            })
-            .collect(),
-        None => (0..p).map(|i| max_abs_offdiag(&corr, p, i)).collect(),
-    };
+    if log_det_r.is_none() {
+        notes.push("(collinear variables specified)".to_string());
+    }
+
+    let smc = squared_multiple_correlations(&corr, p);
 
     // Method-specific factor extraction.
     let mut heywood = false;
@@ -1026,7 +1149,8 @@ pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), Session
             let psi: Vec<f64> = (0..p)
                 .map(|i| 1.0 - (0..f).map(|j| l[i * f + j].powi(2)).sum::<f64>())
                 .collect();
-            if psi.iter().any(|&u| u <= 0.0) {
+            // Stata 19.5 calls a fit without any factor one as well.
+            if f == 0 || psi.iter().any(|&u| u <= 0.0) {
                 heywood = true;
             }
             let evsum: f64 = evs.iter().sum();
@@ -1077,11 +1201,13 @@ pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), Session
                 }
                 jacobi_eigen(&r_fin, p)?
             } else {
-                // Default IPF without explicit `citerate()`: iterate until max communality change
-                // drops below 1e-4 (matching Stata 19.5 black-box convergence).
+                // Without `citerate()`, Stata 19.5 goes on until the change of the communalities is
+                // shorter than 1e-4, after 21,181 rounds in one of the measured fits. Where they
+                // never settle it does not end; here that is an error.
                 let mut cur_evs = evs0;
                 let mut cur_vecs = vec![0.0; p * p];
-                for _iter in 0..500 {
+                let mut is_settled = false;
+                for _ in 0..200_000 {
                     let mut r_it = corr.clone();
                     for i in 0..p {
                         r_it[i * p + i] = h2[i];
@@ -1107,8 +1233,12 @@ pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), Session
                     cur_evs = evs_it;
                     cur_vecs = vecs_it;
                     if diff < 1e-4 {
+                        is_settled = true;
                         break;
                     }
+                }
+                if !is_settled {
+                    return Err(SessionError::runtime(430, "convergence not achieved"));
                 }
                 (cur_evs, cur_vecs)
             };
@@ -1144,7 +1274,7 @@ pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), Session
         FactorMethod::Ml => {
             // Maximum likelihood factor analysis via Jöreskog's profiled likelihood over log(psi).
             let max_f = max_ml_factors(p);
-            let f = factors_opt.unwrap_or_else(|| {
+            let wanted = factors_opt.unwrap_or_else(|| {
                 let mut r_red = corr.clone();
                 for i in 0..p {
                     r_red[i * p + i] = smc[i];
@@ -1152,13 +1282,18 @@ pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), Session
                 jacobi_eigen(&r_red, p)
                     .map(|(evs, _)| evs.iter().filter(|&&e| e > 5e-6).count())
                     .unwrap_or(1)
-                    .clamp(1, max_f.max(1))
+                    .max(1)
             });
-            if f > p {
+            if wanted > p {
                 return Err(SessionError::runtime(
                     198,
-                    format!("factors({f}) exceeds number of variables ({p})"),
+                    format!("factors({wanted}) exceeds number of variables ({p})"),
                 ));
+            }
+            // More factors than the correlations can tell apart are not fitted.
+            let f = wanted.min(max_f);
+            if f < wanted {
+                notes.push(format!("number of factors adjusted to {f}"));
             }
             let ldr = log_det_r.ok_or_else(|| {
                 SessionError::runtime(459, "correlation matrix is not positive definite")
@@ -1310,22 +1445,7 @@ pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), Session
     if let Some(mv) = mineigen_posted {
         macros.insert("mineigen".to_string(), format!("mineigen({mv})"));
     }
-    let _ = (blanks, altdivisor);
-
-    if session.output_enabled() {
-        session.write_output_line("");
-        session.write_output_line(&format!(
-            "Factor analysis/correlation                      Number of obs    = {:>9.0}",
-            n_eff
-        ));
-        session.write_output_line(&format!(
-            "    Method: {:<37}Retained factors = {f_retained:>9}",
-            method.mtitle()
-        ));
-        session.write_output_line(&format!(
-            "    Rotation: (unrotated)                        Number of params = {df_m:>9}"
-        ));
-    }
+    write_notes(session, &notes);
 
     let result = EstimationResult {
         cmd: "factor".to_string(),
@@ -1366,7 +1486,15 @@ pub fn exec_factor(session: &mut StataSession, rest: &str) -> Result<(), Session
     let e = session.e_returns_mut();
     e.matrices.remove("b");
     e.matrices.remove("V");
-    Ok(())
+    multivariate_tables::show(session, &shown)
+}
+
+fn write_notes(session: &mut StataSession, notes: &[String]) {
+    if session.output_enabled() {
+        for note in notes {
+            session.write_output_line(note);
+        }
+    }
 }
 
 fn max_abs_offdiag(corr: &[f64], p: usize, i: usize) -> f64 {
@@ -2030,6 +2158,7 @@ pub fn exec_rotate(session: &mut StataSession, rest: &str) -> Result<(), Session
     let mut kaiser = false;
     let mut n_factors_opt: Option<usize> = None;
     let mut gtol = 1e-6f64;
+    let mut shown = Shown::default();
 
     let set_crit =
         |slot: &mut Option<RotateCriterion>, c: RotateCriterion| -> Result<(), SessionError> {
@@ -2133,8 +2262,11 @@ pub fn exec_rotate(session: &mut StataSession, rest: &str) -> Result<(), Session
             {
                 gtol = v;
             }
-        } else if opt_is(n, "blanks", 2)
-            || opt_is(n, "detail", 3)
+        } else if opt_is(n, "blanks", 2) {
+            shown.blanks = blanks_option(arg)?;
+        } else if opt_is(n, "altdivisor", 6) && cmd == "factor" && opt.arg.is_none() {
+            shown.by_variables = true;
+        } else if opt_is(n, "detail", 3)
             || opt_is(n, "format", 3)
             || opt_is(n, "noloading", 6)
             || opt_is(n, "norotation", 6)
@@ -2190,6 +2322,14 @@ pub fn exec_rotate(session: &mut StataSession, rest: &str) -> Result<(), Session
         _ => class_oblique.unwrap_or(false),
     };
 
+    if matches!(session.e_returns().get_scalar("f"), Some(StataScalar::Float(f)) if *f == 0.0) {
+        let what = if cmd == "pca" {
+            "components"
+        } else {
+            "factors"
+        };
+        return Err(SessionError::runtime(321, format!("no {what} retained")));
+    }
     let l_orig = session
         .e_returns()
         .get_matrix("L")
@@ -2253,10 +2393,11 @@ pub fn exec_rotate(session: &mut StataSession, rest: &str) -> Result<(), Session
 
     let is_pca = session.e_returns().get_macro("cmd") == Some("pca");
     let pca_ev: Option<Vec<f64>> = if is_pca {
-        session
-            .e_returns()
-            .get_matrix("Ev")
-            .map(|ev_m| (0..f).map(|k| mat_cell(ev_m, k)).collect::<Vec<f64>>())
+        session.e_returns().get_matrix("Ev").map(|ev_m| {
+            (0..f_avail)
+                .map(|k| mat_cell(ev_m, k))
+                .collect::<Vec<f64>>()
+        })
     } else {
         None
     };
@@ -2328,13 +2469,40 @@ pub fn exec_rotate(session: &mut StataSession, rest: &str) -> Result<(), Session
             phi_rot[j * f + j] = 1.0;
         }
     }
-    let posted_t = if is_pca { m_sorted } else { t_mat };
+    let mut posted_t = if is_pca { m_sorted } else { t_mat };
+    if f < f_avail {
+        // The other factors stay as they are.
+        let cells = |rows: usize| (0..rows).flat_map(|i| (0..f_avail).map(move |j| (i, j)));
+        let widened = |square: &[f64]| -> Vec<f64> {
+            let cell = |(i, j): (usize, usize)| match i < f && j < f {
+                true => square[i * f + j],
+                false => f64::from(u8::from(i == j)),
+            };
+            cells(f_avail).map(cell).collect()
+        };
+        posted_t = widened(&posted_t);
+        phi_rot = widened(&phi_rot);
+        let unrotated = |i: usize, j: usize| mat_cell(&l_orig, i * f_avail + j);
+        l_rot = cells(p)
+            .map(|(i, j)| {
+                if j < f {
+                    l_rot[i * f + j]
+                } else {
+                    unrotated(i, j)
+                }
+            })
+            .collect();
+        r_ev.extend((f..f_avail).map(|j| match &pca_ev {
+            Some(ev) => ev[j],
+            None => (0..p).map(|i| unrotated(i, j).powi(2)).sum(),
+        }));
+    }
 
     let var_stripes = l_orig.row_stripes.clone();
-    let fac_stripes: Vec<(String, String)> = l_orig.col_stripes[..f].to_vec();
+    let fac_stripes = l_orig.col_stripes.clone();
 
     let e = session.e_returns_mut();
-    e.set_scalar("r_f", StataScalar::Float(f as f64));
+    e.set_scalar("r_f", StataScalar::Float(f_avail as f64));
     if let Some(fv) = fmin_opt {
         e.set_scalar("r_fmin", StataScalar::Float(fv));
     } else {
@@ -2358,15 +2526,7 @@ pub fn exec_rotate(session: &mut StataSession, rest: &str) -> Result<(), Session
         make_finite_matrix(&plain(["r1".to_string()]), &fac_stripes, r_ev),
     );
 
-    if session.output_enabled() {
-        session.write_output_line(&format!(
-            "Rotation: {} {} (Kaiser {})",
-            if oblique { "oblique" } else { "orthogonal" },
-            crit.ctitle(),
-            if kaiser { "on" } else { "off" }
-        ));
-    }
-    Ok(())
+    multivariate_tables::show(session, &shown)
 }
 
 /// Kaiser pairwise planar varimax orthogonal rotation (returns `f x f` orthogonal `T`).

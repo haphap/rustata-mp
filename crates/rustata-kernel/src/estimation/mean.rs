@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::commands::{extract_if_in, parse_options, resolve_varlist, split_options};
 use crate::dataset::{StataNum, StataValue};
+use crate::estimation::coefficient_table::{Style, show_stored_table};
 use crate::estimation::factor::FittedDesignSpec;
 use crate::estimation::pair_sums::{PairSums, WeightOrder};
 use crate::estimation::result::{EstimationResult, PredictionLink};
@@ -20,6 +21,11 @@ use crate::estimation::sample::{
 };
 use crate::session::inner_sorts::sort_keys;
 use crate::session::{MatrixCell, SessionError, StataMatrix, StataScalar, StataSession};
+
+mod keys;
+mod products;
+use keys::{combine_levels, number_cells_by};
+use products::{favors_indicators, sum_indicators, sum_products};
 
 fn row_matrix(
     row_name: &str,
@@ -623,34 +629,27 @@ fn exec_mean_or_total(
     let (subpop_keys, mut row_subpop): (Vec<Vec<i64>>, Vec<usize>) = if !has_over {
         (vec![Vec::new()], vec![0usize; n_rows])
     } else {
-        let mut ov_cols: Vec<Vec<i64>> = Vec::with_capacity(over_vars.len());
+        let mut levels = Vec::with_capacity(over_vars.len());
         for ov_name in &over_vars {
             let idx = ds.variable_index(ov_name).ok_or_else(|| {
                 SessionError::runtime(111, format!("variable {ov_name} not found"))
             })?;
             let col = ds.variables()[idx].data();
-            let mut vals = Vec::with_capacity(n_rows);
-            for &r in &rows {
-                match col.get(r) {
-                    Some(StataValue::Numeric(StataNum::Finite(x)))
-                        if x >= 0.0 && x.fract() == 0.0 && x <= f64::from(i32::MAX) =>
-                    {
-                        vals.push(x as i64);
-                    }
-                    _ => {
-                        return Err(SessionError::runtime(
-                            452,
-                            format!(
-                                "{ov_name}: factor variables may not contain noninteger or negative values"
-                            ),
-                        ));
-                    }
+            levels.push(number_cells_by(col, &rows, |r| match col.get_num(r) {
+                Some(StataNum::Finite(x))
+                    if x >= 0.0 && x.fract() == 0.0 && x <= f64::from(i32::MAX) =>
+                {
+                    Ok(x as i64)
                 }
-            }
-            ov_cols.push(vals);
+                _ => Err(SessionError::runtime(
+                    452,
+                    format!(
+                        "{ov_name}: factor variables may not contain noninteger or negative values"
+                    ),
+                )),
+            })?);
         }
-        let keys = (0..n_rows).map(|i| ov_cols.iter().map(|c| c[i]).collect());
-        number_keys(keys.collect())
+        combine_levels(n_rows, levels)
     };
     let legacy_v15 = caller_version_major(session) < 16.0;
     let (groups, places) = OverCells::new(session, &over_vars, subpop_keys, k)?;
@@ -731,15 +730,14 @@ fn exec_mean_or_total(
     let use_taylor_vce = is_pw || cluster_var.is_some();
     let mut n_clust: Option<usize> = None;
     let (mut v, df_r) = if !use_taylor_vce {
-        (v_srs.clone(), n_total - 1.0)
+        (std::mem::take(&mut v_srs), n_total - 1.0)
     } else if let Some(cv) = &cluster_var {
         let cidx = ds
             .variable_index(cv)
             .ok_or_else(|| SessionError::runtime(111, format!("variable {cv} not found")))?;
         let ccol = ds.variables()[cidx].data();
-        let mut clust_scores: BTreeMap<Vec<u8>, Vec<f64>> = BTreeMap::new();
-        for (i, &orig_row) in rows.iter().enumerate() {
-            let ckey = match ccol.get(orig_row) {
+        let (clusters, row_cluster) = number_cells_by(ccol, &rows, |row| {
+            Ok(match ccol.get(row) {
                 Some(StataValue::Numeric(StataNum::Finite(x))) => {
                     let bits = if x == 0.0 {
                         0.0f64.to_bits()
@@ -755,8 +753,11 @@ fn exec_mean_or_total(
                 Some(StataValue::StrBytes(b)) => [&[1], &b[..]].concat(),
                 Some(StataValue::StrL(l)) => [&[1], l.as_bytes()].concat(),
                 _ => vec![2],
-            };
-            let entry = clust_scores.entry(ckey).or_insert_with(|| vec![0.0; p]);
+            })
+        })?;
+        let mut clust_scores = vec![vec![0.0; p]; clusters.len()];
+        for (i, &cluster) in row_cluster.iter().enumerate() {
+            let entry = &mut clust_scores[cluster];
             let s = row_subpop[i];
             let ws = sub_w_sum[s];
             let wi = raw_w[i];
@@ -773,14 +774,28 @@ fn exec_mean_or_total(
         let mut v_cl = vec![0.0f64; p * p];
         if g > 1 {
             let scale = (g as f64) / ((g - 1) as f64);
-            for zc in clust_scores.values() {
+            // A product with a zero is no number if the other score is not finite.
+            if clust_scores.iter().flatten().all(|score| score.is_finite()) {
+                let threads = session.processors();
+                let upper = sum_products(threads, &clust_scores, p, true, |scores, l, r| {
+                    l.copy_from_slice(scores);
+                    r.copy_from_slice(scores);
+                });
                 for a in 0..p {
-                    let za = zc[a];
-                    if za == 0.0 {
-                        continue;
-                    }
                     for b in 0..=a {
-                        v_cl[a * p + b] += za * zc[b];
+                        v_cl[a * p + b] = upper[b * p + a];
+                    }
+                }
+            } else {
+                for zc in &clust_scores {
+                    for a in 0..p {
+                        let za = zc[a];
+                        if za == 0.0 {
+                            continue;
+                        }
+                        for b in 0..=a {
+                            v_cl[a * p + b] += za * zc[b];
+                        }
                     }
                 }
             }
@@ -835,7 +850,6 @@ fn exec_mean_or_total(
             for b_idx in 0..p {
                 let sb = sub_w_sum[b_idx % n_sub];
                 v[a * p + b_idx] *= sa * sb;
-                v_srs[a * p + b_idx] *= sa * sb;
             }
         }
         totals
@@ -1039,83 +1053,6 @@ pub fn exec_proportion(session: &mut StataSession, rest: &str) -> Result<(), Ses
         session.clear_displayed_etable();
     }
     res
-}
-
-/// The distinct `keys` in ascending order, and the place of every key among them.
-fn number_keys<K: Ord>(keys: Vec<K>) -> (Vec<K>, Vec<usize>) {
-    let mut seen: BTreeMap<K, usize> = BTreeMap::new();
-    let ids: Vec<usize> = keys
-        .into_iter()
-        .map(|key| {
-            let next = seen.len();
-            *seen.entry(key).or_insert(next)
-        })
-        .collect();
-    let mut places = vec![0; seen.len()];
-    let mut distinct = Vec::with_capacity(seen.len());
-    for (place, (key, id)) in seen.into_iter().enumerate() {
-        places[id] = place;
-        distinct.push(key);
-    }
-    (distinct, ids.into_iter().map(|id| places[id]).collect())
-}
-
-/// The sums over `items` of `left[a] * right[b]`, a `q` by `q` matrix stored by row; `fill` writes
-/// the two factors of an item. Each cell adds its products one item after the other, so it has the
-/// bits of a plain loop over the items. With `upper`, the cells below the diagonal stay zero.
-fn sum_products<T>(
-    items: impl IntoIterator<Item = T>,
-    q: usize,
-    upper: bool,
-    mut fill: impl FnMut(T, &mut [f64], &mut [f64]),
-) -> Vec<f64> {
-    /// How many items are added to a cell at once.
-    const STEP: usize = 4;
-    let mut sums = vec![0.0; q * q];
-    if q == 0 {
-        return sums;
-    }
-    // The factors of a few items at a time stay in the cache while all cells take them.
-    let block = STEP * (4_096 / q).clamp(1, 32);
-    let (mut left, mut right) = (vec![0.0; block * q], vec![0.0; block * q]);
-    let mut items = items.into_iter();
-    loop {
-        let mut n = 0;
-        for item in items.by_ref().take(block) {
-            fill(item, &mut left[n * q..][..q], &mut right[n * q..][..q]);
-            n += 1;
-        }
-        if n == 0 {
-            return sums;
-        }
-        // Items that are missing at the end count as zeros, which do not change a sum.
-        left[n * q..].fill(0.0);
-        right[n * q..].fill(0.0);
-        // `dispatch` only selects the instruction set.
-        faer::traits::pulp::Arch::new().dispatch(
-            #[inline(always)]
-            || {
-                for (a, cells) in sums.chunks_exact_mut(q).enumerate() {
-                    let from = if upper { a } else { 0 };
-                    let cells = &mut cells[from..];
-                    let steps = left
-                        .chunks_exact(STEP * q)
-                        .zip(right.chunks_exact(STEP * q));
-                    for (l, r) in steps.take(n.div_ceil(STEP)) {
-                        let (l0, l1, l2, l3) = (l[a], l[q + a], l[2 * q + a], l[3 * q + a]);
-                        let (r0, r) = r.split_at(q);
-                        let (r1, r) = r.split_at(q);
-                        let (r2, r3) = r.split_at(q);
-                        let r01 = r0[from..].iter().zip(&r1[from..]);
-                        let r23 = r2[from..].iter().zip(&r3[from..]);
-                        for (cell, ((r0, r1), (r2, r3))) in cells.iter_mut().zip(r01.zip(r23)) {
-                            *cell = *cell + l0 * r0 + l1 * r1 + l2 * r2 + l3 * r3;
-                        }
-                    }
-                }
-            },
-        );
-    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1407,50 +1344,44 @@ fn exec_proportion_inner(session: &mut StataSession, rest: &str) -> Result<(), S
         n_rows as f64
     };
 
-    // Collect distinct sorted integer/string categories for each requested variable.
+    // Collect distinct sorted integer categories for each requested variable.
     // Black-box Stata 19.5: `proportion` rejects non-integer numeric outcome values with r(452),
     // while `vce(cluster ...)` preserves exact float/string cluster identities without rounding.
-    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-    enum CatKey {
-        Int(i64),
-        Str(String),
-    }
     #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
     enum ExactKey {
         Num(u64),
         Str(String),
     }
-    let read_cat =
-        |vname: &str, r: usize, strict_nonneg_int: bool| -> Result<CatKey, SessionError> {
-            let v = ds
-                .variable(vname)
-                .ok_or_else(|| SessionError::runtime(111, format!("variable {vname} not found")))?;
-            match v.data().get(r) {
-                Some(StataValue::Numeric(StataNum::Finite(x))) => {
-                    let level = x >= 0.0 && x <= f64::from(i32::MAX);
-                    if x.fract() != 0.0 || (strict_nonneg_int && !level) {
-                        return Err(SessionError::runtime(
-                            452,
-                            format!("{vname} must contain only nonnegative integer values"),
-                        ));
-                    }
-                    Ok(CatKey::Int(x.round() as i64))
-                }
-                Some(StataValue::Str(s)) => Ok(CatKey::Str(s)),
-                Some(StataValue::StrBytes(b)) => Ok(CatKey::Str(
-                    crate::byte_text::bytes_to_text(&b).into_owned(),
-                )),
-                Some(StataValue::StrL(l)) => Ok(CatKey::Str(
-                    crate::byte_text::bytes_to_text(l.as_bytes()).into_owned(),
-                )),
-                _ => Err(SessionError::runtime(2000, "missing category value")),
-            }
-        };
-    let read_exact_key = |vname: &str, r: usize| -> Result<ExactKey, SessionError> {
+    let category = |vname: &str, r: usize| -> Result<i64, SessionError> {
         let v = ds
             .variable(vname)
             .ok_or_else(|| SessionError::runtime(111, format!("variable {vname} not found")))?;
-        match v.data().get(r) {
+        match v.data().get_num(r) {
+            Some(StataNum::Finite(x)) => {
+                let level = x >= 0.0 && x <= f64::from(i32::MAX);
+                if x.fract() != 0.0 || !level {
+                    return Err(SessionError::runtime(
+                        452,
+                        format!("{vname} must contain only nonnegative integer values"),
+                    ));
+                }
+                Ok(x as i64)
+            }
+            _ => Err(SessionError::runtime(2000, "missing category value")),
+        }
+    };
+    let categories = |vname: &str| {
+        let column = ds
+            .variable(vname)
+            .ok_or_else(|| SessionError::runtime(111, format!("variable {vname} not found")))?;
+        number_cells_by(column.data(), &rows, |r| category(vname, r))
+    };
+    // The places of the clusters or strata of the rows, in the order of their keys.
+    let number_exactly = |vname: &str| {
+        let v = ds
+            .variable(vname)
+            .ok_or_else(|| SessionError::runtime(111, format!("variable {vname} not found")))?;
+        let key = |r: usize| match v.data().get(r) {
             Some(StataValue::Numeric(StataNum::Finite(x))) => {
                 let norm = if x == 0.0 { 0.0 } else { x };
                 Ok(ExactKey::Num(norm.to_bits()))
@@ -1463,21 +1394,40 @@ fn exec_proportion_inner(session: &mut StataSession, rest: &str) -> Result<(), S
                 crate::byte_text::bytes_to_text(l.as_bytes()).into_owned(),
             )),
             _ => Err(SessionError::runtime(2000, "missing cluster value")),
-        }
+        };
+        let (keys, places) = number_cells_by(v.data(), &rows, key)?;
+        Ok::<_, SessionError>((keys.len(), places))
     };
 
-    let over_keys = rows
-        .iter()
-        .map(|&r| over_vars.iter().map(|ov| read_cat(ov, r, true)).collect())
-        .collect::<Result<Vec<Vec<CatKey>>, _>>()?;
-    let (over_groups, row_over_idx) = number_keys(over_keys);
+    // The error is that of the first row with one.
+    let over_levels: Result<Vec<_>, _> = over_vars.iter().map(|ov| categories(ov)).collect();
+    let over_levels = over_levels.map_err(|error| {
+        let mut cells = rows
+            .iter()
+            .flat_map(|&r| over_vars.iter().map(move |ov| (ov, r)));
+        cells
+            .find_map(|(ov, r)| category(ov, r).err())
+            .unwrap_or(error)
+    })?;
+    let (over_groups, row_over_idx) = combine_levels(n_rows, over_levels);
 
     // Build `(var, category, over_group)` parameter list.
     // Under `version < 16`, Stata `proportion` uses legacy `(eq, col)` stripes where the
     // equation name is the category's value label (or integer/string value) and `over()` columns
     // use single valid label tokens or `_subpop_1`, `_subpop_2`, ... (matching `exec_mean`).
     let legacy_v15 = caller_version_major(session) < 16.0;
-    let ds_ref = session.dataset();
+    let label_or_number = |vname: &str, k: i64| {
+        if let Some(var_ref) = ds.variable(vname)
+            && let Some(lname) = var_ref.value_label_name.as_deref()
+            && let Some(vtab) = ds.value_labels().get(lname)
+            && let Ok(code) = i32::try_from(k)
+            && let Some(text) = vtab.get(&code)
+        {
+            text.clone()
+        } else {
+            k.to_string()
+        }
+    };
     let legacy_over_tokens: Vec<String> = if legacy_v15 && !over_vars.is_empty() {
         over_groups
             .iter()
@@ -1486,21 +1436,7 @@ fn exec_proportion_inner(session: &mut StataSession, rest: &str) -> Result<(), S
                 let parts: Vec<String> = over_vars
                     .iter()
                     .zip(og)
-                    .map(|(ov, ok)| match ok {
-                        CatKey::Int(k) => {
-                            if let Some(var_ref) = ds_ref.variable(ov)
-                                && let Some(lname) = var_ref.value_label_name.as_deref()
-                                && let Some(vtab) = ds_ref.value_labels().get(lname)
-                                && let Ok(code) = i32::try_from(*k)
-                                && let Some(text) = vtab.get(&code)
-                            {
-                                text.clone()
-                            } else {
-                                k.to_string()
-                            }
-                        }
-                        CatKey::Str(s) => s.clone(),
-                    })
+                    .map(|(ov, &k)| label_or_number(ov, k))
                     .collect();
                 let joined = parts.join(" ");
                 if over_vars.len() == 1 && valid_stata_stripe_token(&joined) {
@@ -1526,39 +1462,16 @@ fn exec_proportion_inner(session: &mut StataSession, rest: &str) -> Result<(), S
     let mut first_slot: Vec<usize> = Vec::with_capacity(vars.len());
     let mut slots: Vec<PropSlot> = Vec::new();
     for (vi, vname) in vars.iter().enumerate() {
-        let row_vals = rows
-            .iter()
-            .map(|&r| read_cat(vname, r, true))
-            .collect::<Result<Vec<_>, _>>()?;
-        let (uniq, row_vals) = number_keys(row_vals);
+        let (uniq, row_vals) = categories(vname)?;
         first_slot.push(slots.len());
-        for (ci, ck) in uniq.into_iter().enumerate() {
-            let cat_prefix = match &ck {
-                CatKey::Int(k) => {
-                    if ci == 0 {
-                        format!("{k}bn.{vname}")
-                    } else {
-                        format!("{k}.{vname}")
-                    }
-                }
-                CatKey::Str(s) => format!("{s}.{vname}"),
+        for (ci, k) in uniq.into_iter().enumerate() {
+            let cat_prefix = if ci == 0 {
+                format!("{k}bn.{vname}")
+            } else {
+                format!("{k}.{vname}")
             };
             let legacy_cat_label = if legacy_v15 {
-                let raw_lbl = match &ck {
-                    CatKey::Int(k) => {
-                        if let Some(var_ref) = ds_ref.variable(vname)
-                            && let Some(lname) = var_ref.value_label_name.as_deref()
-                            && let Some(vtab) = ds_ref.value_labels().get(lname)
-                            && let Ok(code) = i32::try_from(*k)
-                            && let Some(text) = vtab.get(&code)
-                        {
-                            text.clone()
-                        } else {
-                            k.to_string()
-                        }
-                    }
-                    CatKey::Str(s) => s.clone(),
-                };
+                let raw_lbl = label_or_number(vname, k);
                 if valid_stata_stripe_token(&raw_lbl) {
                     raw_lbl
                 } else {
@@ -1587,15 +1500,12 @@ fn exec_proportion_inner(session: &mut StataSession, rest: &str) -> Result<(), S
                         let ov_suffix: String = over_vars
                             .iter()
                             .zip(og)
-                            .map(|(ov, ok)| match ok {
-                                CatKey::Int(k) => {
-                                    if oi == 0 {
-                                        format!("{k}bn.{ov}")
-                                    } else {
-                                        format!("{k}.{ov}")
-                                    }
+                            .map(|(ov, k)| {
+                                if oi == 0 {
+                                    format!("{k}bn.{ov}")
+                                } else {
+                                    format!("{k}.{ov}")
                                 }
-                                CatKey::Str(s) => format!("{s}.{ov}"),
                             })
                             .collect::<Vec<_>>()
                             .join("#");
@@ -1628,17 +1538,29 @@ fn exec_proportion_inner(session: &mut StataSession, rest: &str) -> Result<(), S
     let mut slot_n = vec![0.0; p];
     let mut v = vec![0.0; p * p];
     let mut std_n_strata: Option<usize> = None;
+    let threads = session.processors();
+    let scaled_scores = |scale: f64, u: &[f64], left: &mut [f64], right: &mut [f64]| {
+        right.copy_from_slice(u);
+        for (l, u) in left.iter_mut().zip(u) {
+            *l = scale * u;
+        }
+    };
     let mut std_nsum_mat: Option<StataMatrix> = None;
     let mut std_p_mat: Option<StataMatrix> = None;
 
+    let mut group_slots: Vec<Vec<usize>> = vec![Vec::new(); n_over];
+    for (j, sl) in slots.iter().enumerate() {
+        group_slots[sl.over_idx].push(j);
+    }
+    // The slots of row `i`, one per variable, and their places among those of the group.
+    let own_slots = |i: usize| {
+        let first = first_slot.iter().zip(&var_cats_per_row);
+        first.map(move |(first, cats)| first / n_over + cats[i])
+    };
+
     let (df_r, n_clust_opt) = if let Some(ref sv) = stdize_var {
         // Group rows by standardization stratum.
-        let row_strata = rows
-            .iter()
-            .map(|&r| read_exact_key(sv, r))
-            .collect::<Result<Vec<_>, _>>()?;
-        let (stratum_keys, row_stratum) = number_keys(row_strata);
-        let n_strata = stratum_keys.len();
+        let (n_strata, row_stratum) = number_exactly(sv)?;
         std_n_strata = Some(n_strata);
 
         // Compute normalized standardization weight `W_s` per stratum.
@@ -1732,12 +1654,12 @@ fn exec_proportion_inner(session: &mut StataSession, rest: &str) -> Result<(), S
             }
         }
         let mut p_js = vec![vec![0.0_f64; n_strata]; p];
-        for (j, sl) in slots.iter().enumerate() {
-            for i in 0..n_rows {
-                if row_over_idx[i] == sl.over_idx && var_cats_per_row[sl.var_idx][i] == sl.cat {
-                    p_js[j][row_stratum[i]] += raw_weights[i];
-                }
+        for i in 0..n_rows {
+            for place in own_slots(i) {
+                p_js[group_slots[row_over_idx[i]][place]][row_stratum[i]] += raw_weights[i];
             }
+        }
+        for (j, sl) in slots.iter().enumerate() {
             for s in 0..n_strata {
                 let d = og_s_wsum[sl.over_idx][s];
                 if d > 0.0 {
@@ -1770,27 +1692,21 @@ fn exec_proportion_inner(session: &mut StataSession, rest: &str) -> Result<(), S
         }
         let res = match (&vce, is_pw) {
             (MeanVce::Cluster(cv), _) => {
-                let mut cl_map: BTreeMap<ExactKey, Vec<f64>> = BTreeMap::new();
-                for i in 0..n_rows {
-                    let ck = read_exact_key(cv, rows[i])?;
-                    let entry = cl_map.entry(ck).or_insert_with(|| vec![0.0; p]);
-                    for j in 0..p {
-                        entry[j] += row_u[i][j];
+                let (n_cl, row_cluster) = number_exactly(cv)?;
+                let mut cl_scores = vec![vec![0.0; p]; n_cl];
+                for (u, &cluster) in row_u.iter().zip(&row_cluster) {
+                    for (sum, u) in cl_scores[cluster].iter_mut().zip(u) {
+                        *sum += u;
                     }
                 }
-                let n_cl = cl_map.len();
                 let scale = if n_cl > 1 {
                     (n_cl as f64) / ((n_cl - 1) as f64)
                 } else {
                     1.0
                 };
-                for u in cl_map.values() {
-                    for a in 0..p {
-                        for b in 0..p {
-                            v[a * p + b] += scale * u[a] * u[b];
-                        }
-                    }
-                }
+                v = sum_products(threads, &cl_scores, p, false, |u, left, right| {
+                    scaled_scores(scale, u, left, right);
+                });
                 ((n_cl.saturating_sub(1)) as f64, Some(n_cl as f64))
             }
             (MeanVce::Analytic, true) => {
@@ -1799,13 +1715,9 @@ fn exec_proportion_inner(session: &mut StataSession, rest: &str) -> Result<(), S
                 } else {
                     1.0
                 };
-                for u in &row_u {
-                    for a in 0..p {
-                        for b in 0..p {
-                            v[a * p + b] += scale * u[a] * u[b];
-                        }
-                    }
-                }
+                v = sum_products(threads, &row_u, p, false, |u, left, right| {
+                    scaled_scores(scale, u, left, right);
+                });
                 ((n_rows.saturating_sub(1)) as f64, None)
             }
             (MeanVce::Analytic, false) => {
@@ -1871,15 +1783,6 @@ fn exec_proportion_inner(session: &mut StataSession, rest: &str) -> Result<(), S
         ));
         res
     } else {
-        let mut group_slots: Vec<Vec<usize>> = vec![Vec::new(); n_over];
-        for (j, sl) in slots.iter().enumerate() {
-            group_slots[sl.over_idx].push(j);
-        }
-        // The slots of row `i`, one per variable, and their places among those of the group.
-        let own_slots = |i: usize| {
-            let first = first_slot.iter().zip(&var_cats_per_row);
-            first.map(move |(first, cats)| first / n_over + cats[i])
-        };
         for i in 0..n_rows {
             for place in own_slots(i) {
                 b_out[group_slots[row_over_idx[i]][place]] += raw_weights[i];
@@ -1919,28 +1822,24 @@ fn exec_proportion_inner(session: &mut StataSession, rest: &str) -> Result<(), S
         //   `u_{ij} = w_i * (I_{ij} - b_j) / W_{g_j}` for `i in g_j`, else `0`.
         match (&vce, is_pw) {
             (MeanVce::Cluster(cv), _) => {
-                let mut cl_map: BTreeMap<ExactKey, Vec<f64>> = BTreeMap::new();
+                let (n_cl, row_cluster) = number_exactly(cv)?;
+                let mut cl_scores = vec![vec![0.0; p]; n_cl];
                 let mut u = vec![0.0; p];
                 for i in 0..n_rows {
-                    let ck = read_exact_key(cv, rows[i])?;
-                    let entry = cl_map.entry(ck).or_insert_with(|| vec![0.0; p]);
+                    let entry = &mut cl_scores[row_cluster[i]];
                     let own = &group_slots[row_over_idx[i]];
                     scores(i, &mut u[..own.len()]);
                     for (&j, u) in own.iter().zip(&u) {
                         entry[j] += u;
                     }
                 }
-                let n_cl = cl_map.len();
                 let scale = if n_cl > 1 {
                     (n_cl as f64) / ((n_cl - 1) as f64)
                 } else {
                     1.0
                 };
-                v = sum_products(cl_map.values(), p, false, |u, left, right| {
-                    right.copy_from_slice(u);
-                    for (l, u) in left.iter_mut().zip(u) {
-                        *l = scale * u;
-                    }
+                v = sum_products(threads, &cl_scores, p, false, |u, left, right| {
+                    scaled_scores(scale, u, left, right);
                 });
                 ((n_cl.saturating_sub(1)) as f64, Some(n_cl as f64))
             }
@@ -1952,7 +1851,7 @@ fn exec_proportion_inner(session: &mut StataSession, rest: &str) -> Result<(), S
                 };
                 for (own, own_rows) in group_slots.iter().zip(&group_rows) {
                     let q = own.len();
-                    let sums = sum_products(own_rows, q, false, |&i, left, right| {
+                    let sums = sum_products(threads, own_rows, q, false, |&i, left, right| {
                         scores(i, right);
                         for (l, u) in left.iter_mut().zip(right) {
                             *l = scale * *u;
@@ -1972,12 +1871,36 @@ fn exec_proportion_inner(session: &mut StataSession, rest: &str) -> Result<(), S
                 for ((own, own_rows), w_sum) in group_slots.iter().zip(&group_rows).zip(&group_wsum)
                 {
                     let q = own.len();
-                    let sums = sum_products(own_rows, q, true, |&i, left, right| {
-                        deviations(i, right);
-                        let w_scale = raw_weights[i] / (w_sum * w_sum);
-                        for (l, dev) in left.iter_mut().zip(right) {
-                            *l = w_scale * *dev;
+                    let w_scale = |i: usize| raw_weights[i] / (w_sum * w_sum);
+                    // With equal weights a level has one value in its rows and one in all others.
+                    let first = own_rows[0];
+                    let alike = |&i: &usize| raw_weights[i] == raw_weights[first];
+                    let by_level = favors_indicators(own_rows.len(), vars.len(), q)
+                        && own_rows.iter().all(alike);
+                    let indicators = by_level.then(|| {
+                        let mut members = vec![Vec::new(); q];
+                        for (at, &i) in own_rows.iter().enumerate() {
+                            for place in own_slots(i) {
+                                members[place].push(at);
+                            }
                         }
+                        let right: Vec<[f64; 2]> = own
+                            .iter()
+                            .map(|&j| [0.0 - b_out[j], 1.0 - b_out[j]])
+                            .collect();
+                        let left: Vec<[f64; 2]> = right
+                            .iter()
+                            .map(|r| r.map(|r| w_scale(first) * r))
+                            .collect();
+                        sum_indicators(threads, own_rows.len(), &members, [&left, &right])
+                    });
+                    let sums = indicators.flatten().unwrap_or_else(|| {
+                        sum_products(threads, own_rows, q, true, |&i, left, right| {
+                            deviations(i, right);
+                            for (l, dev) in left.iter_mut().zip(right) {
+                                *l = w_scale(i) * *dev;
+                            }
+                        })
                     });
                     for (at, (&a, sums)) in own.iter().zip(sums.chunks_exact(q)).enumerate() {
                         for (&b, &sum) in own.iter().zip(sums).skip(at) {
@@ -2130,9 +2053,39 @@ fn exec_proportion_inner(session: &mut StataSession, rest: &str) -> Result<(), S
 
 /// Publish proportion-specific `r(table)` (clearing any stale `r()` from prior commands)
 /// with logit-transformed CIs by default (`citype(logit)`), Wald CIs for `citype(wald)`,
-/// and percentage scaling when `percent` is specified.
+/// and percentage scaling when `percent` is specified. The table is on screen, too.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_proportion_r_table(
+    session: &mut StataSession,
+    table_stripes: &[(String, String)],
+    table_b: &[f64],
+    table_v: &[f64],
+    df_r: f64,
+    level: f64,
+    citype: &str,
+    percent: bool,
+) {
+    store_proportion_r_table(
+        session,
+        table_stripes,
+        table_b,
+        table_v,
+        df_r,
+        level,
+        citype,
+        percent,
+    );
+    let style = Style {
+        limits: if citype == "logit" { "Logit" } else { "Normal" },
+        title: if percent { "Percent" } else { "" },
+        percent,
+    };
+    show_stored_table(session, level, style);
+}
+
+/// [`publish_proportion_r_table`] without the table on screen.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_proportion_r_table(
     session: &mut StataSession,
     table_stripes: &[(String, String)],
     table_b: &[f64],

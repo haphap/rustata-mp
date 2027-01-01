@@ -1,0 +1,38 @@
+name: Enhancement
+description: Something that would make Rustata better to use, such as a missing package or a change to the app.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a missing Stata command, look at the [roadmap](https://rustata.org/roadmap) and ask for it in [issue #17](https://github.com/AIEconomist/rustata/issues/17) instead.
+
+        Please don't upload your own data, a raw Stata log, or StataCorp files. [Report a gap](https://github.com/AIEconomist/rustata/blob/HEAD/CONTRIBUTING.md#report-a-gap) shows how to make the data inside the do-file.
+  - type: textarea
+    id: what-happens-now
+    attributes:
+      label: What you want to do, and what happens now
+      description: Tell us what you use it for. That helps us decide what to do next.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you would like instead
+      description: If Stata does it, what Stata gives, and your Stata version from `display c(stata_version)`.
+    validations:
+      required: true
+  - type: textarea
+    id: do-file
+    attributes:
+      label: Do-file
+      description: If a do-file helps to show it, the shortest one, on made-up data.
+      render: stata
+  - type: input
+    id: version
+    attributes:
+      label: Rustata version, and how you run it
+      description: Desktop app, command line or browser. `rustata --version` prints the version, and the desktop app shows it in its settings.
+      placeholder: 0.2.0-beta.11, browser
+    validations:
+      required: true

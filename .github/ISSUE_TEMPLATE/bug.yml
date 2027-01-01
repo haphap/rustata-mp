@@ -1,0 +1,36 @@
+name: Bug
+description: An error on a do-file that works in Stata, a crash, broken output, or a problem with the app.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please don't upload your own data, a raw Stata log, or StataCorp files. Make the data inside the do-file, and paste the few lines that matter, not the log. [Report a gap](https://github.com/AIEconomist/rustata/blob/HEAD/CONTRIBUTING.md#report-a-gap) shows how.
+  - type: textarea
+    id: do-file
+    attributes:
+      label: Do-file
+      description: The shortest do-file that shows the problem on made-up data. Leave this empty if the problem has nothing to do with a do-file.
+      render: stata
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: The error message and return code from Rustata. If there is no do-file, the steps that lead to the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: If you have Stata, what it gives for the same lines, and your Stata version from `display c(stata_version)`. If you don't, say so.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Rustata version, and how you run it
+      description: Desktop app, command line or browser. `rustata --version` prints the version, and the desktop app shows it in its settings.
+      placeholder: 0.2.0-beta.11, command line on Windows
+    validations:
+      required: true

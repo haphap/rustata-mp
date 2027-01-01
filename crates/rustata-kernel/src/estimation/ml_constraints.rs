@@ -14,6 +14,7 @@ use crate::estimation::ml_common::{
     MlDerivs, MlFit, MlProblem, abbrev, chi2_tail, invert_sym, maximize, opg_variance, put,
     sym_invsym_pivoted, wald_invsym,
 };
+use crate::estimation::product_factor::reject_blocks;
 use crate::estimation::result::EstimationResult;
 use crate::estimation::sample::WeightKind;
 use crate::session::{SessionError, StataMatrix, StataSession};
@@ -34,6 +35,10 @@ struct Reduced<'a> {
 impl MlProblem for Reduced<'_> {
     fn dim(&self) -> usize {
         self.system.q
+    }
+
+    fn has_probabilities(&self) -> bool {
+        self.problem.has_probabilities()
     }
 
     fn loglik(&self, free: &[f64]) -> f64 {
@@ -79,6 +84,8 @@ impl Restricted {
         let Some(list) = list else {
             return Ok(None);
         };
+        // The notes below are printed once.
+        reject_blocks();
         // Black-box Stata 19.5: the others have the option since version 11
         let is_new = !matches!(cmd, "poisson" | "nbreg" | "cnsreg");
         if is_new && session.version_num() < 11.0 {

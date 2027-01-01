@@ -13,6 +13,7 @@
 mod group_products;
 mod random_slopes;
 
+use super::coefficient_table::{RandomEffect, fit_lines, random_effects_lines, show_stored_table};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -282,9 +283,8 @@ use crate::estimation::VceOptionBuilder;
 use crate::estimation::censor_limits::{
     CensorLimits, LimitOption, TobitCensor, infeasible, outcome_range,
 };
-use crate::estimation::count_censored::{
-    nb1_obs_derivs, nb2_obs_derivs, resolve_ml_vce, validate_ml_vce, wald_model_test,
-};
+use crate::estimation::count_censored::{resolve_ml_vce, validate_ml_vce, wald_model_test};
+use crate::estimation::count_rows::{nb1_obs_derivs, nb2_obs_derivs};
 use crate::estimation::factor::{
     FactorAtom, FittedColumnSpec, FittedComponent, FittedDesignSpec, InteractionTerm, LevelTag,
     ParsedTermList, UnseenLevelPolicy, expand_design_matrix, expand_plain_wildcards,
@@ -1967,6 +1967,7 @@ fn try_replay_me(
     level: f64,
     display: DisplayOptions,
     variances: bool,
+    tables: [bool; 2],
 ) -> Result<(), SessionError> {
     let Some(est) = session.active_estimation().cloned() else {
         return Err(SessionError::runtime(301, "last estimates not found"));
@@ -1984,7 +1985,7 @@ fn try_replay_me(
     est.replay_display_as(session, table_cmd, level, display)?;
     if !display.notable && session.r_returns().get_matrix("table").is_none() {
         if matches!(cmd, "mixed" | "xtmixed") {
-            post_mixed_r_table(session, level, variances);
+            post_mixed_r_table(session, level, variances, tables);
         } else {
             post_meglm_r_table(session, est, level, display);
         }
@@ -2076,6 +2077,7 @@ fn post_meglm_r_table(
     let r = session.r_returns_mut();
     r.clear();
     set_shown_table(r, table, level, layout);
+    show_stored_table(session, level, Default::default());
 }
 
 /// Whether `menbreg` calls the parameter of its overdispersion `name`.
@@ -2477,8 +2479,9 @@ fn set_shown_table(
     }
 }
 
-/// The `r()` results of the table that `mixed` and `xtmixed` display.
-fn post_mixed_r_table(session: &mut StataSession, level: f64, variances: bool) {
+/// The `r()` results of `mixed` and `xtmixed`, and their `tables`: whether that of the fixed effects
+/// and that of the random effects are on screen.
+fn post_mixed_r_table(session: &mut StataSession, level: f64, variances: bool, tables: [bool; 2]) {
     let shown_for = ShownFor::Fit;
     let Some(params) = shown_params(session, variances, shown_for) else {
         return;
@@ -2488,10 +2491,76 @@ fn post_mixed_r_table(session: &mut StataSession, level: f64, variances: bool) {
     let layout = session.output_enabled().then(|| has_robust_banner(session));
     let r = session.r_returns_mut();
     r.clear();
-    set_shown_table(r, table, level, layout);
-    if !params.iter().any(|p| p.kind == ShownKind::Fixed) {
+    set_shown_table(r, table.clone(), level, layout);
+    let is_fixed = |&j: &usize| params[j].kind == ShownKind::Fixed;
+    let fixed: Vec<usize> = (0..params.len()).filter(is_fixed).collect();
+    if fixed.is_empty() {
         session.clear_displayed_etable();
     }
+    if !session.output_enabled() {
+        return;
+    }
+    let mut lines = Vec::new();
+    let tables = [tables[0] && !fixed.is_empty(), tables[1]];
+    if let Some(fit) = session.active_estimation().filter(|_| tables[0]) {
+        let fixed = columns_of(&table, &fixed);
+        lines.push(String::new());
+        lines.extend(fit_lines(session, fit, &fixed, level, Default::default()));
+    }
+    if tables[1] {
+        lines.push(String::new());
+        let rows = random_effects_rows(session, &params);
+        let variance = session
+            .e_returns()
+            .get_macro("vcetype")
+            .unwrap_or("")
+            .trim();
+        lines.extend(random_effects_lines(&table, &rows, variance, level));
+    }
+    (lines.iter()).for_each(|line| session.write_output_line(line));
+}
+
+/// The rows of the random-effects table of `mixed`.
+fn random_effects_rows(session: &StataSession, params: &[ShownParam]) -> Vec<RandomEffect> {
+    let e = session.e_returns();
+    let types = e.get_macro("vartypes").unwrap_or("");
+    let types: Vec<&str> = types.split_whitespace().collect();
+    let names = e.get_matrix("b").map_or(&[][..], |b| &b.col_stripes);
+    let mut equations: Vec<&str> = Vec::new();
+    let mut rows = Vec::new();
+    let structured = params.iter().any(|p| p.stripe.1 == "rho");
+    for j in random_effects_of(params) {
+        let (group, name) = &params[j].stripe;
+        if group == "Residual" {
+            let whole = name.replace("(e)", "(Residual)");
+            rows.push(RandomEffect {
+                equation: usize::MAX,
+                heading: if structured { "Residual: AR(1)" } else { "" }.to_string(),
+                name: if structured { name.clone() } else { whole },
+                column: j,
+            });
+            continue;
+        }
+        // `lns2_1_1` and `atr2_1_1_2` belong to equation `2_1`.
+        let own = names.get(j).and_then(|stripe| stripe.0.get(3..));
+        let own = own.unwrap_or("");
+        let end = own
+            .match_indices('_')
+            .nth(1)
+            .map_or(own.len(), |(at, _)| at);
+        let own = &own[..end];
+        if equations.last() != Some(&own) {
+            equations.push(own);
+        }
+        let kind = types.get(equations.len() - 1).unwrap_or(&"");
+        rows.push(RandomEffect {
+            equation: equations.len(),
+            heading: format!("{group}: {kind}"),
+            name: name.clone(),
+            column: j,
+        });
+    }
+    rows
 }
 
 fn has_robust_banner(session: &StataSession) -> bool {
@@ -2734,7 +2803,7 @@ pub(crate) fn estat_sd(session: &mut StataSession, args: &str) -> Result<(), Ses
     }
     let lines = shown_lines(&table, &params, level, all);
     if meglm && !all {
-        table = random_effects_columns(&table, &params);
+        table = columns_of(&table, &random_effects_of(&params));
     }
     let robust = has_robust_banner(session) && (meglm || !post);
     let (mut b, v) = (result.b_matrix(), result.v_matrix());
@@ -2839,9 +2908,8 @@ fn random_effects_of(params: &[ShownParam]) -> Vec<usize> {
     (0..params.len()).filter(random).collect()
 }
 
-/// The random-effects columns of a table.
-fn random_effects_columns(table: &StataMatrix, params: &[ShownParam]) -> StataMatrix {
-    let columns = random_effects_of(params);
+/// These columns of a table.
+fn columns_of(table: &StataMatrix, columns: &[usize]) -> StataMatrix {
     let rows = table.values.chunks(table.cols);
     let values = rows.flat_map(|cells| columns.iter().map(|&j| cells[j]));
     let values = values.collect();
@@ -5470,6 +5538,8 @@ fn exec_mixed_inner(
         }
     }
 
+    // Whether the tables of the fixed and the random effects are on screen.
+    let mut tables = [true; 2];
     // Parse global options
     for OptionToken { name, arg, .. } in split_option_tokens(&parsed.global_opts) {
         let lower = name.to_ascii_lowercase();
@@ -5546,6 +5616,10 @@ fn exec_mixed_inner(
             has_emonly = true;
         } else if abbrev(&lower, "technique", 4) {
             technique.set(arg.as_deref())?;
+        } else if lower == "nofetable" {
+            tables[0] = false;
+        } else if lower == "noretable" {
+            tables[1] = false;
         } else if metric.take(&name, arg.as_deref())
             || lower == "std"
             || is_ignorable_ml_option(&lower)
@@ -5554,8 +5628,6 @@ fn exec_mixed_inner(
             || lower == "noheader"
             || lower == "notable"
             || lower == "nogroup"
-            || lower == "nofetable"
-            || lower == "noretable"
             || lower == "matlog"
             || abbrev(&lower, "emiterate", 3)
             || abbrev(&lower, "emtolerance", 3)
@@ -5588,7 +5660,7 @@ fn exec_mixed_inner(
     }
 
     if parsed.fixed_main.trim().is_empty() && parsed.levels.is_empty() {
-        return try_replay_me(session, cmd, None, level, display, variances);
+        return try_replay_me(session, cmd, None, level, display, variances, tables);
     }
 
     let vce_opt = vce_builder.finish(|| VceSpec::Robust, VceSpec::Cluster);
@@ -6221,7 +6293,7 @@ fn exec_mixed_inner(
         };
         res.publish_owned_with_display(session, level, display)?;
         if !display.notable {
-            post_mixed_r_table(session, level, variances);
+            post_mixed_r_table(session, level, variances, tables);
         }
         return Ok(());
     }
@@ -7067,7 +7139,7 @@ fn exec_mixed_inner(
                     group_vars: cum_ivars.clone(),
                     slope_var: slope_var.clone(),
                     saved_var: Some(format!("re:{l}:{r}:{lvl_name}:{re_name}")),
-                    group_values: blup_map,
+                    group_values: blup_map.into(),
                 });
                 // Stata disallows `predict, reses` under robust/cluster VCE after sampling weights;
                 // under `vce(oim)` we post exact conditional posterior SEs computed above.
@@ -7076,7 +7148,7 @@ fn exec_mixed_inner(
                         group_vars: cum_ivars.clone(),
                         slope_var,
                         saved_var: Some(format!("reses:{l}:{r}:{lvl_name}:{re_name}")),
-                        group_values: se_map,
+                        group_values: se_map.into(),
                     });
                 }
                 flat_r += 1;
@@ -7112,7 +7184,7 @@ fn exec_mixed_inner(
     };
     res.publish_owned_with_display(session, level, display)?;
     if !display.notable {
-        post_mixed_r_table(session, level, variances);
+        post_mixed_r_table(session, level, variances, tables);
     }
     if !best_converged && !explicit_iterate {
         return Err(SessionError::runtime(430, "convergence not achieved"));
@@ -10979,7 +11051,7 @@ fn exec_meglm_inner(
         } else {
             ("meglm", Some(invoked_cmd))
         };
-        return try_replay_me(session, exp_cmd, exp_cmd2, level, display, false);
+        return try_replay_me(session, exp_cmd, exp_cmd2, level, display, false, [true; 2]);
     }
 
     // Reject explicitly empty random-effects equations (`|| grp:, noconstant`), matching Stata r(198),
@@ -12188,13 +12260,13 @@ fn exec_meglm_inner(
                 group_vars: cum_ivars.clone(),
                 slope_var: slope_var.clone(),
                 saved_var: Some(format!("eb:{l}:{r}:{lvl_name}:{shown}")),
-                group_values: std::mem::take(&mut eb_maps[l][r]),
+                group_values: std::mem::take(&mut eb_maps[l][r]).into(),
             });
             absorbed_fe.push(AbsorbedFeEstimate {
                 group_vars: cum_ivars.clone(),
                 slope_var,
                 saved_var: Some(format!("ebse:{l}:{r}:{lvl_name}:{shown}")),
-                group_values: std::mem::take(&mut ebse_maps[l][r]),
+                group_values: std::mem::take(&mut ebse_maps[l][r]).into(),
             });
         }
     }

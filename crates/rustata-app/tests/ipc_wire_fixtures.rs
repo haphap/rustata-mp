@@ -33,7 +33,7 @@ use rustata_app::update;
 use rustata_kernel::PlotSpec;
 use rustata_kernel::session::AdoSysdirs;
 use rustata_protocol::fixture::match_value;
-use rustata_protocol::{PROTOCOL_VERSION, ProtocolSession};
+use rustata_protocol::{PROTOCOL_VERSION, ProtocolSession, paths};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tauri::ipc::{CallbackFn, InvokeBody};
@@ -683,7 +683,9 @@ struct Tree {
 /// base/{home/{proj/analysis.do, proj/notes.txt, data/three.dta}, elsewhere/other.do}
 fn tree() -> Tree {
     let dir = tempfile::tempdir().unwrap();
-    let base = canonical(dir.path());
+    // Paths as the app writes them, on Windows without the `\\?\` of a real path.
+    let base = paths::plain(&canonical(dir.path()));
+    let at = |rest: &str| paths::plain(&base.join(rest));
     let home = base.join("home");
     fs::create_dir_all(home.join("proj")).unwrap();
     fs::create_dir_all(base.join("elsewhere")).unwrap();
@@ -692,9 +694,9 @@ fn tree() -> Tree {
     fs::write(base.join("elsewhere/other.do"), "display \"other\"\n").unwrap();
     write_dta(&home.join("data/three.dta"));
     Tree {
-        analysis_do: home.join("proj/analysis.do"),
-        three_dta: home.join("data/three.dta"),
-        elsewhere_do: base.join("elsewhere/other.do"),
+        analysis_do: at("home/proj/analysis.do"),
+        three_dta: at("home/data/three.dta"),
+        elsewhere_do: at("elsewhere/other.do"),
         home,
         base,
         _base: dir,
@@ -705,6 +707,16 @@ fn payload(path: &Path, kind: OpenFileKind) -> OpenFilePayload {
     OpenFilePayload {
         path: path.to_str().unwrap().to_string(),
         kind,
+    }
+}
+
+/// `path` as results of the session name it: with `/` on every system.
+fn in_results(path: &Path) -> String {
+    let path = path.to_str().unwrap();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
     }
 }
 
@@ -843,7 +855,7 @@ fn the_first_launch_file_sets_the_working_directory_in_every_folder() {
     );
     let state = DesktopState::start(config).unwrap();
     let caller = Caller::Direct(Arc::clone(state.session()));
-    assert_eq!(working_directory(&caller), folder.to_str().unwrap());
+    assert_eq!(working_directory(&caller), in_results(&folder));
     assert_eq!(state.dialog_folder(), tree.home.join("proj"));
     let queued = state.pending().drain();
     assert_eq!(
@@ -856,7 +868,7 @@ fn the_first_launch_file_sets_the_working_directory_in_every_folder() {
     for (payload, path, content) in [
         (
             &queued[0],
-            tree.elsewhere_do.to_str().unwrap(),
+            &*in_results(&tree.elsewhere_do),
             "display \"other\"\n",
         ),
         (&queued[1], "proj/analysis.do", "display 2+2\n"),
@@ -1000,9 +1012,9 @@ fn the_app_reaches_every_folder_and_an_opened_file_changes_nothing_else() {
         let response = caller.rpc(eval_request(&*code, &code));
         assert_eq!(response["result"]["rc"], 0, "{code}: {response}");
     }
-    assert_eq!(working_directory(&caller), folder_text);
+    assert_eq!(working_directory(&caller), in_results(&folder));
     let list = caller.rpc(request("list", "files.list", json!({ "dir": folder_text })));
-    assert_eq!(list["result"]["dir"], folder_text, "{list}");
+    assert_eq!(list["result"]["dir"], in_results(&folder), "{list}");
     assert_eq!(list["result"]["entries"][0]["name"], "other.do", "{list}");
 
     // The do-file that was open before still saves to its own place.

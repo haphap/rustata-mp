@@ -13,10 +13,11 @@ use crate::commands::{
     eval_row_mask, extract_if_in, parse_options, resolve_varlist, split_options,
 };
 use crate::dataset::{StataNum, StataValue, StataVariable};
+use crate::estimation::coefficient_table::{Style, fit_lines};
 use crate::estimation::design_rows::DesignRows;
 use crate::estimation::factor::{
-    ExpandedDesignMatrix, FittedDesignSpec, expand_design_matrix, expand_plain_wildcards,
-    parse_factor_varlist,
+    ExpandedDesignMatrix, FittedDesignSpec, expand_design_matrix, expand_design_matrix_of_regress,
+    expand_plain_wildcards, parse_factor_varlist,
 };
 use crate::estimation::mean::OverCells;
 use crate::estimation::ordered_sums::{
@@ -2319,7 +2320,11 @@ fn exec_svy_proportion(
         anova_state: None,
     };
     result.publish_with_display(session, level, display)?;
-    crate::estimation::mean::publish_proportion_r_table(
+    let publish = match display.notable {
+        true => crate::estimation::mean::store_proportion_r_table,
+        false => crate::estimation::mean::publish_proportion_r_table,
+    };
+    publish(
         session,
         &table_stripes,
         &table_b,
@@ -2633,7 +2638,10 @@ fn exec_svy_regress(
         .filter(|(_, b)| **b)
         .map(|(w, _)| *w)
         .collect();
-    let mut expanded = expand_svy_design(session, &rhs_terms, &sub_rows, "", !noconstant)?;
+    let own_rows = SampleIndexMap::from_kept_rows(session.dataset().n_obs(), sub_rows.clone());
+    let mut expanded =
+        expand_design_matrix_of_regress(session.dataset(), &own_rows, &rhs_terms, !noconstant)?
+            .into_owned();
     let active = screen_svy_regress_collinear(&mut expanded, &sub_w_screen, noconstant)?;
     let stripes = expanded.spec.stripes();
     let p_full = expanded.spec.columns.len();
@@ -3514,6 +3522,29 @@ fn exec_svy_glm_like(
     result.publish_with_display(session, level, display)
 }
 
+/// Give proportions, or percentages with a `scale` of 100, the limits of `svy: tabulate, ci`: they
+/// are symmetric on the logit scale, and equal to the estimate where that has no error.
+fn set_logit_limits(table: &mut StataMatrix, scale: f64) {
+    let k = table.cols;
+    let number = |table: &StataMatrix, at: usize| match table.values[at] {
+        MatrixCell::Finite(x) => x,
+        MatrixCell::Missing(_) => f64::NAN,
+    };
+    for j in 0..k {
+        let [p, se, crit] = [0, 1, 7].map(|row| number(table, row * k + j));
+        let p = p / scale;
+        for (row, sign) in [(4, 1.0), (5, -1.0)] {
+            // Black-box Stata 19.5: a limit whose odds against it overflow is missing.
+            let against = (1.0 - p) / p * (sign * crit * se / scale / (p * (1.0 - p))).exp();
+            let limit = if se == 0.0 { p } else { 1.0 / (1.0 + against) };
+            table.values[row * k + j] = match limit * scale {
+                limit if se == 0.0 || against.is_finite() => MatrixCell::Finite(limit),
+                _ => MatrixCell::Missing(crate::session::StataMissing::Dot),
+            };
+        }
+    }
+}
+
 /// What a cell of `svy: tabulate` shows.
 #[derive(Clone, Copy, PartialEq)]
 enum TabItem {
@@ -4028,14 +4059,29 @@ fn exec_svy_tabulate(
         }
         table.b.iter_mut().for_each(|x| *x *= scale);
         table.v.iter_mut().for_each(|x| *x *= scale * scale);
-        let mut text = table.format_table_with_eform(level, false);
-        // The header is everything before the first blank line.
-        let body = text.split_off(text.iter().position(String::is_empty).unwrap_or(0));
         if lines.is_empty() && !prefix.noheader {
-            lines = text;
+            lines = table.header_lines();
         }
         if !prefix.notable {
-            lines.extend(body);
+            lines.push(String::new());
+            let is_count = matches!(item, TabItem::Count);
+            // Like the tables of means, it has no tests.
+            table.cmd = "proportion".to_string();
+            let mut cells = table.displayed_table("tabulate", level, false);
+            let (limits, title) = match is_count {
+                true => ("", "Count"),
+                false if scale == 1.0 => ("Logit", "Proportion"),
+                false => ("Logit", "Percent"),
+            };
+            if !is_count {
+                set_logit_limits(&mut cells, scale);
+            }
+            let style = Style {
+                limits,
+                title,
+                percent: false,
+            };
+            lines.extend(fit_lines(session, &table, &cells, level, style));
             lines.push(format!("Key: {} {unit}", item.name()));
         }
     }

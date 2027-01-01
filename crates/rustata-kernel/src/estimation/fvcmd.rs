@@ -9,7 +9,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::commands::{eval_row_mask, extract_if_in, parse_options, split_options};
+use crate::commands::{
+    eval_row_mask, extract_if_in, for_each_row_of_mask, parse_options, split_options,
+};
 use crate::dataset::ts_ops::{TsVarRef, parse_op_chunk, resolve_layout, ts_column};
 use crate::dataset::{
     ColumnData, PackedByte, PackedCol, PackedDouble, PackedNum, StataDataset, StataNum,
@@ -1390,11 +1392,6 @@ impl ExpTerm {
     }
 }
 
-/// Per-variable values over all observations (`None` = missing).
-fn numeric_values(session: &StataSession, var: &str) -> Result<Vec<Option<f64>>, SessionError> {
-    atom_numeric_values(session, var, "")
-}
-
 /// The cells of a column (`None` = missing, or not a number).
 fn finite_values(column: &ColumnData) -> Vec<Option<f64>> {
     fn of<P: PackedNum>(cells: &PackedCol<P>) -> Vec<Option<f64>> {
@@ -1458,20 +1455,27 @@ impl LevelCounts {
 
     /// Counts the cells in the sample. False if one is negative or not a whole number.
     fn add<P: PackedNum>(&mut self, cells: &[P], sample: &[bool]) -> bool {
-        for (cell, _) in cells.iter().zip(sample).filter(|(_, used)| **used) {
-            let Some(x) = cell.finite_f64() else {
+        const BLOCK: usize = 64;
+        for (cells, sample) in cells.chunks(BLOCK).zip(sample.chunks(BLOCK)) {
+            // One group of many leaves most blocks empty.
+            if !sample.iter().fold(false, |any, &used| any | used) {
                 continue;
-            };
-            let level = x as usize;
-            if level < Self::SMALL && level as f64 == x {
-                if level >= self.small.len() {
-                    self.small.resize(level + 1, 0);
+            }
+            for (cell, _) in cells.iter().zip(sample).filter(|(_, used)| **used) {
+                let Some(x) = cell.finite_f64() else {
+                    continue;
+                };
+                let level = x as usize;
+                if level < Self::SMALL && level as f64 == x {
+                    if level >= self.small.len() {
+                        self.small.resize(level + 1, 0);
+                    }
+                    self.small[level] += 1;
+                } else if x < 0.0 || x.fract() != 0.0 {
+                    return false;
+                } else {
+                    *self.large.entry(x as i64).or_default() += 1;
                 }
-                self.small[level] += 1;
-            } else if x < 0.0 || x.fract() != 0.0 {
-                return false;
-            } else {
-                *self.large.entry(x as i64).or_default() += 1;
             }
         }
         true
@@ -2242,6 +2246,23 @@ fn exec_unab(session: &mut StataSession, rest: &str, fv: bool) -> Result<(), Ses
             other => return Err(syntax_err(format!("option {other} not allowed"))),
         }
     }
+    let out = unabbreviated_terms(session, list, fv)?;
+    if min.is_some_and(|m| out.len() < m) || out.is_empty() && !list.trim().is_empty() {
+        return Err(SessionError::runtime(102, "too few variables specified"));
+    }
+    if max.is_some_and(|m| out.len() > m) {
+        return Err(SessionError::runtime(103, "too many variables specified"));
+    }
+    session.set_local_macro(target, out.join(" "));
+    Ok(())
+}
+
+/// The terms of a list as `fvunab` (with `fv`) or `tsunab` writes them.
+pub(crate) fn unabbreviated_terms(
+    session: &StataSession,
+    list: &str,
+    fv: bool,
+) -> Result<Vec<String>, SessionError> {
     let ctx = ParseCtx {
         session,
         allow_fv: fv,
@@ -2268,6 +2289,10 @@ fn exec_unab(session: &mut StataSession, rest: &str, fv: bool) -> Result<(), Ses
         let names = last_top_dot(&item).map_or("", |dot| &item[dot + 1..]);
         if !fv && (names.contains(['-', '*', '?']) || names.matches('(').count() > 1) {
             return Err(syntax_err("invalid varlist"));
+        }
+        let mut each = names.split(['(', ')', '.', ' ', '\t']);
+        if !fv && each.any(|name| name == "_all") {
+            return Err(SessionError::runtime(111, "variable _all not found"));
         }
         // Validate (resolves names, checks operators / tsset).
         let parsed = ctx.item(&item)?;
@@ -2307,14 +2332,7 @@ fn exec_unab(session: &mut StataSession, rest: &str, fv: bool) -> Result<(), Ses
             });
         }
     }
-    if min.is_some_and(|m| out.len() < m) || out.is_empty() && !text.trim().is_empty() {
-        return Err(SessionError::runtime(102, "too few variables specified"));
-    }
-    if max.is_some_and(|m| out.len() > m) {
-        return Err(SessionError::runtime(103, "too many variables specified"));
-    }
-    session.set_local_macro(target, out.join(" "));
-    Ok(())
+    Ok(out)
 }
 
 /// Render a parsed interaction `Term` in `fvunab` form (expanding parenthesized groups).
@@ -2422,8 +2440,16 @@ fn rebuild_interaction(ctx: &ParseCtx<'_>, item: &str) -> Result<String, Session
 
 /// Values of the variable of a component, before a factor level is compared with them.
 fn comp_values(session: &StataSession, c: &Comp) -> Result<Vec<Option<f64>>, SessionError> {
+    Ok(finite_values(&*comp_column(session, c)?))
+}
+
+/// The column of [`comp_values`].
+fn comp_column<'a>(
+    session: &'a StataSession,
+    c: &Comp,
+) -> Result<Cow<'a, ColumnData>, SessionError> {
     if c.ts.is_empty() {
-        return numeric_values(session, &c.var);
+        return atom_column(session, &c.var, "");
     }
     let chain = crate::dataset::ts_ops::parse_ts_varname(&format!("{}.{}", c.ts, c.var))
         .ok_or_else(|| syntax_err(format!("{}.{}: invalid", c.ts, c.var)))?;
@@ -2434,7 +2460,26 @@ fn comp_values(session: &StataSession, c: &Comp) -> Result<Vec<Option<f64>>, Ses
             var: c.var.clone(),
         },
     )?;
-    Ok(finite_values(&col))
+    Ok(Cow::Owned(col))
+}
+
+/// What [`comp_values`] has for these `rows`.
+fn comp_values_at(
+    session: &StataSession,
+    c: &Comp,
+    rows: &[usize],
+) -> Result<Vec<Option<f64>>, SessionError> {
+    fn of<P: PackedNum>(cells: &PackedCol<P>, rows: &[usize]) -> Vec<Option<f64>> {
+        rows.iter().map(|&row| cells[row].finite_f64()).collect()
+    }
+    Ok(match &*comp_column(session, c)? {
+        ColumnData::Byte(cells) => of(cells, rows),
+        ColumnData::Int(cells) => of(cells, rows),
+        ColumnData::Long(cells) => of(cells, rows),
+        ColumnData::Float(cells) => of(cells, rows),
+        ColumnData::Double(cells) => of(cells, rows),
+        ColumnData::Str(_) | ColumnData::StrL(_) => vec![None; rows.len()],
+    })
 }
 
 /// The rows of each level of a factor variable, and those where it is missing, in ascending order.
@@ -2565,7 +2610,8 @@ impl TermColumns {
             };
             let mut missing = Vec::new();
             let mut cells = Vec::with_capacity(n);
-            for (row, value) in products(session, &continuous)?.into_iter().enumerate() {
+            let values = products(&continuous, n, |c| comp_values(session, c))?;
+            for (row, value) in values.into_iter().enumerate() {
                 if value.is_none() {
                     missing.push(row as u32);
                 }
@@ -2625,20 +2671,38 @@ fn mostly_zero<P: PackedNum>(
 
 /// Values of one expanded term over every observation (product of its components).
 fn term_values(session: &StataSession, term: &ExpTerm) -> Result<Vec<Option<f64>>, SessionError> {
-    let mut out = products(session, term)?;
-    // Omitted terms and all-base factor terms are identically zero.
-    if term.is_omitted() {
-        for v in out.iter_mut().flatten() {
-            *v = 0.0;
-        }
-    }
-    Ok(out)
+    let count = session.dataset().n_obs();
+    products(term, count, |c| comp_values(session, c)).map(|values| zero_if_omitted(term, values))
 }
 
-fn products(session: &StataSession, term: &ExpTerm) -> Result<Vec<Option<f64>>, SessionError> {
-    let mut out = vec![Some(1.0); session.dataset().n_obs()];
+/// What [`term_values`] has for these `rows`.
+fn term_values_at(
+    session: &StataSession,
+    term: &ExpTerm,
+    rows: &[usize],
+) -> Result<Vec<Option<f64>>, SessionError> {
+    let values = products(term, rows.len(), |c| comp_values_at(session, c, rows));
+    values.map(|values| zero_if_omitted(term, values))
+}
+
+/// Omitted terms and all-base factor terms are identically zero.
+fn zero_if_omitted(term: &ExpTerm, mut values: Vec<Option<f64>>) -> Vec<Option<f64>> {
+    if term.is_omitted() {
+        values.iter_mut().flatten().for_each(|value| *value = 0.0);
+    }
+    values
+}
+
+/// The product of the components of a term in each of `count` rows. `values_of` a component has as
+/// many.
+fn products(
+    term: &ExpTerm,
+    count: usize,
+    values_of: impl Fn(&Comp) -> Result<Vec<Option<f64>>, SessionError>,
+) -> Result<Vec<Option<f64>>, SessionError> {
+    let mut out = vec![Some(1.0); count];
     for c in &term.comps {
-        for (slot, v) in out.iter_mut().zip(comp_values(session, c)?) {
+        for (slot, v) in out.iter_mut().zip(values_of(c)?) {
             *slot = match (*slot, v) {
                 (Some(acc), Some(x)) => Some(match c.level {
                     Some(level) => acc * if x == level { 1.0 } else { 0.0 },
@@ -2882,39 +2946,34 @@ const RMCOLL_TOL: f64 = 3.162_277_660_168_379_5e-5;
 fn forcedrop_sweep(
     session: &StataSession,
     exp: &mut Expansion,
-    sample: &[bool],
+    rows: &[usize],
     weights: &[f64],
     noconstant: bool,
 ) -> Result<(), SessionError> {
-    let rows: Vec<usize> = (0..sample.len()).filter(|r| sample[*r]).collect();
-    let wsum: f64 = rows.iter().map(|&r| weights[r]).sum();
+    let wsum: f64 = weights.iter().sum();
     let wsqrt = wsum.sqrt();
     let mut cand: Vec<SweepColumn> = Vec::new();
     for (idx, term) in exp.terms.iter().enumerate() {
         if term.is_omitted() {
             continue;
         }
-        let values = term_values(session, term)?;
-        let raw: Vec<f64> = rows.iter().map(|&r| values[r].unwrap_or(0.0)).collect();
-        let orig = rows
+        let values = term_values_at(session, term, rows)?;
+        let raw: Vec<f64> = values.into_iter().map(|x| x.unwrap_or(0.0)).collect();
+        let orig = weights
             .iter()
             .zip(&raw)
-            .map(|(&r, &x)| weights[r] * x * x)
+            .map(|(&w, &x)| w * x * x)
             .sum::<f64>()
             .sqrt();
         let mean = if noconstant || wsum <= 0.0 {
             0.0
         } else {
-            rows.iter()
-                .zip(&raw)
-                .map(|(&r, &x)| weights[r] * x)
-                .sum::<f64>()
-                / wsum
+            weights.iter().zip(&raw).map(|(&w, &x)| w * x).sum::<f64>() / wsum
         };
-        let resid: Vec<f64> = rows
+        let resid: Vec<f64> = weights
             .iter()
             .zip(&raw)
-            .map(|(&r, &x)| weights[r].sqrt() * (x - mean))
+            .map(|(&w, &x)| w.sqrt() * (x - mean))
             .collect();
         cand.push(SweepColumn { idx, resid, orig });
     }
@@ -3008,6 +3067,47 @@ fn variable_of(atom: &Atom) -> Comp {
     }
 }
 
+/// The rows of the sample and the weight of each. Rows without a positive weight are taken out of
+/// `sample`.
+fn weighted_rows(
+    session: &StataSession,
+    sample: &mut [bool],
+    weight: Option<crate::estimation::sample::WeightSpec>,
+) -> Result<(Vec<usize>, Vec<f64>), SessionError> {
+    use crate::estimation::sample::WeightKind;
+    let mut rows = Vec::new();
+    for_each_row_of_mask(sample, |row| rows.push(row));
+    let mut weights = Vec::with_capacity(rows.len());
+    let kind = weight.as_ref().map(|weight| weight.kind);
+    if let Some(weight) = weight {
+        let ast = crate::runtime::expr::parse_expr(&weight.expr)?;
+        for &row in &rows {
+            match crate::runtime::expr::eval_expr(&ast, session, Some(row))?.as_num()? {
+                StataNum::Finite(w) if w > 0.0 => {
+                    if kind == Some(WeightKind::Frequency) && (w - w.round()).abs() > 1e-9 {
+                        return Err(SessionError::runtime(
+                            401,
+                            "may not use noninteger frequency weights",
+                        ));
+                    }
+                    weights.push(w);
+                }
+                _ => sample[row] = false,
+            }
+        }
+        rows.retain(|&row| sample[row]);
+    } else {
+        weights.resize(rows.len(), 1.0);
+    }
+    if rows.is_empty() {
+        return Err(SessionError::runtime(2000, "no observations"));
+    }
+    if kind != Some(WeightKind::Importance) && rows.len() < 2 {
+        return Err(SessionError::runtime(2001, "insufficient observations"));
+    }
+    Ok((rows, weights))
+}
+
 /// Takes the rows out of `sample` where a variable of `terms` is missing.
 fn drop_missing_rows(
     session: &StataSession,
@@ -3019,12 +3119,18 @@ fn drop_missing_rows(
         if !seen.insert((&atom.var, &atom.ts)) {
             continue;
         }
-        let values = comp_values(session, &variable_of(atom))?;
-        for (slot, value) in sample.iter_mut().zip(values) {
-            *slot &= value.is_some();
-        }
+        drop_missing(&*comp_column(session, &variable_of(atom))?, sample);
     }
     Ok(())
+}
+
+/// Takes the rows out of `sample` where `column` has no number.
+fn drop_missing(column: &ColumnData, sample: &mut [bool]) {
+    if column.storage_type().is_string() {
+        sample.fill(false);
+    } else {
+        column.unselect_missing(sample);
+    }
 }
 
 /// The terms that are tested for collinearity, in that order.
@@ -3140,39 +3246,7 @@ fn exec_rmcoll(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
     }
     // Listwise sample: every underlying variable (with its operators) nonmissing, positive weight.
     drop_missing_rows(session, &terms, &mut sample)?;
-    let mut weights = vec![1.0_f64; sample.len()];
-    let is_fweight = weight
-        .as_ref()
-        .is_some_and(|w| matches!(w.kind, crate::estimation::sample::WeightKind::Frequency));
-    let is_iweight = weight
-        .as_ref()
-        .is_some_and(|w| matches!(w.kind, crate::estimation::sample::WeightKind::Importance));
-    if let Some(wspec) = weight {
-        let ast = crate::runtime::expr::parse_expr(&wspec.expr)?;
-        for (row, slot) in sample.iter_mut().enumerate() {
-            if *slot {
-                match crate::runtime::expr::eval_expr(&ast, session, Some(row))?.as_num()? {
-                    StataNum::Finite(w) if w > 0.0 => {
-                        if is_fweight && (w - w.round()).abs() > 1e-9 {
-                            return Err(SessionError::runtime(
-                                401,
-                                "may not use noninteger frequency weights",
-                            ));
-                        }
-                        weights[row] = w;
-                    }
-                    _ => *slot = false,
-                }
-            }
-        }
-    }
-    let n_valid = sample.iter().filter(|s| **s).count();
-    if n_valid == 0 {
-        return Err(SessionError::runtime(2000, "no observations"));
-    }
-    if !is_iweight && n_valid < 2 {
-        return Err(SessionError::runtime(2001, "insufficient observations"));
-    }
+    let (rows, weights) = weighted_rows(session, &mut sample, weight)?;
     let mut exp = expand_terms(session, terms, &sample)?;
 
     // Black-box Stata 19.5: under `force` / `forcedrop` (and pre-FV `version < 11`), explicit
@@ -3188,17 +3262,16 @@ fn exec_rmcoll(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
     // `forcedrop` / `force`: pivoted sweep (largest remaining residual first); the variables left
     // unswept are dropped.
     if drop_mode && !collinear {
-        forcedrop_sweep(session, &mut exp, &sample, &weights, noconstant)?;
+        forcedrop_sweep(session, &mut exp, &rows, &weights, noconstant)?;
     }
 
     // Numerical collinearity, constant first.
     if !collinear && !drop_mode {
-        let rows: Vec<usize> = (0..sample.len()).filter(|r| sample[*r]).collect();
         let screen = collinear::Screen {
             session,
             rows: &rows,
             weights: &weights,
-            wsum: rows.iter().map(|&r| weights[r]).sum(),
+            wsum: weights.iter().sum(),
             noconstant,
         };
         let tested = tested_terms(&exp.terms);
@@ -3344,46 +3417,9 @@ fn exec_rmdcoll(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
         comps: vec![variable_of(dep_atom)],
         group: None,
     };
-    let dep_values = term_values(session, &dep_probe)?;
-    for (slot, v) in sample.iter_mut().zip(&dep_values) {
-        if v.is_none() {
-            *slot = false;
-        }
-    }
+    drop_missing(&*comp_column(session, &dep_probe.comps[0])?, &mut sample);
     drop_missing_rows(session, &indep_terms, &mut sample)?;
-    let mut weights = vec![1.0_f64; sample.len()];
-    let is_fweight = weight
-        .as_ref()
-        .is_some_and(|w| matches!(w.kind, crate::estimation::sample::WeightKind::Frequency));
-    let is_iweight = weight
-        .as_ref()
-        .is_some_and(|w| matches!(w.kind, crate::estimation::sample::WeightKind::Importance));
-    if let Some(wspec) = weight {
-        let ast = crate::runtime::expr::parse_expr(&wspec.expr)?;
-        for (row, slot) in sample.iter_mut().enumerate() {
-            if *slot {
-                match crate::runtime::expr::eval_expr(&ast, session, Some(row))?.as_num()? {
-                    StataNum::Finite(w) if w > 0.0 => {
-                        if is_fweight && (w - w.round()).abs() > 1e-9 {
-                            return Err(SessionError::runtime(
-                                401,
-                                "may not use noninteger frequency weights",
-                            ));
-                        }
-                        weights[row] = w;
-                    }
-                    _ => *slot = false,
-                }
-            }
-        }
-    }
-    let n_valid = sample.iter().filter(|s| **s).count();
-    if n_valid == 0 {
-        return Err(SessionError::runtime(2000, "no observations"));
-    }
-    if !is_iweight && n_valid < 2 {
-        return Err(SessionError::runtime(2001, "insufficient observations"));
-    }
+    let (rows, weights) = weighted_rows(session, &mut sample, weight)?;
 
     // Black-box Stata 19.5: `_rmdcoll depvar indepvars, normcoll` rejects unexpanded `i.` factor
     // terms and standalone factor main effects (`1.g`, `0b.g`, `i.g`, `c.x#i.g`) with `r(459)`.
@@ -3400,12 +3436,11 @@ fn exec_rmdcoll(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
     }
 
     let mut exp = expand_terms(session, indep_terms, &sample)?;
-    let rows: Vec<usize> = (0..sample.len()).filter(|r| sample[*r]).collect();
     let screen = collinear::Screen {
         session,
         rows: &rows,
         weights: &weights,
-        wsum: rows.iter().map(|&r| weights[r]).sum(),
+        wsum: weights.iter().sum(),
         noconstant,
     };
     let mut is_dep_collinear = false;
@@ -3418,20 +3453,20 @@ fn exec_rmdcoll(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
             }
         }
         if !collinear {
-            forcedrop_sweep(session, &mut exp, &sample, &weights, noconstant)?;
+            forcedrop_sweep(session, &mut exp, &rows, &weights, noconstant)?;
             let mut basis = screen.constant();
             for term in &exp.terms {
                 if term.is_omitted() {
                     continue;
                 }
-                let mut v = screen.column(&term_values(session, term)?);
+                let mut v = screen.column(&term_values_at(session, term, &rows)?);
                 collinear::take_out(&basis, &mut v);
                 let norm = collinear::norm(&v);
                 if norm > 0.0 {
                     basis.push(v.into_iter().map(|x| x / norm).collect());
                 }
             }
-            let mut v = screen.column(&dep_values);
+            let mut v = screen.column(&term_values_at(session, &dep_probe, &rows)?);
             let orig = collinear::norm(&v);
             collinear::take_out(&basis, &mut v);
             is_dep_collinear = screen.is_collinear(orig, collinear::norm(&v));

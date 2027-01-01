@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Missing a Stata command (r(199))?
+    url: https://rustata.org/roadmap
+    about: Look the command up on the roadmap. If you need it, ask for it in issue 17 (https://github.com/AIEconomist/rustata/issues/17).

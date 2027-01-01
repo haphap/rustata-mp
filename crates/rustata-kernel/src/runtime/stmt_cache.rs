@@ -20,8 +20,10 @@
 //!    then reuses the compiled plan whenever the expanded text and `(schema_epoch, varabbrev)`
 //!    match (giving up permanently after `MAX_RECOMPILE_MISSES` consecutive text changes).
 //!
-//! `local`, `scalar` and the one-line `if` and `else` have plans of their own ([`line_plan`]).
+//! `local`, `scalar` and the one-line `if` and `else` have plans of their own ([`line_plan`]), and so
+//! have small commands like `display` and `post` ([`command_plan`]).
 
+mod command_plan;
 pub(crate) mod line_plan;
 
 use std::borrow::Cow;
@@ -40,8 +42,9 @@ use crate::estimation::postest::contains_matrix_scalar_func;
 use crate::estimation::sample::{WeightKind, extract_weight_clause};
 use crate::session::{SessionError, StataMissing, StataScalar, StataSession};
 
+use self::command_plan::CommandPlan;
 use self::line_plan::{BranchPlan, LinePlan, Taken};
-use super::control_flow::run_branch;
+use super::control_flow::{LineStream, exec_expanded_line, run_branch};
 use super::expr::{BinaryOp, BoundEvalCtx, BoundNumExpr, Expr, parse_expr};
 use super::{
     ExecCtx, Flow, SmallPrefixes, execute_expanded, execute_statement, failed_command,
@@ -76,15 +79,23 @@ impl CachedStmtSlot {
         Self(CachedStmtState::Uncompiled)
     }
 
-    /// Drop what depends on the data and the settings of a run.
+    /// With a plan for `line` that outlasts a run, if there is one.
+    pub(crate) fn lasting(line: &str) -> Option<Self> {
+        CachedStmtState::lasting(line).map(Self)
+    }
+
+    /// Whether it still has the plan of [`Self::lasting`].
+    pub(crate) fn is_lasting(&self) -> bool {
+        use CachedStmtState::{Branch, Command, Line};
+        matches!(self.0, Line(_) | Branch(_) | Command(_))
+    }
+
+    /// Drop what depends on the data and the settings of a run, and its long texts.
     pub(crate) fn forget(&mut self) {
         match &mut self.0 {
-            CachedStmtState::Line(_) => {}
-            CachedStmtState::Branch(plan) => {
-                if let Some(branch) = &mut plan.branch {
-                    branch.cache.forget();
-                }
-            }
+            CachedStmtState::Line(plan) => plan.forget(),
+            CachedStmtState::Branch(plan) => plan.forget(),
+            CachedStmtState::Command(plan) => plan.forget(),
             _ => *self = Self::uncompiled(),
         }
     }
@@ -100,6 +111,8 @@ enum CachedStmtState {
     Line(Box<LinePlan>),
     /// A one-line `if` or `else`.
     Branch(Box<BranchPlan>),
+    /// One of the small commands.
+    Command(Box<CommandPlan>),
     /// Macro-free statement (contains neither `` ` `` nor `$`) with pre-peeled prefixes.
     MacroFree {
         prefixes: SmallPrefixes,
@@ -291,12 +304,16 @@ enum SimpleMacroTemplate {
 /// Returns `Some(result)` when the statement was executed (either via a cached fast path or, for
 /// `ExpandedCache`, via a single macro expansion + `execute_expanded` so macro side effects never
 /// run twice). Returns `None` when the caller should run normal `execute_statement`.
+///
+/// The statement may be a line of a `stream` that runs line by line, where one of its macros may
+/// hold the brace that opens a block.
 pub(crate) fn try_exec_cached(
     session: &mut StataSession,
     ctx: ExecCtx<'_>,
     line_number: usize,
     raw_statement: &str,
     slot: &mut CachedStmtSlot,
+    stream: Option<&LineStream>,
 ) -> Option<Result<Flow, SessionError>> {
     let state = &mut slot.0;
     if matches!(state, CachedStmtState::PermanentFallback) {
@@ -308,11 +325,17 @@ pub(crate) fn try_exec_cached(
     }
     crate::commands::set_thread_varabbrev(session.varabbrev());
 
+    let run_expanded = |session: &mut StataSession, expanded: &str| match stream {
+        Some(stream) => {
+            exec_expanded_line(session, ctx, stream, line_number, raw_statement, expanded)
+        }
+        None => execute_expanded(session, ctx, line_number, expanded),
+    };
     match state {
         CachedStmtState::PermanentFallback => None,
-        CachedStmtState::Line(_) => exec_line_plan(session, raw_statement, state),
-        CachedStmtState::Branch(_) => {
-            exec_branch_plan(session, ctx, line_number, raw_statement, state)
+        CachedStmtState::Line(_) | CachedStmtState::Branch(_) | CachedStmtState::Command(_) => {
+            let is_line = stream.is_some();
+            exec_lasting_plan(session, ctx, line_number, raw_statement, state, is_line)
         }
         CachedStmtState::MacroFree {
             prefixes,
@@ -366,19 +389,19 @@ pub(crate) fn try_exec_cached(
                         *plan = new_plan;
                         *miss_streak = 0;
                     } else {
-                        return Some(execute_expanded(session, ctx, line_number, &expanded));
+                        return Some(run_expanded(session, &expanded));
                     }
                 }
                 if let Some(res) = exec_compiled_plan(session, &expanded, prefixes, plan) {
                     return Some(res);
                 }
-                return Some(execute_expanded(session, ctx, line_number, &expanded));
+                return Some(run_expanded(session, &expanded));
             }
             // Expanded text changed since the previous iteration.
             *miss_streak = miss_streak.saturating_add(1);
             if *miss_streak >= MAX_RECOMPILE_MISSES {
                 *state = CachedStmtState::PermanentFallback;
-                return Some(execute_expanded(session, ctx, line_number, &expanded));
+                return Some(run_expanded(session, &expanded));
             }
             let trimmed = expanded.trim();
             let (new_prefixes, body) = peel_prefixes(trimmed);
@@ -394,11 +417,42 @@ pub(crate) fn try_exec_cached(
                     return Some(res);
                 }
             }
-            Some(execute_expanded(session, ctx, line_number, &expanded))
+            Some(run_expanded(session, &expanded))
         }
         CachedStmtState::Uncompiled => {
-            init_and_exec(session, ctx, line_number, raw_statement, state)
+            init_and_exec(session, ctx, line_number, raw_statement, state, stream)
         }
+    }
+}
+
+impl CachedStmtState {
+    fn lasting(line: &str) -> Option<Self> {
+        if let Some(plan) = LinePlan::new(line) {
+            return Some(Self::Line(Box::new(plan)));
+        }
+        if let Some(plan) = BranchPlan::new(line) {
+            return Some(Self::Branch(Box::new(plan)));
+        }
+        CommandPlan::new(line).map(|plan| Self::Command(Box::new(plan)))
+    }
+}
+
+/// [`try_exec_cached`] with a plan of [`CachedStmtState::lasting`].
+fn exec_lasting_plan(
+    session: &mut StataSession,
+    ctx: ExecCtx<'_>,
+    line_number: usize,
+    raw_statement: &str,
+    state: &mut CachedStmtState,
+    is_line: bool,
+) -> Option<Result<Flow, SessionError>> {
+    match state {
+        CachedStmtState::Line(_) => exec_line_plan(session, raw_statement, state),
+        CachedStmtState::Branch(_) => {
+            exec_branch_plan(session, ctx, line_number, raw_statement, state, is_line)
+        }
+        CachedStmtState::Command(_) => exec_command_plan(session, raw_statement, state, is_line),
+        _ => None,
     }
 }
 
@@ -422,21 +476,48 @@ fn exec_line_plan(
     None
 }
 
+fn exec_command_plan(
+    session: &mut StataSession,
+    raw_statement: &str,
+    state: &mut CachedStmtState,
+    is_line: bool,
+) -> Option<Result<Flow, SessionError>> {
+    let CachedStmtState::Command(plan) = state else {
+        return None;
+    };
+    // Repetitions that are watched go by what the dispatcher says of a command.
+    if session.is_watched() {
+        return None;
+    }
+    if plan.fill(session, raw_statement, is_line).is_some() {
+        let result = with_prefixes(session, &plan.prefixes, |session| {
+            plan.run(session).map(|()| Flow::Normal)
+        });
+        failed_command::note_statement(session, raw_statement, &result);
+        return Some(result);
+    }
+    if plan.is_spent() {
+        *state = CachedStmtState::PermanentFallback;
+    }
+    None
+}
+
 fn exec_branch_plan(
     session: &mut StataSession,
     ctx: ExecCtx<'_>,
     line_number: usize,
     raw_statement: &str,
     state: &mut CachedStmtState,
+    is_line: bool,
 ) -> Option<Result<Flow, SessionError>> {
     let CachedStmtState::Branch(plan) = state else {
         return None;
     };
-    let taken = plan.test(session, raw_statement);
+    let taken = plan.test(session, raw_statement, is_line);
     if let (Some(taken), Some(branch)) = (taken, &mut plan.branch) {
         let mut run = |session: &mut StataSession| {
             let (command, cache) = (&branch.command, &mut branch.cache);
-            try_exec_cached(session, ctx, line_number, command, cache)
+            try_exec_cached(session, ctx, line_number, command, cache, None)
                 .unwrap_or_else(|| execute_statement(session, ctx, line_number, command))
         };
         let result = with_prefixes(session, &plan.prefixes, |session| match taken? {
@@ -480,19 +561,17 @@ fn init_and_exec(
     line_number: usize,
     raw_statement: &str,
     slot: &mut CachedStmtState,
+    stream: Option<&LineStream>,
 ) -> Option<Result<Flow, SessionError>> {
     let trimmed = raw_statement.trim();
     if trimmed.is_empty() || trimmed.starts_with('*') || trimmed.starts_with("//") {
         *slot = CachedStmtState::PermanentFallback;
         return None;
     }
-    if let Some(plan) = LinePlan::new(trimmed) {
-        *slot = CachedStmtState::Line(Box::new(plan));
-        return exec_line_plan(session, raw_statement, slot);
-    }
-    if let Some(plan) = BranchPlan::new(trimmed) {
-        *slot = CachedStmtState::Branch(Box::new(plan));
-        return exec_branch_plan(session, ctx, line_number, raw_statement, slot);
+    if let Some(plan) = CachedStmtState::lasting(trimmed) {
+        *slot = plan;
+        let is_line = stream.is_some();
+        return exec_lasting_plan(session, ctx, line_number, raw_statement, slot, is_line);
     }
 
     let has_macros = raw_statement
@@ -563,6 +642,14 @@ fn init_and_exec(
     if exp_trimmed.is_empty() || exp_trimmed.starts_with('*') || exp_trimmed.starts_with("//") {
         *slot = CachedStmtState::PermanentFallback;
         return Some(Ok(Flow::Normal));
+    }
+    // A block, unless the brace is in quotes. It may be there on this pass only.
+    if let Some(stream) = stream
+        && expanded.contains('{')
+    {
+        *slot = CachedStmtState::PermanentFallback;
+        let done = exec_expanded_line(session, ctx, stream, line_number, raw_statement, &expanded);
+        return Some(done);
     }
     let (prefixes, body) = peel_prefixes(exp_trimmed);
     let body = body.trim();
@@ -2017,6 +2104,24 @@ forvalues i = 1/4 {
             s.e_returns().get_scalar("df_m"),
             Some(&StataScalar::Float(1.0))
         );
+    }
+
+    /// Below version 15 the terms of a fit share their levels, in a loop as well.
+    #[test]
+    fn fits_in_a_loop_follow_the_version_of_the_user() {
+        const FIT: &str = "regress y 2.g i.g#c.x\n";
+        let mut s = StataSession::new(std::env::temp_dir());
+        let data = "clear\nset obs 40\ngenerate g = 1 + mod(_n, 3)\ngenerate x = _n\n\
+            generate y = x * g + mod(_n, 7)\n";
+        s.run_script(&format!("{data}{FIT}")).unwrap();
+        let rank = |s: &StataSession| s.e_returns().get_scalar("df_m").cloned();
+        let latest = rank(&s);
+        s.run_script(&format!("version 14\nforvalues i = 1/5 {{\n{FIT}}}\n"))
+            .unwrap();
+        let in_loop = rank(&s);
+        s.run_script(FIT).unwrap();
+        assert_eq!(in_loop, rank(&s));
+        assert_ne!(in_loop, latest);
     }
 
     #[test]

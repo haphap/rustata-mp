@@ -81,8 +81,8 @@ struct RenderStyle {
     indicators: Vec<(String, Vec<String>)>,
     /// The equations of the rows, `""` for those without.
     eqs: Vec<String>,
-    /// The labels of [`Opts::lone_constant`].
-    lone_constants: HashMap<String, String>,
+    /// The labels of [`Opts::lone_constant`] and [`Opts::given_label`], by row.
+    row_labels: HashMap<String, String>,
     /// The number of blocks of each model.
     spans: Vec<usize>,
     stars: Vec<StarLevel>,
@@ -149,7 +149,7 @@ impl RenderStyle {
 
     fn row_label(&self, term: &str) -> String {
         let base = term_label(term);
-        let mut out = if let Some(label) = self.lone_constants.get(term) {
+        let mut out = if let Some(label) = self.row_labels.get(term) {
             label.clone()
         } else if let Some(given) = self.given_label(base, base) {
             given
@@ -217,7 +217,7 @@ impl RenderStyle {
             stars: opts.star_levels(),
             indicators: Vec::new(),
             eqs: Vec::new(),
-            lone_constants: HashMap::new(),
+            row_labels: HashMap::new(),
             spans: Vec::new(),
             stats: Vec::new(),
             any_star: false,
@@ -560,8 +560,14 @@ fn model_table(
         style.nobaselevels,
     );
     let mut models = (stores.into_iter().zip(&mains))
-        .map(|((name, store), main)| {
+        .map(|((name, mut store), main)| {
             let main = main.as_deref();
+            // No need to work out a number that the table does not show.
+            let later = store.scalars.later().map(|(later, _)| later.to_string());
+            if let Some(later) = later.filter(|name| !style.stats.iter().any(|row| row.shows(name)))
+            {
+                store.scalars.remove(&later);
+            }
             snapshot_from_store(&name, store, &style.rename, main, style.margin)
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -1012,9 +1018,11 @@ fn model_table(
     // models have print no coefficients.
     style.eqs = table.eqs;
     for key in &table.rows {
-        if let Some(label) = opts.lone_constant(&table.rows, key) {
+        let name = term_label(split_key(key).1);
+        let alone = opts.lone_constant(&table.rows, key);
+        if let Some(label) = alone.or_else(|| opts.given_label(key, name)) {
             let term = term_of[key.as_str()].clone();
-            style.lone_constants.insert(term, label);
+            style.row_labels.insert(term, label);
         }
     }
     let known = |cell: &Cell| {

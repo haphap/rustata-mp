@@ -20,6 +20,17 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod busy;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use busy::{is_worth_threads, leaves_room_for};
+
+/// The browser has one thread.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn is_worth_threads(_amount: usize, _limit: usize) -> bool {
+    false
+}
+
 /// Limit only work added by Rustata/MP. Resolve against the current session
 /// ceiling at dispatch time, so changes to `set processors` remain reversible.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,6 +68,9 @@ impl std::fmt::Display for MpThreads {
 /// Fixed chunk size for deterministic chunk-ordered reductions (aligned with `fixreg-core`).
 pub(crate) const CHUNK_SIZE: usize = 16_384;
 
+// The limits of light work are asked with [`is_worth_threads`], which raises them while other
+// programs use the processors.
+
 /// Row threshold above which parallel sorting activates when `threads > 1`.
 pub(crate) const PARALLEL_SORT_THRESHOLD: usize = 32_768;
 
@@ -88,7 +102,6 @@ pub(crate) const PARALLEL_OLS_ROW_THRESHOLD: usize = 32_768;
 
 /// Row threshold above which pure `BoundNumExpr` evaluations (`generate`, `replace`, `egen`, `if`)
 /// parallelize across fixed chunks via `try_run_in_pool`.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const PARALLEL_EXPR_THRESHOLD: usize = 32_768;
 
 /// Maximum logical CPUs available on this host (`1` on `wasm32`).
@@ -266,23 +279,6 @@ pub(crate) fn collect_blocks<T: Copy + Send + Sync, S, const N: usize>(
     })?;
     cells.truncate(len);
     Some((cells, total.into_inner()))
-}
-
-/// A stable sort, on several of the `threads` workers if there are many items.
-#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-pub(crate) fn sort_by<T: Send>(
-    threads: usize,
-    items: &mut [T],
-    compare: impl Fn(&T, &T) -> std::cmp::Ordering + Sync,
-) {
-    #[cfg(not(target_arch = "wasm32"))]
-    if items.len() >= 50_000 {
-        use rayon::slice::ParallelSliceMut;
-        if try_run_in_pool(threads, || items.par_sort_by(&compare)).is_some() {
-            return;
-        }
-    }
-    items.sort_by(compare);
 }
 
 /// Calls `f` for every task, on several of the `threads` workers if there is more than one task.

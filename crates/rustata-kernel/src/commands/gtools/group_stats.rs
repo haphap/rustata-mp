@@ -64,7 +64,10 @@ impl<'a> GroupStat<'a> {
         #[cfg(not(target_arch = "wasm32"))]
         if threads > 1
             && groups.len() > 1
-            && groups.total_rows() >= crate::parallel::PARALLEL_COLLAPSE_THRESHOLD
+            && crate::parallel::is_worth_threads(
+                groups.total_rows(),
+                crate::parallel::PARALLEL_COLLAPSE_THRESHOLD,
+            )
         {
             use rayon::prelude::*;
             let side_by_side = crate::parallel::try_run_in_pool(threads, || {

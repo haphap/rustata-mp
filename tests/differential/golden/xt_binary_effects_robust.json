@@ -1,0 +1,166 @@
+{
+  "schema_version": 1,
+  "case_id": "xt_binary_effects_robust",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {
+      "V": {
+        "rows": 5,
+        "cols": 5,
+        "row_stripes": [
+          [
+            "",
+            "r1"
+          ],
+          [
+            "",
+            "r2"
+          ],
+          [
+            "",
+            "r3"
+          ],
+          [
+            "",
+            "r4"
+          ],
+          [
+            "",
+            "r5"
+          ]
+        ],
+        "col_stripes": [
+          [
+            "",
+            "c1"
+          ],
+          [
+            "",
+            "c2"
+          ],
+          [
+            "",
+            "c3"
+          ],
+          [
+            "",
+            "c4"
+          ],
+          [
+            "",
+            "c5"
+          ]
+        ],
+        "values": [
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "finite",
+            "value": 0.034577259661104164
+          },
+          {
+            "kind": "finite",
+            "value": 0.08739464350345012
+          },
+          {
+            "kind": "finite",
+            "value": 1.3759194734899094
+          },
+          {
+            "kind": "finite",
+            "value": 0.13640971166288776
+          },
+          {
+            "kind": "finite",
+            "value": 17.96296375658402
+          },
+          {
+            "kind": "finite",
+            "value": 0.024500889580585473
+          },
+          {
+            "kind": "finite",
+            "value": 0.0901990757457479
+          },
+          {
+            "kind": "finite",
+            "value": 0.3483069730779896
+          },
+          {
+            "kind": "finite",
+            "value": 0.11377849859071223
+          },
+          {
+            "kind": "finite",
+            "value": 24.723098455847385
+          },
+          {
+            "kind": "finite",
+            "value": 0.012436190683982712
+          },
+          {
+            "kind": "finite",
+            "value": 0.021679749581507597
+          },
+          {
+            "kind": "finite",
+            "value": 0.01305619171327703
+          },
+          {
+            "kind": "finite",
+            "value": 0.0
+          },
+          {
+            "kind": "finite",
+            "value": 38.8534692866132
+          },
+          {
+            "kind": "finite",
+            "value": 0.004167928785741437
+          },
+          {
+            "kind": "finite",
+            "value": 0.008038109356851713
+          },
+          {
+            "kind": "finite",
+            "value": 0.0048626316706896905
+          },
+          {
+            "kind": "finite",
+            "value": 0.0
+          },
+          {
+            "kind": "finite",
+            "value": 43.41081105468598
+          }
+        ]
+      }
+    },
+    "sample": null,
+    "dataset": null,
+    "stdout": "  2.     gettoken size fit : fit\n  3.     gettoken command option : fit\n  4.     clear\n  5.     set seed 22\n  6.     quietly set obs 60\n  7.     generate id = _n\n  8.     generate double u = rnormal() * `size'\n  9.     quietly expand 10\n 10.     generate double x = rnormal()\n 11.     generate double z = runiform() < .5\n 12.     generate byte y = .2 + .7 * x + u + rlogistic() > 0\n 13.     quietly xtset id\n 14.     quietly `command' y x z, vce(robust) `option'\n 15.     matrix b = e(b)\n 16.     assert (b[1, 4] > 2) == (`size' > 0)\n 17.     matrix S = e(V)\n 18.     matrix V = V \\ (S[1, 1], S[2, 2], S[3, 3], cond(S[4, 4] < 1, S[4, 4], 0), e(chi2))\n 19. }\n",
+    "output_files": {},
+    "completed": true
+  }
+}

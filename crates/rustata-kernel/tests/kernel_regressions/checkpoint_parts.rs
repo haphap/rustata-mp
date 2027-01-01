@@ -1,6 +1,7 @@
-//! The browser keeps a copy of the session after every command and asks only for the datasets it
-//! does not hold yet. A copy that misses a change is worse than a slow one: these tests keep one
-//! the way the page does and compare it with a complete export after each kind of change.
+//! The browser keeps a copy of the session after every command and asks only for the datasets and
+//! large results it does not hold yet. A copy that misses a change is worse than a slow one: these
+//! tests keep one the way the page does and compare it with a complete export after each kind of
+//! change.
 
 use std::collections::BTreeMap;
 
@@ -17,18 +18,31 @@ struct Page {
 impl Page {
     /// Update the copy and return how many datasets had to be sent.
     fn sync(&mut self, session: &StataSession) -> usize {
-        self.state = serde_json::to_string(&session.export_checkpoint()).unwrap();
-        let mut sent = 0;
+        let sent = self.update(session);
+        sent.iter().filter(|name| !is_result(name)).count()
+    }
+
+    /// Update the copy and return the names of the parts that had to be sent.
+    fn update(&mut self, session: &StataSession) -> Vec<String> {
+        let state = session.export_checkpoint();
+        self.state = serde_json::to_string(&state).unwrap();
+        let mut sent = Vec::new();
         let mut parts = BTreeMap::new();
-        for name in session.checkpoint_parts() {
+        for name in state.parts() {
             let bytes = self.parts.remove(&name).unwrap_or_else(|| {
-                sent += 1;
+                sent.push(name.clone());
                 session.export_checkpoint_part(&name).unwrap()
             });
             parts.insert(name, bytes);
         }
         self.parts = parts;
         sent
+    }
+
+    /// How many bytes [`Self::update`] had to send beside the state.
+    fn update_bytes(&mut self, session: &StataSession) -> usize {
+        let sent = self.update(session);
+        sent.iter().map(|name| self.parts[name].len()).sum()
     }
 
     fn restore(&self) -> StataSession {
@@ -41,14 +55,42 @@ impl Page {
     }
 }
 
+/// Whether a part is a large result: a matrix, a model or a graph.
+fn is_result(name: &str) -> bool {
+    let kinds = ["matrix/", "r/", "e/", "active/", "stored/", "plot/"];
+    kinds.iter().any(|kind| name.starts_with(kind))
+}
+
+/// Everything in a session but the cells: its checkpoint without the names of the datasets, which
+/// are other ones in each session, and the names of its large results, which follow from the values.
+fn state_and_results(session: &StataSession) -> (serde_json::Value, Vec<String>) {
+    fn forget_names(value: &mut serde_json::Value) {
+        if let Some(fields) = value.as_object_mut() {
+            if fields.contains_key("part") && fields.contains_key("dirty") {
+                fields.remove("part");
+                fields.remove("cells");
+            }
+            fields.values_mut().for_each(forget_names);
+        }
+    }
+    let state = session.export_checkpoint();
+    let parts = state.parts().into_iter();
+    let mut state = serde_json::to_value(state).unwrap();
+    for field in ["dataset", "other_frames", "top_preserved"] {
+        forget_names(&mut state[field]);
+    }
+    (state, parts.filter(|name| is_result(name)).collect())
+}
+
 /// A checkpoint with the parts it refers to, for `restore_checkpoint`.
 pub(super) fn save(session: &StataSession) -> (SessionCheckpoint, BTreeMap<String, Vec<u8>>) {
+    let state = session.export_checkpoint();
     let part = |name: String| {
         let bytes = session.export_checkpoint_part(&name).unwrap();
         (name, bytes)
     };
-    let parts = session.checkpoint_parts().into_iter().map(part).collect();
-    (session.export_checkpoint(), parts)
+    let parts = state.parts().into_iter().map(part).collect();
+    (state, parts)
 }
 
 fn run(session: &mut StataSession, code: &str) -> String {
@@ -82,9 +124,36 @@ fn ask(session: &mut StataSession) -> String {
     .concat()
 }
 
+/// As [`ask`], for data that are too long to list.
+fn ask_briefly(session: &mut StataSession) -> String {
+    [
+        "return list",
+        "ereturn list",
+        "describe, short",
+        "label list",
+        "notes",
+        "display c(changed) \" \" c(frame) \" \" c(N) \" \" c(k) \" \" c(sortedby)",
+        "list in 1/3",
+        "frame dir",
+        "count if e(sample)",
+        "estimates dir",
+        "matrix dir",
+        "graph dir",
+    ]
+    .map(|question| match session.eval(question) {
+        Ok(outcome) => outcome.output,
+        Err(err) => format!("{question}: {err}\n"),
+    })
+    .concat()
+}
+
 /// Run `steps` one by one. After each, the copy must equal a complete export, and a session
 /// restored from it must answer like the live one.
 fn check_steps(steps: &[&str]) {
+    check_steps_by(ask, steps);
+}
+
+fn check_steps_by(ask: fn(&mut StataSession) -> String, steps: &[&str]) {
     let mut live = StataSession::new(std::env::temp_dir());
     let mut page = Page::default();
     page.sync(&live);
@@ -99,6 +168,11 @@ fn check_steps(steps: &[&str]) {
         let mut restored = page.restore();
         assert_eq!(restored.dataset(), live.dataset(), "after {step}");
         assert_eq!(restored.dataset().is_dirty(), live.dataset().is_dirty());
+        assert_eq!(
+            state_and_results(&restored),
+            state_and_results(&live),
+            "after {step}"
+        );
         assert_eq!(ask(&mut restored), ask(&mut live), "after {step}");
     }
 }
@@ -202,6 +276,107 @@ fn a_kept_copy_follows_results_and_samples() {
     ]);
 }
 
+/// Enough cells for parts of their own.
+const LARGE_DATA: &str = "set obs 30000
+set seed 3
+gen long id = _n
+gen double x1 = rnormal()
+gen double x2 = rnormal()
+gen double x3 = rnormal()
+gen str20 name = \"name \" + string(mod(_n, 700))
+gen double x4 = rnormal()
+gen byte g = mod(_n, 4)
+gen strL text = \"text \" + string(mod(_n, 5)) if mod(_n, 1000) < 3
+gen float f = x1 + x2 + rnormal()";
+
+#[test]
+fn a_kept_copy_follows_every_change_of_large_data() {
+    check_steps_by(
+        ask_briefly,
+        &[
+            LARGE_DATA,
+            "label variable x1 \"first\"",
+            "format x2 %9.2f",
+            "label define g 0 \"none\" 1 \"one\"",
+            "label values g g",
+            "label data \"large\"",
+            "note f: about f",
+            "char x3[unit] dollars",
+            "regress f x1 if g != 2",
+            "estimates store first",
+            "regress f x1 x2 i.g",
+            "estimates store second",
+            "replace x2 = 0 in 7",
+            "replace name = \"a longer name than before\" in 30000",
+            "replace text = \"\" in 1",
+            "gen double z = x1 * 2",
+            "rename z zz",
+            "recast float x3, force",
+            "order name, first",
+            "drop zz",
+            "set obs 30010",
+            "count if _est_first >= .",
+            "sort f",
+            "drop in 1/20",
+            "estimates restore first",
+            "estimates drop second",
+            "preserve",
+            "replace x1 = 1 in 1/3",
+            // Without the rows from `set obs`, the live session would keep a mask of missing rows that
+            // has none, which counts as a difference.
+            "keep if g == 1 | g >= .",
+            "restore",
+            "frame copy default other",
+            "frame other: replace f = 0",
+            "frame drop other",
+            "compress",
+            "keep id x1 g",
+            "keep in -10/l",
+            "clear",
+        ],
+    );
+}
+
+/// Results that are parts of their own, and such that become large or small.
+#[test]
+fn a_kept_copy_follows_large_results() {
+    check_steps_by(
+        ask_briefly,
+        &[
+            "set obs 9000\nset seed 4\ngen x = rnormal()\ngen y = x + rnormal()\ngen g = mod(_n, 50)",
+            "matrix A = J(40, 40, 1/3)",
+            "matrix B = A",
+            "matrix A[3, 4] = .b",
+            "matrix rownames A = r1 r2",
+            "matrix rename A C",
+            "matrix B = J(2, 2, 0)",
+            "matrix drop C",
+            "regress y x i.g",
+            "estimates store m1",
+            "areg y x, absorb(g)",
+            "estimates store m2",
+            "predict fit",
+            "estimates restore m1",
+            "test x = 1",
+            "matrix V = e(V)",
+            "correlate x y",
+            "return clear",
+            "estimates drop m1",
+            "ereturn clear",
+            "scatter y x",
+            "scatter y x if g < 5, name(few)",
+            "histogram x in 1/20, name(small)",
+            "scatter y x, name(few, replace)",
+            "graph rename few many",
+            "graph display Graph",
+            "graph drop Graph",
+            "graph drop _all",
+            "estimates clear",
+            "clear all",
+        ],
+    );
+}
+
 #[test]
 fn a_kept_copy_follows_frames_preserve_and_files() {
     let file = std::env::temp_dir().join(format!("checkpoint_parts_{}.dta", std::process::id()));
@@ -293,6 +468,99 @@ fn commands_that_leave_the_data_alone_send_none() {
     assert_eq!(page.sync(&live), 1, "only the frame that changed");
 }
 
+/// Large data and results are sent only when they change, and then only what changed of them.
+#[test]
+fn commands_send_what_they_changed() {
+    let mut live = StataSession::new(std::env::temp_dir());
+    let mut page = Page::default();
+    run(&mut live, LARGE_DATA);
+    let all = page.update_bytes(&live);
+    assert!(all > 1_500_000, "{all}");
+    for code in [
+        "label variable x1 \"first\"",
+        "format x2 %9.2f",
+        "char x3[unit] dollars",
+        "rename x4 fourth",
+        "regress f x1",
+        "estimates store first",
+        "regress f x1 x2",
+        "estimates store second",
+        "preserve",
+        "restore, not",
+        "frame copy default other",
+        "gen byte new = 1",
+    ] {
+        run(&mut live, code);
+        let sent = page.update_bytes(&live);
+        assert!(sent < all / 2, "{code} sent {sent} of {all} bytes");
+        run(&mut live, "display 1");
+        assert_eq!(page.update(&live), [""; 0], "display after {code}");
+        assert!(page.state.len() < 60_000, "{}: {code}", page.state.len());
+    }
+
+    run(&mut live, "replace f = 0 if f > 1e9");
+    assert_eq!(page.update(&live), [""; 0], "there is no such row");
+    run(&mut live, "replace f = 0 if f > 1");
+    assert_eq!(page.update(&live).len(), 2, "the outline and the cells");
+    run(&mut live, "matrix A = J(60, 60, 0.1)");
+    assert_eq!(page.update(&live).len(), 1);
+    run(&mut live, "matrix A[1, 1] = 2");
+    assert_eq!(page.update(&live).len(), 1);
+    run(&mut live, "scatter f x1 in 1/2000");
+    assert_eq!(
+        page.update(&live).len(),
+        1,
+        "the graph on display is also in the list"
+    );
+    run(&mut live, "display 1");
+    assert_eq!(page.update(&live), [""; 0]);
+}
+
+/// A checkpoint of an earlier version has all results in it.
+#[test]
+fn checkpoints_with_everything_inside_still_load() {
+    let mut live = StataSession::new(std::env::temp_dir());
+    run(
+        &mut live,
+        "set obs 9000\nset seed 4\ngen x = rnormal()\ngen y = x + rnormal()\ngen g = mod(_n, 60)\n\
+         matrix A = J(40, 40, 1/3)\nareg y x, absorb(g)\nestimates store m1\n\
+         histogram x in 1/20\nscatter y x\nscatter x y, name(other)\nregress y x i.g",
+    );
+    let mut page = Page::default();
+    page.sync(&live);
+    let mut state: serde_json::Value = serde_json::from_str(&page.state).unwrap();
+    let large = state.as_object_mut().unwrap().remove("large").unwrap();
+    let mut moved = 0;
+    let mut value = |part: &serde_json::Value| -> serde_json::Value {
+        moved += 1;
+        let bytes = &page.parts[part.as_str().unwrap()];
+        let (_, value): (String, _) = serde_json::from_slice(bytes).unwrap();
+        value
+    };
+    for (field, place) in [
+        ("matrices", "/matrices"),
+        ("r_matrices", "/r_returns/matrices"),
+        ("e_matrices", "/e_returns/matrices"),
+        ("stored_estimates", "/stored_estimates"),
+    ] {
+        for (name, part) in large[field].as_object().unwrap() {
+            state.pointer_mut(place).unwrap()[name] = value(part);
+        }
+    }
+    state["active_estimation"] = value(&large["active_estimation"]);
+    state["displayed_plot"] = value(&large["displayed_plot"]);
+    for (place, part) in large["plots"].as_object().unwrap() {
+        let plots = state["plots"].as_array_mut().unwrap();
+        plots.insert(place.parse().unwrap(), value(part));
+    }
+    assert!(moved >= 8, "{moved}");
+    page.state = state.to_string();
+    page.parts.retain(|name, _| !is_result(name));
+    let mut restored = page.restore();
+    assert_eq!(state_and_results(&restored), state_and_results(&live));
+    assert_eq!(ask_briefly(&mut restored), ask_briefly(&mut live));
+}
+
 /// Names start again in a new engine: its data must not pass for the data of the one before it.
 #[test]
 fn two_sessions_never_share_a_name() {
@@ -303,7 +571,7 @@ fn two_sessions_never_share_a_name() {
         let mut page = Page::default();
         page.sync(&session);
         names.extend(page.parts.keys().cloned());
-        names.extend(page.restore().checkpoint_parts());
+        names.extend(page.restore().export_checkpoint().parts());
     }
     let all = names.len();
     names.sort();
@@ -339,6 +607,34 @@ fn a_failed_restore_changes_nothing() {
             session.eval("display c(frame)").unwrap().output.trim(),
             "default"
         );
+    }
+}
+
+/// A result under the name of another one, and names that no part has.
+#[test]
+fn large_results_are_taken_only_by_their_names() {
+    let mut live = StataSession::new(std::env::temp_dir());
+    run(
+        &mut live,
+        "set obs 9000\nset seed 4\ngen x = rnormal()\ngen y = x + rnormal()\nregress y x\n\
+         matrix A = J(40, 40, 1)\nmatrix B = J(40, 40, 2)",
+    );
+    let (state, parts) = save(&live);
+    let part = |start: &str| parts.keys().find(|name| name.starts_with(start)).unwrap();
+    let load = |parts: &BTreeMap<String, Vec<u8>>| {
+        let mut session = StataSession::new(std::env::temp_dir());
+        session.restore_checkpoint(state.clone(), |name| Ok(parts[name].clone()))
+    };
+    load(&parts).unwrap();
+    let mut mixed = parts.clone();
+    mixed.insert(part("matrix/A/").clone(), parts[part("matrix/B/")].clone());
+    assert!(load(&mixed).is_err());
+
+    let model = part("active/");
+    live.export_checkpoint_part(model).unwrap();
+    for (from, to) in [("active//", "active/x/"), ("active//", "stored//")] {
+        let other = model.replace(from, to);
+        assert!(live.export_checkpoint_part(&other).is_err(), "{other}");
     }
 }
 

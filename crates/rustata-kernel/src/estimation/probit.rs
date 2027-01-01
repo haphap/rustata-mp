@@ -31,10 +31,13 @@ use crate::estimation::factor::{
 };
 use crate::estimation::fixreg_bridge::{extract_numeric_vec, scale_invariant_rank_row_major};
 use crate::estimation::ml_common::{
-    MlDerivs, MlFit, MlProblem, abbrev, chi2_tail, cluster_groups, effective_n, invert_sym,
+    Bread, MlDerivs, MlFit, MlProblem, abbrev, chi2_tail, cluster_groups, effective_n, invert_sym,
     mat_vec, sandwich_rows, screen_collinear_with_threads, sym_invsym_pivoted, symmetrize, wald,
 };
 use crate::estimation::ml_constraints::{Restricted, is_constraints};
+use crate::estimation::product_factor::{
+    Decisions, Drift, SparseInverse, doubt, reject_blocks, settle, settled,
+};
 use crate::estimation::result::{EstimationResult, PredictionLink, replay_table};
 use crate::estimation::sample::{
     SampleIndexMap, SampleRoleSpec, WeightKind, build_estimation_sample,
@@ -983,6 +986,11 @@ fn invsym_sweep_div_first(a: &[f64], n: usize) -> (Vec<f64>, usize) {
     (out, rank)
 }
 
+/// Whether the curvature `d` of a regressor has not vanished relative to its squared norm.
+fn is_active(d: f64, col_norm2: f64) -> bool {
+    d.is_finite() && d > 1e-19 && d > 1e-13 * col_norm2.max(f64::MIN_POSITIVE)
+}
+
 /// Invert `neg_h` for OIM covariance or a Newton step, zeroing flat directions whose curvature
 /// has vanished relative to the regressor's weighted squared norm (`H_jj <= 1e-13 * sum w x_j^2`,
 /// scale-invariant), using Stata's unscaled largest-diagonal pivot sweep [`invsym_sweep_div_first`].
@@ -992,10 +1000,7 @@ fn invert_neg_h(neg_h: &[f64], col_norm2: &[f64], p: usize) -> (Vec<f64>, usize,
         return (Vec::new(), 0, 0);
     }
     let active: Vec<usize> = (0..p)
-        .filter(|&j| {
-            let d = neg_h[j * p + j];
-            d.is_finite() && d > 1e-19 && d > 1e-13 * col_norm2[j].max(f64::MIN_POSITIVE)
-        })
+        .filter(|&j| is_active(neg_h[j * p + j], col_norm2[j]))
         .collect();
     let m = active.len();
     if m == 0 {
@@ -1017,9 +1022,58 @@ fn invert_neg_h(neg_h: &[f64], col_norm2: &[f64], p: usize) -> (Vec<f64>, usize,
     (out, rank, m)
 }
 
+/// The inverse of an information matrix, as [`invert_neg_h`] finds it.
+enum StepInverse {
+    Cells {
+        cells: Vec<f64>,
+        rank: usize,
+        active: usize,
+    },
+    /// With hundreds of dummies; all columns count.
+    Blocks(SparseInverse),
+}
+
+impl StepInverse {
+    fn of(neg_h: &[f64], col_norm2: &[f64], p: usize) -> Self {
+        // Clearly more than what [`is_active`] wants, and than the rounding of probabilities near one.
+        let is_clear = |j: usize| is_active(1e-2 * neg_h[j * p + j], col_norm2[j]);
+        if let Some(blocks) = SparseInverse::of(neg_h, p) {
+            if (0..p).all(is_clear) {
+                return Self::Blocks(blocks);
+            }
+            doubt();
+        }
+        let (cells, rank, active) = invert_neg_h(neg_h, col_norm2, p);
+        Self::Cells {
+            cells,
+            rank,
+            active,
+        }
+    }
+
+    /// The rank and the number of regressors that are not flat, of `p`.
+    fn ranks(&self, p: usize) -> (usize, usize) {
+        match self {
+            Self::Cells { rank, active, .. } => (*rank, *active),
+            Self::Blocks(_) => (p, p),
+        }
+    }
+}
+
+impl From<StepInverse> for Bread {
+    fn from(inverse: StepInverse) -> Self {
+        match inverse {
+            StepInverse::Cells { cells, .. } => cells.into(),
+            StepInverse::Blocks(blocks) => blocks.into(),
+        }
+    }
+}
+
 struct FitOutcome {
     b: Vec<f64>,
     derivs: Derivs,
+    /// The inverse at `b`, if a step needed it.
+    inverse: Option<StepInverse>,
     converged: bool,
     iterations: usize,
     ilog: Vec<f64>,
@@ -1031,6 +1085,7 @@ impl From<MlFit> for FitOutcome {
         Self {
             b: fit.b,
             derivs: Derivs { ll, grad, neg_h },
+            inverse: None,
             converged: fit.converged,
             iterations: fit.iterations,
             ilog: Vec::new(),
@@ -1042,6 +1097,10 @@ impl From<MlFit> for FitOutcome {
 impl MlProblem for BinaryData<'_> {
     fn dim(&self) -> usize {
         self.p
+    }
+
+    fn has_probabilities(&self) -> bool {
+        true
     }
 
     fn loglik(&self, b: &[f64]) -> f64 {
@@ -1096,7 +1155,10 @@ fn newton_raphson(
     tolerances: &MlTolerances,
     cancel: &crate::session::CancelToken,
 ) -> Result<FitOutcome, SessionError> {
+    let mut decisions = Decisions::default();
+    tolerances.reject_blocks_if_tight();
     let p = data.p;
+    let mut drift = Drift::new(true);
     let mut b = b0;
     // `accepted` always holds the pass at the coefficients the next `derivs` call needs.
     let mut accepted = LikelihoodPass::default();
@@ -1108,6 +1170,7 @@ fn newton_raphson(
         return Ok(FitOutcome {
             b,
             derivs: cur,
+            inverse: None,
             converged: true,
             iterations: 0,
             ilog,
@@ -1117,25 +1180,29 @@ fn newton_raphson(
     let sum_w: f64 = data.w.iter().sum();
     let mut converged = false;
     let mut iterations = 0usize;
+    // That of `cur`.
+    let mut inverse = None;
     for it in 1..=max_iter {
         cancel.check()?;
         let grad_inf = cur.grad.iter().map(|g| g.abs()).fold(0.0f64, f64::max);
-        let (inv, h_rank, h_active) = invert_neg_h(&cur.neg_h, &col_norm2, p);
+        let inv = inverse.get_or_insert_with(|| StepInverse::of(&cur.neg_h, &col_norm2, p));
+        let (h_rank, h_active) = inv.ranks(p);
         if h_active == 0 && grad_inf <= 1e-12 {
             iterations = it;
             ilog.push(cur.ll);
             converged = true;
             break;
         }
-        let mut step = if h_rank > 0 {
-            mat_vec_comp(&inv, &cur.grad, p)
-        } else {
-            cur.grad.clone()
+        let (mut step, inv) = match &*inv {
+            StepInverse::Blocks(blocks) => (blocks.times(&cur.grad), None),
+            StepInverse::Cells { .. } if h_rank == 0 => (cur.grad.clone(), None),
+            StepInverse::Cells { cells, .. } => (mat_vec_comp(cells, &cur.grad, p), Some(cells)),
         };
         // An overshooting step can leave a direction where the curvature vanishes but the score does
         // not. The coefficients then also move along it, by one standardized unit of the regressor.
-        for j in (0..p).filter(|&j| h_rank > 0 && inv[j * p + j] == 0.0) {
-            let mut along = mat_vec(&inv, &cur.neg_h[j * p..(j + 1) * p], p);
+        let flat = |inv: &[f64]| (0..p).filter(|j| inv[j * p + j] == 0.0).collect::<Vec<_>>();
+        for (inv, j) in (inv.iter()).flat_map(|inv| flat(inv).into_iter().map(move |j| (inv, j))) {
+            let mut along = mat_vec(inv, &cur.neg_h[j * p..(j + 1) * p], p);
             along.iter_mut().for_each(|a| *a = -*a);
             along[j] = 1.0;
             let score: f64 = along.iter().zip(&cur.grad).map(|(a, g)| a * g).sum();
@@ -1165,7 +1232,9 @@ fn newton_raphson(
         loop {
             b_new = b.iter().zip(&step).map(|(x, s)| x + scale * s).collect();
             ll_new = data.evaluate(&b_new, &mut accepted);
-            if ll_new.is_finite() && ll_new >= cur.ll - 1e-12 * cur.ll.abs().max(1.0) {
+            if ll_new.is_finite()
+                && decisions.is_no_loss(ll_new, cur.ll, 1e-12 * cur.ll.abs().max(1.0))
+            {
                 break;
             }
             halvings += 1;
@@ -1188,7 +1257,7 @@ fn newton_raphson(
                     .map(|(x, s)| x + trial_scale * s)
                     .collect();
                 let ll_trial = data.evaluate(&trial, &mut trial_pass);
-                if !(ll_trial.is_finite() && ll_trial > ll_new) {
+                if !(ll_trial.is_finite() && decisions.is_gain(ll_trial, ll_new)) {
                     break;
                 }
                 best_scale = trial_scale;
@@ -1197,17 +1266,21 @@ fn newton_raphson(
                 std::mem::swap(&mut accepted, &mut trial_pass);
                 increment *= 2.0;
             }
+            scale = best_scale;
         }
         let next = data.derivs(&mut accepted);
+        drift.step((&b, &cur.neg_h), (&b_new, &next.neg_h), scale);
         iterations = it;
-        let ltol = (next.ll - cur.ll).max(0.0) / (cur.ll.abs() + 1.0) <= tolerances.likelihood;
-        let tol = b_new
+        let gain = (next.ll - cur.ll).max(0.0) / (cur.ll.abs() + 1.0);
+        let change = b_new
             .iter()
             .zip(&b)
             .map(|(n, o)| (n - o).abs() / (o.abs() + 1.0))
-            .fold(0.0, f64::max)
-            <= tolerances.coefficients;
-        let (inv_next, rank_next, active_next) = invert_neg_h(&next.neg_h, &col_norm2, p);
+            .fold(0.0, f64::max);
+        let is_small = decisions.is_at_most(gain, tolerances.likelihood)
+            || decisions.is_at_most(change, tolerances.coefficients);
+        let inv_next = StepInverse::of(&next.neg_h, &col_norm2, p);
+        let (rank_next, active_next) = inv_next.ranks(p);
         let next_grad_inf = next.grad.iter().map(|g| g.abs()).fold(0.0f64, f64::max);
         // Black-box Stata 19.5 `moptimize`:
         // - `active_next == 0` (all curvature vanished): converge once `|g|_inf < 1e-8`.
@@ -1224,34 +1297,76 @@ fn newton_raphson(
         } else {
             let inactive_ok = active_next == p
                 || (0..p).all(|j| {
-                    let d = next.neg_h[j * p + j];
-                    (d.is_finite() && d > 1e-19 && d > 1e-13 * col_norm2[j].max(f64::MIN_POSITIVE))
-                        || next.grad[j].abs() < 1e-8
+                    is_active(next.neg_h[j * p + j], col_norm2[j]) || next.grad[j].abs() < 1e-8
                 });
             if !inactive_ok {
                 false
             } else {
                 let g = &next.grad;
-                let v = mat_vec(&inv_next, g, p);
+                let v = match &inv_next {
+                    StepInverse::Cells { cells, .. } => mat_vec(cells, g, p),
+                    StepInverse::Blocks(blocks) => blocks.times(g),
+                };
                 let q = g.iter().zip(&v).map(|(a, c)| a * c).sum::<f64>();
-                q.is_finite() && q.abs() < tolerances.scaled_gradient
+                q.is_finite() && decisions.is_below(q.abs(), tolerances.scaled_gradient)
             }
         };
         b = b_new;
         cur = next;
+        inverse = Some(inv_next);
         ilog.push(cur.ll);
-        if (ltol || tol) && nrtol {
-            converged = true;
+        converged = is_small && nrtol;
+        settled()?;
+        if converged {
             break;
         }
     }
     Ok(FitOutcome {
         b,
         derivs: cur,
+        inverse,
         converged,
         iterations,
         ilog,
     })
+}
+
+/// Fit a binary outcome to the `px` columns of `x` (row by row, the constant last if there is one)
+/// just as `logit, asis` and `probit, asis` do, and return the coefficients and the log likelihood.
+///
+/// Black-box: models with panel effects start where these stop. That matters if a coefficient has no
+/// maximum, and holds even where these do not converge.
+pub(crate) fn fit_pooled(
+    link: BinaryLink,
+    (x, px, constant): (&[f64], usize, bool),
+    y: &[f64],
+    (w, off): (&[f64], &[f64]),
+    threads: usize,
+    cancel: &crate::session::CancelToken,
+) -> Result<(Vec<f64>, f64), SessionError> {
+    let column = |j| x.iter().skip(j).step_by(px).copied().collect();
+    let columns: Vec<Vec<f64>> = (0..px).map(column).collect();
+    let columns: Vec<&[f64]> = columns.iter().map(Vec::as_slice).collect();
+    let rows: Vec<usize> = (0..y.len()).collect();
+    let y: Vec<bool> = y.iter().map(|y| *y != 0.0).collect();
+    let data = BinaryData {
+        link,
+        x: &RowDesign::new(&columns, &rows, threads),
+        y: &y,
+        w,
+        off,
+        p: px,
+        threads,
+    };
+    let mut start = vec![0.0; px];
+    if constant {
+        let total: f64 = w.iter().sum();
+        let ones: f64 = w.iter().zip(&y).filter(|(_, y)| **y).map(|(w, _)| w).sum();
+        let shift = w.iter().zip(off).map(|(w, off)| w * off).sum::<f64>() / total;
+        start[px - 1] = link.null_intercept(ones / total) - shift;
+    }
+    let fit = newton_raphson(&data, start, 300, &MlTolerances::DEFAULT, cancel)?;
+    Ok((fit.b, fit.derivs.ll))
 }
 
 fn is_binary_replicate_full_rank(
@@ -2153,18 +2268,22 @@ fn canonicalize_rules_rownames(rules_rows: &mut [(String, [f64; 4])]) {
 
 /// Execute `probit depvar [indepvars] [if] [in] [weight] [, noconstant offset() asis vce() iterate(#)]`.
 pub fn exec_probit(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
-    crate::estimation::fixreg_bridge::with_interrupt_rollback(session, |session| {
-        with_ts_columns(session, true, |session| {
-            exec_binary_mle(session, rest, BinaryLink::Probit, false)
+    settle(session, |session| {
+        crate::estimation::fixreg_bridge::with_interrupt_rollback(session, |session| {
+            with_ts_columns(session, true, |session| {
+                exec_binary_mle(session, rest, BinaryLink::Probit, false)
+            })
         })
     })
 }
 
 /// Execute `logit depvar [indepvars] [if] [in] [weight] [, noconstant offset() asis vce() iterate(#) or]`.
 pub(crate) fn exec_logit_mle(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
-    crate::estimation::fixreg_bridge::with_interrupt_rollback(session, |session| {
-        with_ts_columns(session, true, |session| {
-            exec_binary_mle(session, rest, BinaryLink::Logit, false)
+    settle(session, |session| {
+        crate::estimation::fixreg_bridge::with_interrupt_rollback(session, |session| {
+            with_ts_columns(session, true, |session| {
+                exec_binary_mle(session, rest, BinaryLink::Logit, false)
+            })
         })
     })
 }
@@ -2174,9 +2293,11 @@ pub(crate) fn exec_logistic_mle(
     session: &mut StataSession,
     rest: &str,
 ) -> Result<(), SessionError> {
-    crate::estimation::fixreg_bridge::with_interrupt_rollback(session, |session| {
-        with_ts_columns(session, true, |session| {
-            exec_binary_mle(session, rest, BinaryLink::Logit, true)
+    settle(session, |session| {
+        crate::estimation::fixreg_bridge::with_interrupt_rollback(session, |session| {
+            with_ts_columns(session, true, |session| {
+                exec_binary_mle(session, rest, BinaryLink::Logit, true)
+            })
         })
     })
 }
@@ -2928,15 +3049,25 @@ fn exec_binary_mle(
         let form = format!("{cmd}, constraints() with vce(jackknife)");
         return Err(SessionError::not_implemented(form));
     }
-    let fit = match &restricted {
+    if is_jackknife {
+        reject_blocks();
+    }
+    let mut fit = match &restricted {
         Some(r) => FitOutcome::from(r.maximize(&data, &b0, true, max_iter, &cancel)?),
         None => newton_raphson(&data, b0, max_iter, &MlTolerances::DEFAULT, &cancel)?,
     };
     let ll = fit.derivs.ll;
     let col_norm2 = data.col_norm2();
-    let (v_oim, oim_rank, _) = match &restricted {
-        Some(r) => (r.inverse(&fit.derivs.neg_h)?, p, p),
-        None => invert_neg_h(&fit.derivs.neg_h, &col_norm2, p),
+    let (v_oim, oim_rank): (Bread, usize) = match (&restricted, fit.inverse.take()) {
+        (Some(r), _) => (r.inverse(&fit.derivs.neg_h)?.into(), p),
+        (None, Some(inverse)) => {
+            let (rank, _) = inverse.ranks(p);
+            (inverse.into(), rank)
+        }
+        (None, None) => {
+            let (inverse, rank, _) = invert_neg_h(&fit.derivs.neg_h, &col_norm2, p);
+            (inverse.into(), rank)
+        }
     };
     let n_eff = effective_n(&weights_kept, &alive_idx, sample.weight_kind());
     let mut is_jackknife = is_jackknife;
@@ -2948,7 +3079,7 @@ fn exec_binary_mle(
             if nonconverged_430 {
                 deferred_pre_rep_err = Some(SessionError::runtime(430, "convergence not achieved"));
             }
-            (v_oim.clone(), None, None)
+            (v_oim.to_vec(), None, None)
         }
         BinaryVce::Robust => {
             if nonconverged_430 {
@@ -3010,7 +3141,7 @@ fn exec_binary_mle(
                     None,
                 )
             } else {
-                (v_oim.clone(), BinaryVce::Oim, None)
+                (v_oim.to_vec(), BinaryVce::Oim, None)
             };
             if nonconverged_430 {
                 vce = base_vce;
@@ -3207,8 +3338,10 @@ fn exec_binary_mle(
     let (mut n_cdf, mut n_cds) = (0.0f64, 0.0f64);
     let count_fw = sample.weight_kind() == Some(WeightKind::Frequency);
     let eta_at = data.eta(&fit.b);
+    let mut is_close = false;
     for (i, &yi) in y.iter().enumerate().take(n) {
         let eta = eta_at(i);
+        is_close |= (eta.abs() - link.det_cutoff()).abs() < 1e-6;
         if link.is_completely_determined(yi, eta) {
             let inc = if count_fw { w[i] } else { 1.0 };
             if yi {
@@ -3217,6 +3350,9 @@ fn exec_binary_mle(
                 n_cdf += inc;
             }
         }
+    }
+    if is_close {
+        doubt();
     }
 
     let mut scalars = BTreeMap::new();

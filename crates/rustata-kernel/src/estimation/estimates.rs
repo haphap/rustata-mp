@@ -21,6 +21,7 @@ use crate::commands::result_tables::information_criteria;
 use crate::commands::{parse_options, split_options};
 use crate::dataset::{ColumnData, PackedByte, PackedCol, StataNum, StataVariable};
 use crate::estimation::EstimationResult;
+use crate::estimation::coefficient_table::{is_shown_later, show_stored_table};
 use crate::estimation::result::{FactorNote, NameNotes};
 use crate::runtime::ado_support::{fit_notes, settle_result_notes};
 use crate::session::{
@@ -855,28 +856,9 @@ fn replay_current_estimation(
         return run_stmt(session, replay_cmd);
     }
 
-    // `pca` and `factor` do not post coefficient tables; validate allowed replay options directly.
-    if replay_cmd == "pca" {
-        use crate::estimation::result::{is_level_option, parse_level_option};
-        use crate::runtime::ado_loader::{OptionToken, split_option_tokens};
-        for OptionToken { name, arg, .. } in split_option_tokens(forwarded_opts) {
-            let lower = name.to_ascii_lowercase();
-            if is_level_option(&lower) {
-                let _ = parse_level_option(arg.as_deref())?;
-            } else {
-                return Err(SessionError::option_not_allowed(&name));
-            }
-        }
-        session.r_returns_mut().clear();
-        return Ok(());
-    }
-    if replay_cmd == "factor" {
-        use crate::runtime::ado_loader::{OptionToken, split_option_tokens};
-        if let Some(OptionToken { name, .. }) =
-            split_option_tokens(forwarded_opts).into_iter().next()
-        {
-            return Err(SessionError::option_not_allowed(&name));
-        }
+    // `pca` and `factor` have tables of their own.
+    if matches!(replay_cmd, "pca" | "factor") {
+        crate::estimation::multivariate_tables::replay(session, replay_cmd, forwarded_opts)?;
         session.r_returns_mut().clear();
         return Ok(());
     }
@@ -1195,6 +1177,9 @@ fn replay_fallback_display(
                     shown,
                     replayed_est: None,
                 }));
+                if is_shown_later(&synced.cmd) {
+                    show_stored_table(session, level, Default::default());
+                }
             }
         }
     } else if display.notable {
@@ -2001,7 +1986,7 @@ fn exec_estimates_save(
     }
     file.estimates.push(SterEntry {
         e_returns: session.e_returns().clone(),
-        estimation: session.active_estimation().and_then(encode_estimation),
+        estimation: (session.active_estimation()).and_then(encode_estimation),
         notes: fit_notes(session, &[]),
     });
     let bytes = serde_json::to_vec(&file).map_err(|err| SessionError::IoError {

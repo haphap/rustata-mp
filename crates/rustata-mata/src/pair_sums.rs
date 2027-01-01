@@ -5,7 +5,7 @@ use std::ops::Range;
 use faer::traits::pulp::{Arch, Simd, WithSimd};
 
 /// Columns of a panel.
-const WIDTH: usize = 8;
+pub(crate) const WIDTH: usize = 8;
 /// Columns of the left panel that a tile takes, few enough for its sums to stay in registers.
 const HEIGHT: usize = 4;
 /// Rows that are added to a tile at once: two panels of that length fit the first-level cache.
@@ -65,7 +65,7 @@ impl PairSums {
             0 => {}
             // `add_few` is compiled by the calling crate, in the browser build for size.
             2.. if cfg!(target_arch = "wasm32") => {
-                add_many((0..k).map(column).collect(), w, order, None, &mut sums);
+                add_many((0..k).map(column).collect(), w, order, None, 0, &mut sums);
             }
             1 => add_few::<1, C>(&mut sums[0], w, order, column),
             2 => add_few::<2, C>(&mut sums[0], w, order, column),
@@ -73,8 +73,31 @@ impl PairSums {
             4 => add_few::<4, C>(&mut sums[0], w, order, column),
             5 => add_few::<5, C>(&mut sums[0], w, order, column),
             6 => add_few::<6, C>(&mut sums[0], w, order, column),
-            _ => add_many((0..k).map(column).collect(), w, order, None, &mut sums),
+            _ => add_many((0..k).map(column).collect(), w, order, None, 0, &mut sums),
         }
+        Self {
+            sums,
+            places: Vec::new(),
+        }
+    }
+
+    /// As [`Self::new`], but only the pairs of the columns from `first` on with those up to
+    /// themselves; `get` gives `start` for the others. `first` starts a panel.
+    pub(crate) fn from_column<C: Iterator<Item = f64>>(
+        first: usize,
+        k: usize,
+        w: &[f64],
+        order: WeightOrder,
+        start: f64,
+        column: impl Fn(usize) -> C,
+    ) -> Self {
+        if first == 0 {
+            return Self::new(k, w, order, start, column);
+        }
+        debug_assert!(first.is_multiple_of(WIDTH));
+        let mut sums = vec![[[start; WIDTH]; WIDTH]; pairs_of_panels(k)];
+        let columns = (0..k).map(column).collect();
+        add_many(columns, w, order, None, first / WIDTH, &mut sums);
         Self {
             sums,
             places: Vec::new(),
@@ -151,7 +174,7 @@ impl PairSums {
             cells,
         };
         let columns = full.iter().map(|&j| column(j)).collect();
-        add_many(columns, w, WeightOrder::Last, Some(lists), &mut sums);
+        add_many(columns, w, WeightOrder::Last, Some(lists), 0, &mut sums);
         let sums = Self { sums, places };
         // The sum of its squares is finite only if every value of a column is.
         let is_finite = full.iter().all(|&j| sums.get(j, j).is_finite());
@@ -220,12 +243,14 @@ impl Lists {
     }
 }
 
-/// Copies blocks of rows, by panels, and adds them tile after tile.
+/// Copies blocks of rows, by panels, and adds them tile after tile. The panels before `first` are
+/// only the partners of the others.
 fn add_many(
     mut columns: Vec<impl Iterator<Item = f64>>,
     w: &[f64],
     order: WeightOrder,
     mut lists: Option<Lists>,
+    first: usize,
     sums: &mut [[[f64; WIDTH]; WIDTH]],
 ) {
     let k = columns.len();
@@ -250,6 +275,7 @@ fn add_many(
             w,
             order,
             listed: &listed,
+            first,
             sums,
         });
     }
@@ -271,6 +297,8 @@ struct AddBlock<'a> {
     /// The place and the value of the listed cells of each row; empty without lists, which need
     /// [`WeightOrder::Last`].
     listed: &'a [Vec<(u32, f64)>],
+    /// The first panel on the left side of the pairs.
+    first: usize,
     sums: &'a mut [[[f64; WIDTH]; WIDTH]],
 }
 
@@ -291,8 +319,8 @@ impl AddBlock<'_> {
     #[inline(always)]
     fn add<const LAST: bool>(self) {
         let panels = || self.packed.chunks_exact(self.rows);
-        let mut pairs = self.sums.iter_mut();
-        for (p, left) in panels().enumerate() {
+        let mut pairs = self.sums.iter_mut().skip(self.first * (self.first + 1) / 2);
+        for (p, left) in panels().enumerate().skip(self.first) {
             let used = (self.k - p * WIDTH).min(WIDTH).div_ceil(HEIGHT);
             for (right, sums) in panels().take(p + 1).zip(&mut pairs) {
                 let (tiles, _) = sums.as_chunks_mut::<HEIGHT>();

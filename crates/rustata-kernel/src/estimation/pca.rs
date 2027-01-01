@@ -21,12 +21,14 @@
 use std::collections::BTreeMap;
 
 use faer::Mat;
+use rustata_mata::rotations;
 
 use crate::commands::{
     eval_row_mask, extract_if_in, parse_options, resolve_varlist, split_options_relocated,
 };
 use crate::dataset::{ColumnData, StataNum, StataStorageType, StataValue, StataVariable};
 use crate::estimation::factor::FittedDesignSpec;
+use crate::estimation::multivariate_tables::{self, Shown, blanks_option};
 use crate::estimation::result::{DisplayOptions, EstimationResult, PredictionLink};
 use crate::estimation::sample::{SampleRoleSpec, build_estimation_sample};
 use crate::session::{
@@ -57,6 +59,10 @@ pub fn exec_pca(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
     let (main_raw, opts_raw) = split_options_relocated(rest)?;
     let main_raw = main_raw.as_ref();
     let opts_raw = opts_raw.as_ref();
+    if main_raw.trim().is_empty() {
+        return multivariate_tables::replay(session, "pca", opts_raw);
+    }
+    let mut shown = Shown::default();
     let mut components: Option<usize> = None;
     // Black-box Stata 19.5: the default minimum eigenvalue is an absolute `1e-5` in both the
     // correlation and the covariance metric.
@@ -109,7 +115,9 @@ pub fn exec_pca(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
                 return Err(SessionError::option_not_allowed(&opt.name));
             }
             metric_cov = Some(false);
-        } else if ["vce", "level", "blanks", "novce", "means", "tol", "ignore"]
+        } else if abbrev("blanks", 2) {
+            shown.blanks = blanks_option(opt.arg.as_deref())?;
+        } else if ["vce", "level", "novce", "means", "tol", "ignore"]
             .iter()
             .any(|known| abbrev(known, known.len().min(3)))
         {
@@ -167,7 +175,7 @@ pub fn exec_pca(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
             vars.push(name.clone());
             kept.push(column);
         } else if session.output_enabled() {
-            session.write_output_line(&format!("(variable {name} is constant; dropped)"));
+            session.write_output_line(&format!("({name} dropped because of zero variance)"));
         }
     }
     let data = kept;
@@ -224,6 +232,22 @@ pub fn exec_pca(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
     let f = components.unwrap_or(k).min(eligible);
     let retained: f64 = eigenvalues[..f].iter().sum();
 
+    // The variance of each variable that the retained components leave. Stata 19.5 posts zero for
+    // the smallest, in any unit of the variables: 5.5e-7 is zero and 2.2e-6 is not.
+    let unexplained: Vec<f64> = (0..k)
+        .map(|i| {
+            let all = corr[i * k + i];
+            let left = (0..f)
+                .map(|c| eigenvalues[c] * loadings[i * k + c].powi(2))
+                .fold(all, |left, taken| left - taken);
+            if f == k || left.abs() < 1e-6 {
+                0.0
+            } else {
+                left
+            }
+        })
+        .collect();
+
     let var_stripes = plain(vars.iter().cloned());
     let comp_names: Vec<String> = (1..=f).map(|c| format!("Comp{c}")).collect();
     let mut extra = BTreeMap::new();
@@ -237,6 +261,16 @@ pub fn exec_pca(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
                 (0..k)
                     .flat_map(|i| (0..f).map(move |c| (i, c)))
                     .map(|(i, c)| loadings[i * k + c]),
+            ),
+        );
+    }
+    if f > 0 {
+        extra.insert(
+            "Psi".to_string(),
+            matrix(
+                &plain(["Unexplained".to_string()]),
+                &var_stripes,
+                unexplained,
             ),
         );
     }
@@ -295,29 +329,6 @@ pub fn exec_pca(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
     macros.insert("Ctype".to_string(), ctype.to_string());
     macros.insert("varlist".to_string(), vars.join(" "));
 
-    if session.output_enabled() {
-        session.write_output_line("");
-        session.write_output_line(&format!(
-            "Principal components/{ctype:<28}Number of obs    = {n:>9}"
-        ));
-        session.write_output_line(&format!(
-            "                                                 Number of comp.  = {f:>9}"
-        ));
-        session.write_output_line(&format!(
-            "                                                 Trace            = {:>9}",
-            crate::session::format_macro_number(trace)
-        ));
-        session.write_output_line(&format!(
-            "                                                 Rho              = {:>9.4}",
-            retained / trace
-        ));
-        session.write_output_line("");
-        session.write_output_line("    Component |   Eigenvalue");
-        for (c, ev) in eigenvalues.iter().enumerate() {
-            session.write_output_line(&format!("{:>13} | {ev:>12.5}", format!("Comp{}", c + 1)));
-        }
-    }
-
     let result = EstimationResult {
         cmd: "pca".to_string(),
         depvar: String::new(),
@@ -358,7 +369,7 @@ pub fn exec_pca(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
     let e = session.e_returns_mut();
     e.matrices.remove("b");
     e.matrices.remove("V");
-    Ok(())
+    multivariate_tables::show(session, &shown)
 }
 
 /// `predict [type] newvarlist [if] [in] [, score norotated]` after `pca`.
@@ -652,70 +663,13 @@ fn score_type_keyword(token: &str) -> Option<Option<StataStorageType>> {
 /// `(-, +)/sqrt(2)` as the first component of a negative correlation, `(+, -)/sqrt(2)` as the
 /// second component of a positive one).
 pub(crate) fn jacobi_eigen(a: &[f64], k: usize) -> Result<(Vec<f64>, Vec<f64>), SessionError> {
-    let mut m = a.to_vec();
-    let mut v = vec![0.0; k * k];
-    for i in 0..k {
-        v[i * k + i] = 1.0;
-    }
-    let mut converged = false;
-    for _sweep in 0..100 {
-        let off: f64 = (0..k)
-            .flat_map(|p| ((p + 1)..k).map(move |q| (p, q)))
-            .map(|(p, q)| m[p * k + q].abs())
-            .sum();
-        if off == 0.0 {
-            converged = true;
-            break;
-        }
-        for p in 0..k {
-            for q in (p + 1)..k {
-                let apq = m[p * k + q];
-                if apq == 0.0 {
-                    continue;
-                }
-                let app = m[p * k + p];
-                let aqq = m[q * k + q];
-                // Skip a pivot too small to matter (it would underflow the rotation).
-                if apq.abs() <= f64::EPSILON * 1e-3 * (app.abs() + aqq.abs()) {
-                    m[p * k + q] = 0.0;
-                    m[q * k + p] = 0.0;
-                    continue;
-                }
-                let theta = 0.5 * (aqq - app) / apq;
-                let t = (1.0 / (theta.abs() + (1.0 + theta * theta).sqrt())).copysign(theta);
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = t * c;
-                let tau = s / (1.0 + c);
-                let h = t * apq;
-                m[p * k + p] = app - h;
-                m[q * k + q] = aqq + h;
-                m[p * k + q] = 0.0;
-                m[q * k + p] = 0.0;
-                for j in 0..k {
-                    if j != p && j != q {
-                        let g = m[j * k + p];
-                        let hh = m[j * k + q];
-                        let new_p = g - s * (hh + g * tau);
-                        let new_q = hh + s * (g - hh * tau);
-                        m[j * k + p] = new_p;
-                        m[p * k + j] = new_p;
-                        m[j * k + q] = new_q;
-                        m[q * k + j] = new_q;
-                    }
-                }
-                for j in 0..k {
-                    let g = v[j * k + p];
-                    let hh = v[j * k + q];
-                    v[j * k + p] = g - s * (hh + g * tau);
-                    v[j * k + q] = hh + s * (g - hh * tau);
-                }
-            }
-        }
-    }
+    // Stored by column, as `rotations` wants it. `a` may be asymmetric in the last digit.
+    let mut m: Vec<f64> = (0..k * k).map(|at| a[at % k * k + at / k]).collect();
+    let (converged, v) = rotations::make_diagonal(&mut m, k);
     if !converged {
         let off: f64 = (0..k)
             .flat_map(|p| ((p + 1)..k).map(move |q| (p, q)))
-            .map(|(p, q)| m[p * k + q].abs())
+            .map(|(p, q)| m[q * k + p].abs())
             .sum();
         if !off.is_finite() || off > 1e-10 {
             return Err(SessionError::runtime(
@@ -729,10 +683,11 @@ pub(crate) fn jacobi_eigen(a: &[f64], k: usize) -> Result<(Vec<f64>, Vec<f64>), 
     let eigenvalues: Vec<f64> = order.iter().map(|&i| m[i * k + i]).collect();
     let mut loadings = vec![0.0; k * k]; // row-major k x k, column c = component c+1
     for (c, &src) in order.iter().enumerate() {
-        let sum: f64 = (0..k).map(|i| v[i * k + src]).sum();
+        let vector = &v[src * k..(src + 1) * k];
+        let sum: f64 = vector.iter().sum();
         let sign = if sum < 0.0 { -1.0 } else { 1.0 };
-        for i in 0..k {
-            loadings[i * k + c] = sign * v[i * k + src];
+        for (i, cell) in vector.iter().enumerate() {
+            loadings[i * k + c] = sign * cell;
         }
     }
     Ok((eigenvalues, loadings))

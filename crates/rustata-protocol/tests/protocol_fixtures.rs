@@ -900,9 +900,8 @@ fn a_variable_list_is_not_kept_for_other_data_at_the_same_revision() {
         (reply["result"]["dataset_revision"].clone(), holder.left_out)
     };
     eval(&mut session, "set obs 4\ngenerate x = _n");
-    let state = session.export_checkpoint_json().unwrap();
-    let parts: std::collections::BTreeMap<String, Vec<u8>> = session
-        .checkpoint_parts()
+    let (state, parts) = session.export_checkpoint_json().unwrap();
+    let parts: std::collections::BTreeMap<String, Vec<u8>> = parts
         .into_iter()
         .map(|part| (part.clone(), session.export_checkpoint_part(&part).unwrap()))
         .collect();

@@ -7,22 +7,23 @@
 //! macros expand freshly on every iteration.
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::commands::{abbreviated_variable_index, is_valid_stata_name_syntax};
 use crate::dataset::StataNum;
 use crate::session::{
-    RestoreMode, SessionError, StataScalar, StataSession, UserProgram, format_macro_number,
+    ProgramClass, RestoreMode, SessionError, StataScalar, StataSession, UserProgram,
+    format_macro_number,
 };
 
 use super::expr::{eval_scalar_expr, parse_expr};
 use super::macros::{expand_line_mut_cow, unquoted_elements};
 use super::source::{SourceCursor, SourceItem, is_valid_stata_name, program_define_name};
-use super::stmt_cache::line_plan::{Header, HeaderPlan};
+use super::stmt_cache::line_plan::{Filled, Header, HeaderPlan, forget_text};
 use super::stmt_cache::{CachedStmtSlot, try_exec_cached, validate_num_atom};
 use super::{
     ExecCtx, Flow, PrefixKind, ends_with_operator, execute_expanded, execute_source_at_depth,
@@ -49,6 +50,12 @@ impl ItemSource for SourceCursor {
 #[derive(Clone)]
 pub(crate) struct LineStream {
     source: Lines,
+    /// On the first call of a program.
+    first_call: Option<FirstCall>,
+    /// The lines in place of `source` once that call has a long loop that runs line by line.
+    stored: OnceCell<Lines>,
+    /// What the lines of such a loop remember while it runs.
+    known: RefCell<Option<Rc<KnownLines>>>,
     /// Lines to read before those of `source`.
     unread: RefCell<VecDeque<SourceItem>>,
     /// Number of blocks opened and not closed yet.
@@ -63,6 +70,29 @@ pub(crate) struct LineStream {
 }
 
 #[derive(Clone)]
+struct FirstCall {
+    program: Arc<StoredProgram>,
+    /// How many of its lines were read.
+    read: Cell<usize>,
+    /// The passes of the loop that starts here.
+    passes: Cell<u8>,
+}
+
+/// After so many passes of a loop that runs line by line, the first call of a program reads all lines
+/// that are left, to remember what they do. For a short loop at the start of a long program that costs
+/// more than it saves.
+const PASSES_BEFORE: u8 = 16;
+
+/// After so many calls of a program its lines outside of loops remember what they do.
+const CALLS_BEFORE: u8 = 3;
+
+/// After so many calls it is clear which of them have anything to remember.
+const CALLS_TO_LEARN: u8 = 16;
+
+/// As the number of calls: none of its lines has.
+const NOTHING_KNOWN: u8 = u8::MAX;
+
+#[derive(Clone)]
 enum Lines {
     /// Read from the text, one by one.
     Text(RefCell<SourceCursor>),
@@ -74,15 +104,22 @@ enum Lines {
 /// and what was read of it goes when the program does.
 pub struct StoredProgram {
     program: UserProgram,
-    /// Whether it was called before. The first call reads the text as it runs: most programs of a
-    /// large `.ado` file are called once or never, and end before their last line.
-    called: AtomicBool,
+    /// How often it was called before, up to [`CALLS_TO_LEARN`] and one more, or [`NOTHING_KNOWN`]. The
+    /// first call reads the text as it runs: most programs of a large `.ado` file are called once or
+    /// never, and end before their last line.
+    calls: AtomicU8,
     lines: OnceLock<Vec<Result<SourceItem, SessionError>>>,
     /// Its loops that ran, by the number of their first line. One that is running is not here.
     loops: Mutex<HashMap<usize, StoredLoop>>,
+    /// The same for the loops that run line by line.
+    known: Mutex<HashMap<usize, KnownCells>>,
+    /// The same for its lines outside of loops. A call that runs beside or inside another one finds
+    /// nothing here.
+    own: Mutex<Option<KnownCells>>,
 }
 
 struct StoredLoop {
+    plan: RefCell<HeaderPlan>,
     body: Vec<BlockItem>,
     /// The number of the line behind its `}`.
     end: usize,
@@ -92,9 +129,27 @@ impl StoredProgram {
     pub(crate) fn new(program: UserProgram) -> Self {
         Self {
             program,
-            called: AtomicBool::new(false),
+            calls: AtomicU8::new(0),
             lines: OnceLock::new(),
             loops: Mutex::default(),
+            known: Mutex::default(),
+            own: Mutex::default(),
+        }
+    }
+
+    /// The `lines` of a loop as those of a program without a name.
+    fn of_lines(lines: Vec<SourceItem>) -> Self {
+        let program = Self::new(UserProgram {
+            name: String::new(),
+            class: ProgramClass::default(),
+            delimit_semicolon: false,
+            source_name: String::new(),
+            definition_line: 0,
+            lines: Vec::new(),
+        });
+        Self {
+            lines: OnceLock::from(lines.into_iter().map(Ok).collect::<Vec<_>>()),
+            ..program
         }
     }
 
@@ -103,6 +158,34 @@ impl StoredProgram {
         let text: Vec<&str> = lines.map(|line| line.raw_source.as_str()).collect();
         let program = &self.program;
         SourceCursor::with_delimit(&program.name, &text.join("\n"), program.delimit_semicolon)
+    }
+
+    /// What its lines remember, for a call after `calls` others.
+    fn own_lines(&self, calls: u8) -> Option<KnownLines> {
+        let lines = match calls {
+            ..CALLS_BEFORE | NOTHING_KNOWN => return None,
+            CALLS_BEFORE => self.lines().iter().map(|_| OnceCell::new()).collect(),
+            _ => self.own.lock().ok()?.take()?,
+        };
+        Some(KnownLines {
+            first: 0,
+            lines,
+            end: Cell::new(0),
+            is_loop: false,
+            around: None,
+        })
+    }
+
+    /// Leave what its lines remember to later calls, unless that is nothing for each of them.
+    fn keep_own_lines(&self, lines: KnownCells) {
+        let mut known = lines.iter().filter_map(OnceCell::get);
+        if self.calls.load(Ordering::Relaxed) > CALLS_TO_LEARN
+            && known.all(|line| matches!(**line, KnownLine::Other))
+        {
+            self.calls.store(NOTHING_KNOWN, Ordering::Relaxed);
+        } else if let Ok(mut own) = self.own.lock() {
+            *own = Some(lines);
+        }
     }
 
     fn lines(&self) -> &[Result<SourceItem, SessionError>] {
@@ -127,6 +210,130 @@ impl std::fmt::Debug for StoredProgram {
     }
 }
 
+/// The lines of a loop that runs line by line, because it depends on a macro whether one of them opens
+/// a block ([`is_unsure`]): what the items of any other loop remember, from line `first` on. Or those
+/// of a whole program.
+pub(super) struct KnownLines {
+    first: usize,
+    lines: KnownCells,
+    /// The line behind the last one that anything may be known of.
+    end: Cell<usize>,
+    is_loop: bool,
+    /// Those of the program around this loop.
+    around: Option<Rc<Self>>,
+}
+
+/// What is remembered of the line that a stream reads next, and whether it is in a loop.
+pub(super) struct NextLine<'a>(&'a OnceCell<Box<KnownLine>>, bool);
+
+impl KnownLines {
+    pub(super) fn next(&self, stream: &LineStream) -> Option<NextLine<'_>> {
+        let at = stream.stored_line();
+        let at = at.filter(|_| stream.unread.borrow().is_empty())?;
+        let at = at.checked_sub(self.first)?;
+        let line = self.lines.get(at)?;
+        self.end.set(self.end.get().max(at + 1));
+        Some(NextLine(line, self.is_loop))
+    }
+
+    /// The lines without what depends on the data and the settings of a run.
+    fn into_lines(mut self) -> KnownCells {
+        let used = &mut self.lines[..self.end.get()];
+        for line in used.iter_mut().filter_map(OnceCell::get_mut) {
+            line.forget(self.is_loop);
+        }
+        self.lines
+    }
+}
+
+impl NextLine<'_> {
+    /// Run the line, whose text is `raw`, or return `None`, with nothing done, where [`exec_line`]
+    /// has to.
+    pub(super) fn exec(
+        &self,
+        session: &mut StataSession,
+        ctx: ExecCtx<'_>,
+        stream: &LineStream,
+        line_number: usize,
+        raw: &str,
+    ) -> Option<Result<Flow, SessionError>> {
+        let Self(line, is_loop) = self;
+        let known = line.get_or_init(|| Box::new(KnownLine::new(raw.trim(), *is_loop)));
+        exec_known_line(session, ctx, stream, line_number, raw, known)
+    }
+}
+
+type KnownCells = Vec<OnceCell<Box<KnownLine>>>;
+
+/// What is remembered of a line. Each form does what [`exec_line`] does, or leaves the line to it
+/// before anything has happened.
+enum KnownLine {
+    /// Without a brace of its own, so that it opens a block only with one from a macro.
+    Statement(RefCell<CachedStmtSlot>),
+    /// `if exp {`, `else if exp {` or `else {`.
+    Branch(RefCell<HeaderPlan>),
+    /// Any other header with macros, and the text that they made of it last, with whether that
+    /// opens a block that is no loop.
+    Header(Filled, RefCell<(String, bool)>),
+    /// Any other line.
+    Other,
+}
+
+impl KnownLine {
+    /// Outside of a loop only what later calls can use is worth remembering.
+    fn new(line: &str, is_loop: bool) -> Self {
+        if super::mata_runtime::is_block_statement(line) {
+            return Self::Other;
+        }
+        let Some(open) = find_top_level_open_brace(line) else {
+            let slot = if is_loop {
+                Some(CachedStmtSlot::uncompiled())
+            } else {
+                CachedStmtSlot::lasting(line)
+            };
+            return slot.map_or(Self::Other, |slot| Self::Statement(RefCell::new(slot)));
+        };
+        if open + 1 != line.len() {
+            return Self::Other;
+        }
+        let word = leading_word(peel_prefixes(&line[..open]).1).0;
+        if matches!(word, "if" | "else") {
+            return Self::Branch(RefCell::default());
+        }
+        // A loop is no plain block, whatever its macros hold.
+        if is_block_only_command(word) {
+            return Self::Other;
+        }
+        Filled::new(line).map_or(Self::Other, |filled| {
+            Self::Header(filled, RefCell::default())
+        })
+    }
+
+    /// Drop what depends on the data and the settings of a run, and its long texts.
+    fn forget(&mut self, is_loop: bool) {
+        match self {
+            // The plan did not fit: outside of a loop nothing else is remembered.
+            Self::Statement(cache) if !is_loop && !cache.borrow().is_lasting() => {
+                *self = Self::Other;
+            }
+            Self::Statement(cache) => cache.get_mut().forget(),
+            Self::Branch(plan) => plan.get_mut().forget(),
+            Self::Header(_, last) => forget_text(&mut last.get_mut().0),
+            Self::Other => {}
+        }
+    }
+}
+
+/// Whether `line`, a header without macros in stored code, opens a block that is neither a loop nor
+/// behind an `else`, by the rules from version 8 on.
+fn opens_plain_block(line: &str) -> bool {
+    let at = guarded(line, false);
+    let word = leading_word(peel_prefixes(line).1).0;
+    find_top_level_open_brace(line).is_some_and(|open| open + 1 == line.len())
+        && !(word.eq_ignore_ascii_case("else") || at.loops() || at.legacy)
+        && classify_any_line(line, false, true).is_some()
+}
+
 impl LineStream {
     pub(crate) fn new(source: SourceCursor, record: bool) -> Self {
         Self::from_lines(Lines::Text(RefCell::new(source)), record)
@@ -135,11 +342,26 @@ impl LineStream {
     /// The lines of `program` for a call. Under a name that is not valid they are those of a
     /// do-file ([`in_stored_code`]), where the lines behind a `program define` are its text.
     pub(crate) fn of_program(program: &Arc<StoredProgram>) -> Self {
-        let known = program.called.swap(true, Ordering::Relaxed);
-        let lines = if known && is_valid_stata_name(&program.name) {
-            Self::from_lines(Lines::Stored(Arc::clone(program), Cell::new(0)), false)
+        let calls = program.calls.load(Ordering::Relaxed);
+        if calls <= CALLS_TO_LEARN {
+            program.calls.store(calls + 1, Ordering::Relaxed);
+        }
+        let is_stored = is_valid_stata_name(&program.name);
+        let lines = if calls > 0 && is_stored {
+            let lines = Lines::Stored(Arc::clone(program), Cell::new(0));
+            Self {
+                known: RefCell::new(program.own_lines(calls).map(Rc::new)),
+                ..Self::from_lines(lines, false)
+            }
         } else {
-            Self::new(program.cursor(), false)
+            Self {
+                first_call: is_stored.then(|| FirstCall {
+                    program: Arc::clone(program),
+                    read: Cell::new(0),
+                    passes: Cell::new(0),
+                }),
+                ..Self::new(program.cursor(), false)
+            }
         };
         lines.of_command()
     }
@@ -155,6 +377,9 @@ impl LineStream {
     fn from_lines(source: Lines, record: bool) -> Self {
         Self {
             source,
+            first_call: None,
+            stored: OnceCell::new(),
+            known: RefCell::default(),
             unread: RefCell::default(),
             open: Cell::new(0),
             skipped: Cell::default(),
@@ -164,9 +389,93 @@ impl LineStream {
     }
 
     fn of(lines: Vec<SourceItem>) -> Self {
-        let stream = Self::new(SourceCursor::new("", ""), false);
-        stream.unread.replace(lines.into());
-        stream
+        let lines = Arc::new(StoredProgram::of_lines(lines));
+        Self::from_lines(Lines::Stored(lines, Cell::new(0)), false)
+    }
+
+    fn lines(&self) -> &Lines {
+        self.stored.get().unwrap_or(&self.source)
+    }
+
+    /// One more pass of the loop that begins at `start`, where the lines are now.
+    fn count_pass(&self, start: &Self) {
+        let Some(FirstCall {
+            program,
+            read,
+            passes,
+        }) = &start.first_call
+        else {
+            return;
+        };
+        if passes.get() == PASSES_BEFORE {
+            return;
+        }
+        let is_stored = self.stored.get().is_some();
+        passes.set(if is_stored {
+            PASSES_BEFORE
+        } else {
+            passes.get() + 1
+        });
+        if passes.get() == PASSES_BEFORE {
+            let lines = || Lines::Stored(Arc::clone(program), read.clone());
+            self.stored.get_or_init(lines);
+            self.know_lines();
+        }
+    }
+
+    /// What the lines of the loop or the program that is running remember.
+    pub(super) fn known_lines(&self) -> Option<Rc<KnownLines>> {
+        self.known.borrow().clone()
+    }
+
+    fn knows_loop(&self) -> bool {
+        self.known
+            .borrow()
+            .as_ref()
+            .is_some_and(|known| known.is_loop)
+    }
+
+    /// Remember what the lines from here on do, for the passes of a loop that runs line by line, unless
+    /// a loop around it does so already.
+    fn know_lines(&self) {
+        if self.knows_loop() {
+            return;
+        }
+        let Lines::Stored(program, at) = self.lines() else {
+            return;
+        };
+        let first = at.get();
+        let known = program.known.lock().ok();
+        let mut lines = known
+            .and_then(|mut known| known.remove(&first))
+            .unwrap_or_default();
+        let end = Cell::new(lines.len());
+        lines.resize_with(program.lines().len() - first, OnceCell::new);
+        let around = self.known.take();
+        self.known.replace(Some(Rc::new(KnownLines {
+            first,
+            lines,
+            end,
+            is_loop: true,
+            around,
+        })));
+    }
+
+    /// Leave what the lines of a loop remember to later calls.
+    fn keep_lines(&self) {
+        if !self.knows_loop() {
+            return;
+        }
+        let known = self.known.take().and_then(Rc::into_inner);
+        if let (Some(mut known), Lines::Stored(program, _)) = (known, self.lines()) {
+            self.known.replace(known.around.take());
+            let (first, end) = (known.first, known.end.get());
+            let mut lines = known.into_lines();
+            lines.truncate(end);
+            if let Ok(mut all) = program.known.lock() {
+                all.insert(first, lines);
+            }
+        }
     }
 
     /// The source text of the lines read since the last call (when recorded).
@@ -183,8 +492,14 @@ impl LineStream {
         if let Some(item) = self.unread.borrow_mut().pop_front() {
             return Ok(Some(Cow::Owned(item)));
         }
-        let item = match &self.source {
-            Lines::Text(source) => source.borrow_mut().next_item()?.map(Cow::Owned),
+        let item = match self.lines() {
+            Lines::Text(source) => {
+                let item = source.borrow_mut().next_item();
+                if let (Some(call), Err(_) | Ok(Some(_))) = (&self.first_call, &item) {
+                    call.read.set(call.read.get() + 1);
+                }
+                item?.map(Cow::Owned)
+            }
             Lines::Stored(program, at) => match program.lines().get(at.get()) {
                 Some(line) => {
                     at.set(at.get() + 1);
@@ -204,7 +519,7 @@ impl LineStream {
         if let Some(SourceItem::Statement { text, .. }) = self.unread.borrow_mut().pop_front() {
             return Ok(Some(text));
         }
-        let Lines::Text(source) = &self.source else {
+        let Lines::Text(source) = self.lines() else {
             return Ok(None);
         };
         let row = source.borrow_mut().next_row()?;
@@ -219,30 +534,37 @@ impl LineStream {
 
     /// The body of the loop whose lines come next, if an earlier call left it, with the stream
     /// moved behind them.
-    fn take_loop(&self) -> Option<Vec<BlockItem>> {
-        let Lines::Stored(program, at) = &self.source else {
+    fn take_loop(&self) -> Option<(RefCell<HeaderPlan>, Vec<BlockItem>)> {
+        let Lines::Stored(program, at) = self.lines() else {
             return None;
         };
         let known = program.loops.lock().ok()?.remove(&at.get())?;
         at.set(known.end);
-        Some(known.body)
+        Some((known.plan, known.body))
     }
 
-    /// Leave the `body` of the loop from `start` up to line `end` to later calls, without what its
-    /// statements remember of this one.
-    fn keep_loop(&self, start: &Self, end: Option<usize>, mut body: Vec<BlockItem>) {
-        if let (Lines::Stored(program, _), Some(end)) = (&start.source, end)
+    /// Leave the `plan` and the `body` of the loop from `start` up to line `end` to later calls,
+    /// without what its statements remember of this one.
+    fn keep_loop(
+        &self,
+        start: &Self,
+        end: Option<usize>,
+        mut plan: RefCell<HeaderPlan>,
+        mut body: Vec<BlockItem>,
+    ) {
+        if let (Lines::Stored(program, _), Some(end)) = (start.lines(), end)
             && let Some(first) = start.stored_line()
             && let Ok(mut loops) = program.loops.lock()
         {
+            plan.get_mut().forget();
             forget_plans(&mut body);
-            loops.insert(first, StoredLoop { body, end });
+            loops.insert(first, StoredLoop { plan, body, end });
         }
     }
 
     /// The number of the next line of a program read before.
     fn stored_line(&self) -> Option<usize> {
-        match &self.source {
+        match self.lines() {
             Lines::Stored(_, at) => Some(at.get()),
             Lines::Text(_) => None,
         }
@@ -250,11 +572,19 @@ impl LineStream {
 
     /// Go back to where the lines were when `start` was copied from them.
     fn go_to(&self, start: &Self) {
-        match (&self.source, &start.source) {
-            (Lines::Text(source), Lines::Text(start)) => {
-                source.replace(start.borrow().clone());
+        match (self.lines(), start.lines()) {
+            (Lines::Text(source), Lines::Text(text)) => {
+                source.replace(text.borrow().clone());
+                if let (Some(call), Some(start)) = (&self.first_call, &start.first_call) {
+                    call.read.set(start.read.get());
+                }
             }
             (Lines::Stored(_, at), Lines::Stored(_, start)) => at.set(start.get()),
+            (Lines::Stored(_, at), Lines::Text(_)) if start.first_call.is_some() => {
+                // A loop inside the one from `start` has read the lines that were left.
+                let read = start.first_call.as_ref().map(|call| call.read.get());
+                at.set(read.unwrap_or_default());
+            }
             _ => unreachable!("`start` is a copy of this stream"),
         }
         self.unread.replace(start.unread.borrow().clone());
@@ -266,7 +596,7 @@ impl LineStream {
 
     /// Define the program whose `header` is the line that is running.
     fn define(&self, session: &mut StataSession, header: &str) -> Result<(), SessionError> {
-        let Lines::Text(source) = &self.source else {
+        let Lines::Text(source) = self.lines() else {
             return Err(SessionError::not_implemented(header));
         };
         let program = source.borrow_mut().define_program(header);
@@ -368,6 +698,20 @@ impl ItemSource for &LineStream {
 thread_local! {
     /// The lines of the sources that are running, the innermost one last, and their depths.
     static RUNNING: RefCell<Vec<(usize, Rc<LineStream>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Leaves what the lines of a program remember to later calls, when dropped.
+pub(super) struct ProgramLines<'a>(pub(super) &'a LineStream);
+
+impl Drop for ProgramLines<'_> {
+    fn drop(&mut self) {
+        let known = self.0.known.take().and_then(Rc::into_inner);
+        if let (Some(known), Lines::Stored(program, _)) = (known, self.0.lines())
+            && !known.is_loop
+        {
+            program.keep_own_lines(known.into_lines());
+        }
+    }
 }
 
 /// Makes the lines of a source those that [`begin_definition`] and [`next_row_of_do_file`] read,
@@ -508,6 +852,18 @@ enum Body<'a> {
 }
 
 impl Body<'_> {
+    /// One more pass of a loop whose lines are where it starts.
+    fn count_pass(&self) {
+        if let Self::Lines {
+            stream,
+            start: Some(start),
+            ..
+        } = self
+        {
+            stream.count_pass(start);
+        }
+    }
+
     /// The header holds: the block is open.
     fn enter(&self) {
         match self {
@@ -525,6 +881,7 @@ impl Body<'_> {
                 };
                 if stream.open.get() == start.open.get() {
                     stream.go_to(start);
+                    self.count_pass();
                     self.enter();
                 }
                 stream.skipped.take();
@@ -613,7 +970,9 @@ fn run_lines(
     stream: &LineStream,
 ) -> Result<Flow, SessionError> {
     let legacy = is_legacy_brace_version(session);
+    let known = stream.known_lines();
     loop {
+        let known = known.as_ref().and_then(|known| known.next(stream));
         let item = stream.next()?.ok_or_else(unclosed_block)?;
         let (line_number, text) = match &*item {
             SourceItem::Statement { line_number, text } => (*line_number, text),
@@ -633,12 +992,64 @@ fn run_lines(
             }
             return Ok(Flow::Normal);
         }
-        let result = exec_line(session, ctx, stream, line_number, text);
+        let done = known.and_then(|known| known.exec(session, ctx, stream, line_number, text));
+        let result = done.unwrap_or_else(|| exec_line(session, ctx, stream, line_number, text));
         failed_command::note_statement(session, text, &result);
         let flow = result?;
         if flow != Flow::Normal {
             return Ok(flow);
         }
+    }
+}
+
+/// [`exec_line`] with what is `known` of the line, or `None`, with nothing done, where that has to
+/// read it.
+fn exec_known_line(
+    session: &mut StataSession,
+    ctx: ExecCtx<'_>,
+    stream: &LineStream,
+    line_number: usize,
+    raw: &str,
+    known: &KnownLine,
+) -> Option<Result<Flow, SessionError>> {
+    if let KnownLine::Statement(cache) = known {
+        let mut slot = cache.try_borrow_mut().ok()?;
+        return try_exec_cached(session, ctx, line_number, raw, &mut slot, Some(stream));
+    }
+    if is_legacy_brace_version(session) {
+        return None;
+    }
+    let header = raw.trim().strip_suffix('{')?.trim_end();
+    match known {
+        KnownLine::Branch(plan) => {
+            let (prefixes, header) = peel_prefixes(header);
+            let tested = plan.try_borrow_mut().ok()?.test_line(header, session)?;
+            let body = Body::Lines {
+                stream,
+                start: None,
+                text: false,
+            };
+            let again = Cell::new(false);
+            Some(with_block_prefixes(
+                session,
+                ctx,
+                &prefixes,
+                &body,
+                |session| exec_tested_block(session, ctx, tested?, header, &body, &again),
+            ))
+        }
+        KnownLine::Header(filled, last) => {
+            let text = filled.text(session)?;
+            let mut last = last.try_borrow_mut().ok()?;
+            if last.0 != text {
+                *last = (text, false);
+                last.1 = opens_plain_block(&last.0);
+            }
+            let opens = last.1;
+            drop(last);
+            opens.then(|| exec_line_block(session, ctx, stream, (header, false, false), None, None))
+        }
+        KnownLine::Statement(_) | KnownLine::Other => None,
     }
 }
 
@@ -657,20 +1068,41 @@ pub(crate) fn exec_line(
     if let Some(flow) = exec_brace_line(session, ctx, stream, line_number, line, line) {
         return flow;
     }
-    let Some(expanded) = expand_statement(session, raw)? else {
-        return Ok(Flow::Normal);
-    };
+    match expand_statement(session, raw)? {
+        None => Ok(Flow::Normal),
+        Some(Cow::Borrowed(raw)) => execute_expanded(session, ctx, line_number, raw),
+        Some(Cow::Owned(expanded)) => {
+            exec_expanded_line(session, ctx, stream, line_number, line, &expanded)
+        }
+    }
+}
+
+/// Run the line `raw` of `stream`, whose macros made it `expanded`, and the block it opens.
+pub(super) fn exec_expanded_line(
+    session: &mut StataSession,
+    ctx: ExecCtx<'_>,
+    stream: &LineStream,
+    line_number: usize,
+    raw: &str,
+    expanded: &str,
+) -> Result<Flow, SessionError> {
     // A macro may supply the header (`` `cond' { ``), but straight from a do-file no loop without
     // an `if exp` before it.
-    if let Cow::Owned(expanded) = &expanded
+    if expanded.contains('{')
         && let at = guarded(expanded, false)
         && (in_stored_code(session, ctx) || !at.loops() || at.ifs > 0 && !at.repeats())
-        && let Some(flow) =
-            exec_brace_line(session, ctx, stream, line_number, line, expanded.trim())
+        && let Some(flow) = exec_brace_line(
+            session,
+            ctx,
+            stream,
+            line_number,
+            raw.trim(),
+            expanded.trim(),
+        )
     {
         return flow;
     }
-    execute_expanded(session, ctx, line_number, &expanded)
+    execute_expanded(session, ctx, line_number, expanded)
 }
 
 /// Run the block that `line` opens in `stream` or, below version 8, holds; `written` is that line
@@ -787,7 +1219,7 @@ fn exec_line_block(
         let (legacy, stored) = (legacy.is_some(), legacy.unwrap_or(true));
         let known = if legacy { None } else { stream.take_loop() };
         let items = match known {
-            Some(items) => Some(items),
+            Some(known) => Some(known),
             None => {
                 let read = collect_body(&mut &*stream, loops, legacy, stored);
                 let (lines, unsure) = read.map_err(|err| match err.rc() {
@@ -797,31 +1229,41 @@ fn exec_line_block(
                 let sure = legacy || !unsure;
                 sure.then(|| compile_block(&lines, stored, legacy))
                     .transpose()?
+                    .map(|items| (RefCell::default(), items))
             }
         };
-        if let Some(items) = items {
+        if let Some((plan, items)) = items {
             let end = stream.stored_line().filter(|_| !legacy);
             let body = Body::Items {
                 items: &items,
                 entered: Cell::new(false),
             };
-            let flow = exec_block_passes(session, ctx, header, &RefCell::default(), &body);
+            let flow = exec_block_passes(session, ctx, header, &plan, &body);
             if !entered(&body) && matches!(flow, Ok(Flow::Normal) | Err(_)) {
                 // The header failed and opened nothing.
                 stream.go_to(start);
             }
-            stream.keep_loop(start, end, items);
+            stream.keep_loop(start, end, plan, items);
             return flow;
         }
         stream.go_to(start);
     }
-    let start = start.as_ref();
+    let is_known = stream.knows_loop();
+    if start.is_some() {
+        stream.know_lines();
+    }
+    let start = start.map(|_| stream.clone());
     let body = Body::Lines {
         stream,
-        start,
+        start: start.as_ref(),
         text,
     };
-    exec_block_passes(session, ctx, header, &RefCell::default(), &body)
+    let flow = exec_block_passes(session, ctx, header, &RefCell::default(), &body);
+    drop(start);
+    if !is_known {
+        stream.keep_lines();
+    }
+    flow
 }
 
 /// Run a loop straight from a do-file. Black-box Stata 19.5 reads the whole loop, up to the line
@@ -876,6 +1318,7 @@ fn exec_do_file_loop(
             let header = (header, true, false);
             exec_line_block(session, ctx, &lines, header, first, Some(true))?
         } else {
+            lines.know_lines();
             let body = Body::Lines {
                 stream: &lines,
                 start: Some(&lines.clone()),
@@ -1147,7 +1590,7 @@ fn settle<'a>(session: &StataSession, line: &'a str) -> Option<Cow<'a, str>> {
 /// prefix words or another block header. Black-box Stata 19.5 runs `if exp forvalues i = 1/3 {`,
 /// `if exp capture foreach x in a b {`, `if exp if exp {` and `if exp frame name {` as that block
 /// under the condition; an `else` there is an error or skips it ([`exec_if_block`]).
-fn opens_if_block(text: &str) -> bool {
+pub(super) fn opens_if_block(text: &str) -> bool {
     is_valid_header_prefix(&text[condition_extent(text, false).0.len()..], true)
 }
 
@@ -1292,12 +1735,15 @@ fn compile_block_items(
     Ok(out)
 }
 
-/// Drop what `items` remember of the data and the settings of a run.
+/// Drop what `items` remember of the data and the settings of a run, and its long texts.
 fn forget_plans(items: &mut [BlockItem]) {
     for item in items {
         match item {
             BlockItem::Statement { cache, .. } => cache.get_mut().forget(),
-            BlockItem::Block { body, .. } => forget_plans(body),
+            BlockItem::Block { plan, body, .. } => {
+                plan.get_mut().forget();
+                forget_plans(body);
+            }
             _ => {}
         }
     }
@@ -1338,7 +1784,7 @@ fn run_items(
                 session.check_cancelled()?;
                 let result = if let Ok(mut slot) = cache.try_borrow_mut()
                     && let Some(result) =
-                        try_exec_cached(session, ctx, *line_number, text, &mut slot)
+                        try_exec_cached(session, ctx, *line_number, text, &mut slot, None)
                 {
                     result
                 } else {
@@ -1597,30 +2043,36 @@ fn exec_block_passes(
     repeat_block(session, ctx, &prefixes, body, |session, again| {
         let tested = plan.borrow_mut().test(rest, only_while, session);
         match tested {
-            Some(tested) => exec_tested_block(session, ctx, tested?, body, again),
+            Some(tested) => exec_tested_block(session, ctx, tested?, rest, body, again),
             None => exec_block_kind(session, ctx, rest, body, again),
         }
     })
 }
 
-/// [`exec_block_kind`] behind a header that was read before and says `header`.
+/// [`exec_block_kind`] behind a `header` that was read before, which says `tested`.
 fn exec_tested_block(
     session: &mut StataSession,
     ctx: ExecCtx<'_>,
-    header: Header,
+    tested: Header,
+    header: &str,
     body: &Body<'_>,
     again: &Cell<bool>,
 ) -> Result<Flow, SessionError> {
-    match header {
+    match tested {
         Header::Else => exec_expanded_block(session, ctx, "else", "", body, again),
         Header::Passed => body.skip("if", in_stored_code(session, ctx)),
-        Header::If(true) => run_branch(session, |session| {
-            body.enter();
-            body.run(session, ctx)
-        }),
-        Header::If(false) => {
-            session.set_else_skip(false);
-            body.skip("", in_stored_code(session, ctx))
+        Header::If { holds, behind } => {
+            let behind = &header[header.len() - behind..];
+            if !holds {
+                session.set_else_skip(false);
+                return body.skip(behind, in_stored_code(session, ctx));
+            }
+            run_branch(session, |session| {
+                with_block_prefixes(session, ctx, &peel_prefixes(behind).0, body, |session| {
+                    body.enter();
+                    body.run(session, ctx)
+                })
+            })
         }
         Header::While(holds) => run_while_pass(session, ctx, holds, body, again),
     }
@@ -2452,6 +2904,7 @@ fn run_while_pass(
         session.set_else_skip(false);
         return body.skip("", true);
     }
+    body.count_pass();
     body.enter();
     again.set(true);
     let flow = run_branch(session, |session| body.run(session, loop_ctx(ctx)))?;
@@ -2645,6 +3098,66 @@ fn is_storage_type(word: &str) -> bool {
         || width.is_some_and(|w: u32| (1..=2045).contains(&w))
 }
 
+/// Stands for a term with time-series operators in the text of a list.
+const TIME_SERIES_TERM: &str = "\u{1}";
+
+/// The term with time-series operators at the start of `text`, as in `L(1/2).x`, `L.D.x`,
+/// `D.(x y)` or `D(x y)`, and its length. The last one gets its dot.
+fn time_series_term(text: &str) -> Option<(usize, String)> {
+    let is_operator = |c: char| "LlFfDdSs".contains(c);
+    if !text.starts_with(is_operator) {
+        return None;
+    }
+    let mut at = 0;
+    loop {
+        let rest = &text[at..];
+        let is_other = |c: char| !(c.is_ascii_digit() || is_operator(c));
+        let word = rest.find(is_other).unwrap_or(rest.len());
+        let behind = &rest[word..];
+        if let Some(inside) = behind.strip_prefix('(') {
+            let names = at + word;
+            at = names + behind.find(')')? + 1;
+            let is_number = |c: char| c.is_ascii_digit() || c == '-';
+            let is_list = inside.trim_start().starts_with(is_number);
+            if is_list && text[at..].starts_with(is_operator) {
+                continue;
+            }
+            if !is_list || !text[at..].starts_with('.') {
+                let dot = if word > 0 && !is_list { "." } else { "" };
+                return Some((at, format!("{}{dot}{}", &text[..names], &text[names..at])));
+            }
+            at += 1;
+        } else if word > 0 && behind.starts_with('.') {
+            at += word + 1;
+        } else {
+            let is_end = |c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '=' | '[');
+            let name = rest.find(is_end).unwrap_or(rest.len());
+            return (at > 0 && name > 0).then(|| (at + name, text[..at + name].to_string()));
+        }
+    }
+}
+
+/// Takes the terms with time-series operators out of a list.
+fn take_time_series_terms(list: &str) -> Result<(String, Vec<String>), SessionError> {
+    let (mut text, mut terms) = (String::new(), Vec::new());
+    let mut rest = list;
+    while let Some(c) = rest.chars().next() {
+        let starts_word = text.is_empty() || text.ends_with([' ', '\t', '(', ')']);
+        if let Some((end, term)) = time_series_term(rest).filter(|_| starts_word) {
+            if rest[end..].starts_with(|c: char| !(c.is_whitespace() || "),=[".contains(c))) {
+                return Err(invalid_name(rest));
+            }
+            terms.push(term);
+            text.push_str(TIME_SERIES_TERM);
+            rest = &rest[end..];
+        } else {
+            text.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    Ok((text, terms))
+}
+
 /// The elements of `foreach ... of varlist`, repeated names included (`a b a` runs three times).
 ///
 /// Black-box Stata 19.5: blanks around the dash of a range do not matter (`a1 - a3`, `a1 -a3`);
@@ -2674,11 +3187,12 @@ fn resolve_foreach_varlist(
         Err(match operator {
             _ if name.contains('#') => SessionError::runtime(101, "factor variables not allowed"),
             Some(b'i' | b'o' | b'b') => SessionError::runtime(101, "factor variables not allowed"),
-            Some(b'l' | b'f' | b'd' | b's') => not_found(name),
             _ => invalid_name(name),
         })
     };
-    let spaced = space_out(spec, &['-', '(', ')', ',', '=', '[']);
+    let (spec, terms) = take_time_series_terms(spec)?;
+    let mut terms = terms.into_iter();
+    let spaced = space_out(&spec, &['-', '(', ')', ',', '=', '[']);
     let mut words = spaced.split_whitespace().peekable();
     if words.peek().is_none() {
         return Err(SessionError::runtime(100, "varlist required"));
@@ -2691,7 +3205,22 @@ fn resolve_foreach_varlist(
         if is_storage_type(word) {
             return Err(SessionError::runtime(101, format!("{word} not allowed")));
         }
-        if word == "_all" || word.contains(['*', '?', '~']) {
+        if word == TIME_SERIES_TERM {
+            let term = terms.next().unwrap_or_default();
+            if words.peek() == Some(&"-") || term.contains('#') {
+                return Err(invalid_name(&term));
+            }
+            let names = crate::estimation::fvcmd::unabbreviated_terms(session, &term, false)?;
+            let is_string = |name: &String| {
+                let variable = name.rsplit_once('.').map_or(name.as_str(), |(_, v)| v);
+                let variable = dataset.variable(variable);
+                variable.is_some_and(|v| v.storage_type().is_string())
+            };
+            if names.iter().any(is_string) {
+                return Err(SessionError::runtime(109, "string variables not allowed"));
+            }
+            out.extend(names);
+        } else if word == "_all" || word.contains(['*', '?', '~']) {
             let abbreviation = word.contains('~');
             if abbreviation && word.contains(['*', '?']) {
                 return Err(invalid_name(word));
@@ -3594,11 +4123,12 @@ pub(crate) fn exec_nested_script(
 }
 
 /// `args name1 [name2 ...]`: copy positional arguments `` `1' ``, `` `2' ``, ... into names.
-/// Black-box Stata 19.5: numeric macro names such as `args 0` are valid local macro names.
+/// Black-box Stata 19.5: numeric macro names such as `args 0` are valid local macro names, and
+/// without a name nothing happens.
 pub(crate) fn exec_args(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
     let names: Vec<&str> = rest.split_whitespace().collect();
     if names.is_empty() {
-        return Err(SessionError::syntax("args requires at least one name"));
+        return Ok(());
     }
     for name in &names {
         let is_digit_macro = !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
@@ -3792,4 +4322,35 @@ pub(crate) fn exec_legacy_for(
         }
     }
     Ok(Flow::Normal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lines that no plan fits must not be tried again on every call, and a program that has no other
+    /// lines must not take anything along.
+    #[test]
+    fn a_program_with_nothing_to_remember_goes_on_without() {
+        for (lines, is_nothing) in [
+            ("", true),
+            ("* text\nargs n", true),
+            ("args n\nforvalues j = 1/`n' {\nlocal y = `j'\n}", true),
+            ("args n\ndisplay `n'", false),
+            ("args n\nlocal y = `n'", false),
+            ("args n\nif `n' > 1 {\nargs n\n}", false),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let mut session = StataSession::new(folder.path());
+            let script = format!(
+                "program p\n{lines}\nend\nforvalues i = 1/{} {{\np 2\n}}\n",
+                CALLS_TO_LEARN + 4
+            );
+            session.run_script(&script).unwrap();
+            let program = session.stored_program("p").unwrap();
+            let calls = program.calls.load(Ordering::Relaxed);
+            assert_eq!(calls == NOTHING_KNOWN, is_nothing, "{lines}: {calls}");
+            assert_eq!(program.own.lock().unwrap().is_none(), is_nothing, "{lines}");
+        }
+    }
 }

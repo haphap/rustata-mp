@@ -2550,10 +2550,18 @@ fn filter_by_selectvar(obs: ObsSelection, column: &ColumnData) -> ObsSelection {
             let slice = $slice;
             match obs {
                 ObsSelection::Range { first, len } => {
+                    const BLOCK: usize = 64;
                     let mut out = Vec::new();
-                    for (offset, cell) in slice[first..first + len].iter().enumerate() {
-                        if cell.raw() != $zero {
-                            out.push(first + offset);
+                    let blocks = slice[first..first + len].chunks(BLOCK);
+                    for (start, block) in (first..).step_by(BLOCK).zip(blocks) {
+                        // The rows of one group are few: blocks without any go at once.
+                        if !(block.iter()).fold(false, |any, cell| any | (cell.raw() != $zero)) {
+                            continue;
+                        }
+                        for (offset, cell) in block.iter().enumerate() {
+                            if cell.raw() != $zero {
+                                out.push(start + offset);
+                            }
                         }
                     }
                     ObsSelection::List(out)
@@ -3224,7 +3232,9 @@ fn gather_real(
     let spare = &mut data.spare_capacity_mut()[..total_len];
 
     #[cfg(not(target_arch = "wasm32"))]
-    let ran_parallel = if threads > 1 && n_rows >= 2 && total_len >= PARALLEL_BRIDGE_CELL_THRESHOLD
+    let ran_parallel = if threads > 1
+        && n_rows >= 2
+        && crate::parallel::is_worth_threads(total_len, PARALLEL_BRIDGE_CELL_THRESHOLD)
     {
         let target_chunks = threads.saturating_mul(4).max(1);
         let min_rows_per_chunk = 4_096usize.div_ceil(n_cols).max(1);
@@ -3346,8 +3356,10 @@ fn scatter_real_range<P: Send + Sync>(
     #[cfg(not(target_arch = "wasm32"))]
     let ran_parallel = if threads > 1
         && len >= 4_096
-        && len.saturating_mul(n_cols) >= PARALLEL_BRIDGE_CELL_THRESHOLD
-    {
+        && crate::parallel::is_worth_threads(
+            len.saturating_mul(n_cols),
+            PARALLEL_BRIDGE_CELL_THRESHOLD,
+        ) {
         let chunk_rows = len
             .div_ceil(threads.saturating_mul(4).max(1))
             .max(4_096)
@@ -3814,8 +3826,11 @@ fn write_real_block(
             }
             if active.len() >= 2 && len.saturating_mul(n_cols) >= 16_384 {
                 #[cfg(not(target_arch = "wasm32"))]
-                let use_parallel_tiles =
-                    threads > 1 && len.saturating_mul(n_cols) >= PARALLEL_BRIDGE_CELL_THRESHOLD;
+                let use_parallel_tiles = threads > 1
+                    && crate::parallel::is_worth_threads(
+                        len.saturating_mul(n_cols),
+                        PARALLEL_BRIDGE_CELL_THRESHOLD,
+                    );
                 #[cfg(target_arch = "wasm32")]
                 let use_parallel_tiles = false;
 
@@ -5338,6 +5353,10 @@ impl MataHost for StataSession {
         Self::write_smcl(self, text, as_is);
     }
 
+    fn display_line_size(&mut self) -> MataResult<Option<usize>> {
+        Ok(self.output_enabled().then(|| self.linesize()))
+    }
+
     fn record_mata_fn_trace(&mut self, name: &str, source_sha256: &str) {
         Self::record_mata_fn_trace(self, name, source_sha256);
     }
@@ -5805,6 +5824,10 @@ impl MataHost for StataSession {
 
     fn fs_uses_virtual(&self) -> bool {
         self.is_virtual_fs()
+    }
+
+    fn write_waiting_text(&self) {
+        crate::session::write_file::write_waiting(None);
     }
 
     fn fs_is_file(&self, path: &Path) -> bool {

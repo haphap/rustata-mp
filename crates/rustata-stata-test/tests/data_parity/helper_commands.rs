@@ -4,7 +4,7 @@
 use rustata_stata_test::{DiffCase, GoldenStore, run_case_from_env};
 
 /// Compares what the case prints and the data that it leaves.
-fn check(name: &str, script: &str) {
+pub fn check(name: &str, script: &str) {
     let case = DiffCase::new(name, format!("clear all\n{script}\n* @OBSERVE\n"));
     let case = case.compare_dataset(true).compare_stdout(true);
     run_case_from_env(&case, &GoldenStore::workspace_default())
@@ -144,6 +144,53 @@ capture infix using lines, clear
 }
 
 #[test]
+fn infix_dictionary_comments() {
+    let script = r#"
+program try
+    args line
+    quietly file open d using c.dct, write text replace
+    file write d "infix dictionary using two.raw {" _n `"`line'"' _n "}" _n
+    file close d
+    show infix using c, clear
+end
+local lines `""2 lines * a" "2 lines 1: * a" "id 1 * a" "id 1 - 2 * a" "id 1-2 * a" "id 1 / * a" "2 firstlineoffile * a" "2 first * a" "lines * a" "id 1 /b * a" "id 1- * a" "id * a" "str * a" "2: * a" "* a" "id 1 2: * a""'
+foreach line of local lines {
+    try "`line'"
+}
+"#;
+    check(
+        "infix_dictionary_comments",
+        &format!("{TEXT_FILES}{script}"),
+    );
+}
+
+#[test]
+fn infix_dictionary_comments_depend_on_earlier_lines() {
+    let script = r#"
+program try
+    args first second
+    quietly file open d using c.dct, write text replace
+    file write d "infix dictionary using two.raw {" _n `"`first'"' _n `"`second'"' _n "3 x 3-4" _n "}" _n
+    file close d
+    show infix using c, clear
+end
+try "id 1-2 first * a"
+try "id 1 lines * a" "3"
+try "id 1-2 2 lines * a" "/"
+try "2 lines 1 first * a" "/"
+try "2" "lines * a"
+try "id" "1 first * a"
+try "id" "* a"
+try "id 1" "* a"
+try "id 1-2 x" "3-4 lines * a"
+"#;
+    check(
+        "infix_dictionary_comments_depend_on_earlier_lines",
+        &format!("{TEXT_FILES}{script}"),
+    );
+}
+
+#[test]
 fn marg_save_writes_the_last_margins() {
     check(
         "marg_save_writes_the_last_margins",
@@ -256,6 +303,197 @@ foreach call of local calls {
 }
 capture _mkvec two, update from(1 2 3 4, copy)
 display _rc " " two[1, 1] " " colsof(__mkvec)
+"#,
+    );
+}
+
+#[test]
+fn mkvec_reads_marks_and_short_names() {
+    check(
+        "mkvec_reads_marks_and_short_names",
+        r#"
+program show
+    args from columns
+    capture matrix drop V
+    capture _mkvec V, from(`from') colnames(`columns')
+    display "`from' in `columns' -> " _rc _continue
+    capture confirm matrix V
+    if !_rc {
+        forvalues j = 1/`=colsof(V)' {
+            display " " V[1, `j'] _continue
+        }
+    }
+    display
+end
+local names `""L.o.x=5" "O.x=5" "OL.x=5" "1b.g=5" "1o.g=5" "1.g=5" "0B.g#CO.x=5" "0b.g#c.x=5" "0.g#co.x=5" "0.g#c.x=5" "1b.g#1b.h=5" "1.g#1b.h=5" "0b.g=1 0.g=2" "1b.g=1 2b.g=3" "L.x=2 L.o.x=1" "x=5""'
+local lists `""a:L.x b:oL.x" "a:x b:o.x" "a:1.g b:1b.gg" "a:1.gg b:1b.g" "a:1.g b:1b.g" "a:0.g a:0.g#c.x b:0b.g#co.x" "a:0b.gg a:0.gg#c.x" "a:1.gg#1.hh b:1b.gg#1b.hh" "a:1b.gg#1b.hh" "a:0.g" "a:xlong a:z" "a:xa b:xb""'
+foreach list of local lists {
+    foreach name of local names {
+        show "`name'" "`list'"
+    }
+}
+foreach name in "e:=5" ":x=5" "/=5" "e:x:=5" "1.=5" ".=5" "x#=5" "1.g#c.=5" {
+    show "`name'" "e:x e:z"
+}
+foreach version in 15 16 {
+    version `version': show "x=5" "a:xlong a:z"
+}
+set varabbrev off
+show "x=5" "a:xlong a:z"
+set varabbrev on
+"#,
+    );
+}
+
+/// A comment ends the specification before it.
+#[test]
+fn infix_dictionary_comments_end_specifications() {
+    let script = r#"
+program try
+    quietly file open d using c.dct, write text replace
+    file write d "infix dictionary using two.raw {" _n
+    while `"`1'"' != "" {
+        file write d `"`1'"' _n
+        macro shift
+    }
+    file write d "}" _n
+    file close d
+    show infix using c, clear
+end
+try "2 * a" "lines" "id 1-2"
+try "id 1 * a" "-2"
+try "id 1" "-2"
+try "id 1 * a - b" "x 3"
+try "id 1 * a" "* b" "-2"
+try "1 * a" ": id 1"
+try "3 * a" "firstlineoffile" "id 1"
+try "/ * a" "id 1"
+try "1: * a" "id 1"
+"#;
+    check(
+        "infix_dictionary_comments_end_specifications",
+        &format!("{TEXT_FILES}{script}"),
+    );
+}
+
+#[test]
+fn mkvec_checks_names() {
+    check(
+        "mkvec_checks_names",
+        r###"
+foreach name in "c.x#=5" "#c.x=5" "1.g##2.h=5" "1.g#.h=5" "x##c.x=5" "i.g=5" "i.g#c.x=5" "##=5" "x#=5" "a.=5" ".a=5" "1.=5" "/a:=5" "e:=5" "e:x::=5" "e:x:y=5" "e:c.x#=5" {
+    foreach columns in "" "colnames(e:x e:1.g#2.h a:_cons)" {
+        capture matrix drop V
+        capture _mkvec V, from(`name') `columns'
+        local rc = _rc
+        capture confirm matrix V
+        if _rc {
+            display "`name' `columns' -> `rc'"
+        }
+        else {
+            display "`name' `columns' -> `rc' `: colfullnames V' " V[1, 1]
+        }
+    }
+}
+"###,
+    );
+}
+
+#[test]
+fn vce_parse_options_have_long_names() {
+    check(
+        "vce_parse_options_have_long_names",
+        r#"
+program try
+    capture _vce_parse, `0'
+    display "`0' -> " _rc " `r(vceopt)' `r(cluster)'"
+end
+quietly set obs 10
+generate id = mod(_n, 3)
+generate x = 1
+foreach option in op opt optl optlist optlists {
+    try `option'(Robust OIM) : , vce(robust)
+}
+foreach option in argop argopt argoptl argoptlist argoptlists {
+    try `option'(CLuster) : , vce(cluster id)
+}
+try optlist(Robust OIM) argoptlist(CLuster) pwallowed(oim) old : [pw=id], cluster(id)
+try optlist(OIM) opt(Robust) : , vce(oim)
+foreach typed in "cluster()" "robust cluster()" "vce(cluster id) cluster()" "vce(oim) cluster()" "cluster() cluster(id)" "cluster(id x)" "vce( )" {
+    try opt(Robust OIM) argopt(CLuster) old : , `typed'
+    try opt(Robust OIM) argopt(CLuster) old : [pw=x], `typed'
+}
+"#,
+    );
+}
+
+#[test]
+fn temporary_names_may_start_with_a_digit() {
+    check(
+        "temporary_names_may_start_with_a_digit",
+        r#"
+program try
+    capture `0'
+    local rc = _rc
+    display "`0' -> `rc' " (`"`1'"' != "") (`"`2'"' != "") (`"`01'"' != "") (`"`1a'"' != "")
+end
+foreach command in tempvar tempname tempfile {
+    foreach names in "1" "2 1" "x 01" "1a" "x-1" "1.5" "1é" "1234567890123456789012345678901" "12345678901234567890123456789012" {
+        try `command' `names'
+    }
+}
+program steps
+    args
+    tempvar 1 2
+    generate `1' = 5
+    generate `2' = `1' + 1
+    summarize `2'
+end
+quietly set obs 3
+steps
+"#,
+    );
+}
+
+/// Operators in the list of a loop, and numbers in the form of `%21x`.
+#[test]
+fn loops_take_time_series_operators() {
+    check(
+        "loops_take_time_series_operators",
+        r#"
+program loop
+    global seen
+    foreach v of varlist `0' {
+        global seen $seen <`v'>
+    }
+end
+program number
+    syntax [, small(real 1.0x-1a) count(integer 3)]
+    global seen `small' `count'
+end
+quietly set obs 12
+generate id = ceil(_n / 4)
+generate time = mod(_n - 1, 4) + 1
+generate y = _n
+generate x = _n
+generate x2 = _n
+generate long1 = _n
+generate str1 s = "a"
+capture loop L.y
+display _rc
+quietly xtset id time
+program lists
+    foreach list in "L.y x" "L.y L.y x x" "L(1/2).(y x) x" "l1.y l(1 2).x (F.y)" "L.long D.lo~1" "y-x L.x2" "DL.y L.D.(x y) S2.y" "_all L.y" "L.nosuch" "L.x*" "L.y-x2" "L.y - x2" "L.y if x" "L.y, x" "L.y i.id" "L.y#x" "Ly.x" "L.s" "L.y byte" "L._all" "d(x) L(y x2)" "dd(L.y)" "d(x)L.y" "L.y(x)" "F1(y)" "L.D(1/2).y" "D.L(1/2).(y x)" "L(1/2)D.y" "L(1/2)D(1/2).y" "L(1/2).D(1/2).y" "L(1/2)" "L(-1/2).y" "L(-1).y" "F(-1/1).y" "L(-2/-1).(x y)" "L( 1/2).y" "D( 1/2)L.y" "L.(D._all)" "d(L._all)" "D(x y._all)" {
+        capture loop `list'
+        display "`list' -> $seen " _rc
+    }
+end
+lists
+foreach options in "" "small(1.8X+3)" "small(-1.0x-01a) count(1.0x+1)" "small(1.gx+1)" "small(1.0x)" "count(1.8x+0)" {
+    capture number, `options'
+    display "`options' -> $seen " _rc
+}
+clear
 "#,
     );
 }

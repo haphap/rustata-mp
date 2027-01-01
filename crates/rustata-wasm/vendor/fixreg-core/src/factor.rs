@@ -76,6 +76,15 @@ fn factorize_num(x: &[f64], pool: &Pool) -> Result<Codes, RfError> {
     sort_encode(&keys, pool)
 }
 
+/// Whether `v` is an integer less than 9e15 in size, without the function call that `trunc` is on a
+/// processor of 2003. The sum with 2^52 has no bits for a fraction, and larger numbers have none.
+#[inline(always)]
+fn is_integer(v: f64) -> bool {
+    const NO_FRACTION: f64 = (1_u64 << 52) as f64;
+    let v = v.abs();
+    (((v + NO_FRACTION) - NO_FRACTION == v) | (v >= NO_FRACTION)) & (v < 9.0e15)
+}
+
 /// Range, NaN and integrality of `x`. Four independent branch-free lanes, so the loop
 /// vectorizes; NaN fails every comparison (it is not an integer), so it is only searched for
 /// when some value is not an integer.
@@ -88,13 +97,13 @@ fn scan(x: &[f64]) -> Scan {
             let v = q[k];
             min[k] = if v < min[k] { v } else { min[k] };
             max[k] = if v > max[k] { v } else { max[k] };
-            bad[k] |= u64::from(!((v == v.trunc()) & (v.abs() < 9.0e15)));
+            bad[k] |= u64::from(!is_integer(v));
         }
     }
     for &v in rest {
         min[0] = if v < min[0] { v } else { min[0] };
         max[0] = if v > max[0] { v } else { max[0] };
-        bad[0] |= u64::from(!((v == v.trunc()) & (v.abs() < 9.0e15)));
+        bad[0] |= u64::from(!is_integer(v));
     }
     let int = bad.iter().all(|b| *b == 0);
     Scan {
@@ -130,21 +139,24 @@ fn ranks(present: &[AtomicBool]) -> Result<(Vec<u32>, u32), RfError> {
 fn direct_table_num(x: &[f64], lo: f64, range: usize, pool: &Pool) -> Result<Codes, RfError> {
     let single = pool.threads() == 1;
     let present: Vec<AtomicBool> = (0..range).map(|_| AtomicBool::new(false)).collect();
-    pool.install(|| {
-        x.par_chunks(CHUNK).for_each(|xs| xs.iter().for_each(|&v| mark(&present[(v - lo) as i64 as usize], single)))
-    });
-    let (map, n) = ranks(&present)?;
-    drop(present);
     let mut codes = alloc_uninit::<u32>(x.len())?;
     pool.install(|| {
         codes.par_chunks_mut(CHUNK).zip(x.par_chunks(CHUNK)).for_each(|(cs, xs)| {
             for (c, &v) in cs.iter_mut().zip(xs) {
-                c.write(map[(v - lo) as i64 as usize]);
+                let slot = (v - lo) as i64 as usize;
+                mark(&present[slot], single);
+                c.write(slot as u32);
             }
         })
     });
     // SAFETY: every chunk wrote each of its elements.
-    Ok(Codes { codes: unsafe { assume_init(codes) }, n })
+    let mut codes = unsafe { assume_init(codes) };
+    let (map, n) = ranks(&present)?;
+    // Without gaps, the places in the table are the codes.
+    if n as usize != range {
+        pool.install(|| codes.par_chunks_mut(CHUNK).for_each(|cs| cs.iter_mut().for_each(|c| *c = map[*c as usize])));
+    }
+    Ok(Codes { codes, n })
 }
 
 /// Codes of ascending values (data sorted by this factor): the runs of equal values numbered in
@@ -351,7 +363,9 @@ mod tests {
             let small: Vec<f64> = (0..50_000).map(|_| (s.next_u64() % 97) as f64 - 40.0).collect();
             let wide: Vec<f64> = (0..50_000).map(|_| (s.next_u64() % 1000) as f64 * 1e9).collect();
             let frac: Vec<f64> = (0..50_000).map(|_| (s.next_u64() % 300) as f64 * 0.25 - 7.0).collect();
-            for x in [&small, &wide, &frac] {
+            let without_gaps: Vec<f64> = (0..50_000).map(|_| (s.next_u64() % 97) as f64 - 40.0).collect();
+            let with_gaps: Vec<f64> = without_gaps.iter().map(|v| v * 3.0 + f64::from(*v > 9.0)).collect();
+            for x in [&small, &wide, &frac, &without_gaps, &with_gaps] {
                 let got = factorize(&FactorValues::Num(x), pool).unwrap();
                 let want = simple(&x.iter().map(|&v| f64_key(v)).collect::<Vec<_>>());
                 assert_eq!(got, want);
@@ -380,6 +394,20 @@ mod tests {
             assert_eq!(s, Codes { codes: want, n: levels.len() as u32 });
         })
         .unwrap();
+    }
+
+    #[test]
+    fn integers_are_told_from_fractions_of_any_size() {
+        let mut s = crate::rng::SplitMix64::new(9);
+        let edges = [0.0, 0.5, 1.0, 4_503_599_627_370_495.5, 4_503_599_627_370_496.0, 4_503_599_627_370_497.0, 9.0e15, f64::MIN_POSITIVE, 5e-324, f64::MAX, f64::INFINITY, f64::NAN];
+        let around = |v: f64| [v, v.next_up(), v.next_down()];
+        let any = (0..200_000).map(|_| f64::from_bits(s.next_u64())).collect::<Vec<_>>();
+        let sizes = any.iter().map(|v| v.abs() % 1e16).chain(any.iter().map(|v| (v % 1e6).round()));
+        for v in edges.into_iter().flat_map(around).chain(any.iter().copied()).chain(sizes) {
+            for v in [v, -v] {
+                assert_eq!(is_integer(v), v == v.trunc() && v.abs() < 9.0e15, "{v:?}");
+            }
+        }
     }
 
     #[test]

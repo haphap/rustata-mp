@@ -28,7 +28,8 @@ use std::collections::BTreeMap;
 use crate::commands::{parse_options, split_options};
 use crate::dataset::{ColumnData, StataNum};
 use crate::estimation::bootstrap::post_table_r;
-use crate::estimation::factor::{FittedDesignSpec, UnseenLevelPolicy};
+use crate::estimation::factor::{DesignRows, FittedDesignSpec};
+use crate::estimation::group_numbers::number_rows;
 use crate::estimation::heavy_math::{digamma_diff, inv_mills, ln_norm_interval};
 use crate::estimation::result::{
     DEFAULT_CONFIDENCE_LEVEL, DisplayOptions, EstimationResult, PredictionLink, is_level_option,
@@ -334,24 +335,24 @@ fn compute_svy_bread(
     }
     let mut h_act = vec![0.0; p * p];
     let n_rows = active_sample.len();
+    let mut design_rows = est.design.rows(session.dataset());
+    let offset = Offset::of(session, est);
     match meta {
         ScoreMeta::SvyRegress | ScoreMeta::Logit | ScoreMeta::Probit | ScoreMeta::Poisson => {
             for (row, &in_sub) in active_sample.iter().enumerate().take(n_rows) {
                 if !in_sub || ws[row] == 0.0 {
                     continue;
                 }
-                let Some(mut x_all) =
-                    est.design
-                        .evaluate_row(session.dataset(), row, UnseenLevelPolicy::Zero)?
-                else {
+                let Some(x_all) = design_rows.get(row)? else {
                     continue;
                 };
+                let mut x_all = x_all.to_vec();
                 for (c, xj) in est.design.columns.iter().zip(x_all.iter_mut()) {
                     if c.is_omitted {
                         *xj = 0.0;
                     }
                 }
-                let Some(off) = eval_model_offset(session, est, row) else {
+                let Some(off) = offset.at(row) else {
                     continue;
                 };
                 let eta: f64 = x_all.iter().zip(&est.b).map(|(a, b)| a * b).sum::<f64>() + off;
@@ -405,18 +406,16 @@ fn compute_svy_bread(
                 let Some(cat_idx) = cats.iter().position(|&c| (c - y).abs() <= 1e-12) else {
                     continue;
                 };
-                let Some(mut x_all) =
-                    est.design
-                        .evaluate_row(session.dataset(), row, UnseenLevelPolicy::Zero)?
-                else {
+                let Some(x_all) = design_rows.get(row)? else {
                     continue;
                 };
+                let mut x_all = x_all.to_vec();
                 for (c, xj) in est.design.columns.iter().zip(x_all.iter_mut()) {
                     if c.is_omitted {
                         *xj = 0.0;
                     }
                 }
-                let Some(off) = eval_model_offset(session, est, row) else {
+                let Some(off) = offset.at(row) else {
                     continue;
                 };
                 let eta: f64 = (0..*kx).map(|j| x_all[j] * est.b[j]).sum::<f64>() + off;
@@ -537,12 +536,10 @@ fn compute_svy_bread(
                 if !in_sub || ws[row] == 0.0 {
                     continue;
                 }
-                let Some(mut x_all) =
-                    est.design
-                        .evaluate_row(session.dataset(), row, UnseenLevelPolicy::Zero)?
-                else {
+                let Some(x_all) = design_rows.get(row)? else {
                     continue;
                 };
+                let mut x_all = x_all.to_vec();
                 for (c, xj) in est.design.columns.iter().zip(x_all.iter_mut()) {
                     if c.is_omitted {
                         *xj = 0.0;
@@ -630,10 +627,7 @@ fn compute_svy_bread(
                 if !in_sub || ws[row] == 0.0 {
                     continue;
                 }
-                if let Some(x_all) =
-                    est.design
-                        .evaluate_row(session.dataset(), row, UnseenLevelPolicy::Zero)?
-                {
+                if let Some(x_all) = design_rows.get(row)? {
                     n_act_rows += 1;
                     for j in 0..n_design.min(x_all.len()) {
                         if x_all[j].is_finite() {
@@ -642,13 +636,14 @@ fn compute_svy_bread(
                     }
                 }
             }
-            let eval_grad = |b_try: &[f64]| -> Result<Vec<f64>, SessionError> {
+            let mut scores = RowScores::of(session, est, meta);
+            let mut eval_grad = |b_try: &[f64]| -> Result<Vec<f64>, SessionError> {
                 let mut g = vec![0.0; k];
                 for (row, &in_sub) in active_sample.iter().enumerate().take(n_rows) {
                     if !in_sub || ws[row] == 0.0 {
                         continue;
                     }
-                    if let Some(sc) = score_row_with_b(session, est, meta, b_try, row)? {
+                    if let Some(sc) = scores.get(row, b_try)? {
                         let w = ws[row];
                         for j in 0..k {
                             g[j] += w * sc[j];
@@ -1188,21 +1183,41 @@ fn numeric_at(session: &StataSession, var: &str, row: usize) -> Option<f64> {
     }
 }
 
-/// Evaluate `e(offset)` (either `<var>` or `ln(<var>)` for `exposure()`) at `row`.
-fn eval_model_offset(session: &StataSession, est: &EstimationResult, row: usize) -> Option<f64> {
-    let raw = est.macros.get("offset").map(String::as_str).unwrap_or("");
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Some(0.0);
+fn number_at(column: &ColumnData, row: usize) -> Option<f64> {
+    match column.get_num(row) {
+        Some(StataNum::Finite(v)) if v.is_finite() => Some(v),
+        _ => None,
     }
-    if let Some(inner) = trimmed
-        .strip_prefix("ln(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let v = numeric_at(session, inner.trim(), row)?;
-        (v > 0.0).then(|| v.ln())
-    } else {
-        numeric_at(session, trimmed, row)
+}
+
+/// `e(offset)`: a variable, or `ln(<var>)` for `exposure()`. A variable that is gone has no numbers.
+enum Offset<'a> {
+    None,
+    Is(Option<&'a ColumnData>),
+    LogOf(Option<&'a ColumnData>),
+}
+
+impl<'a> Offset<'a> {
+    fn of(session: &'a StataSession, est: &EstimationResult) -> Self {
+        let column = |name: &str| session.dataset().variable(name).map(|v| v.data());
+        let text = est.macros.get("offset").map_or("", |text| text.trim());
+        let logged = text.strip_prefix("ln(").and_then(|s| s.strip_suffix(')'));
+        match logged {
+            _ if text.is_empty() => Self::None,
+            Some(inner) => Self::LogOf(column(inner.trim())),
+            None => Self::Is(column(text)),
+        }
+    }
+
+    fn at(&self, row: usize) -> Option<f64> {
+        match self {
+            Self::None => Some(0.0),
+            Self::Is(column) => number_at((*column)?, row),
+            Self::LogOf(column) => {
+                let v = number_at((*column)?, row)?;
+                (v > 0.0).then(|| v.ln())
+            }
+        }
     }
 }
 
@@ -1213,341 +1228,396 @@ fn eval_tobit_bound(session: &StataSession, bound: &TobitBound, row: usize) -> O
     }
 }
 
-/// Per-observation unweighted score row of `block` at dataset row `row` (`None` outside active sample).
-fn score_row(
-    session: &StataSession,
-    block: &ModelBlock,
-    row: usize,
-) -> Result<Option<Vec<f64>>, SessionError> {
-    if !block.active_sample[row] {
-        return Ok(None);
-    }
-    score_row_with_b(session, &block.est, &block.meta, &block.b, row)
+/// The unweighted scores of a model, row by row.
+struct RowScores<'a> {
+    session: &'a StataSession,
+    meta: &'a ScoreMeta,
+    design: DesignRows<'a>,
+    depvar: Option<&'a ColumnData>,
+    offset: Offset<'a>,
+    /// Whether the logarithm of sigma has regressors: `intreg` with `het()`.
+    has_het: bool,
+    scores: Vec<f64>,
 }
 
-/// Evaluate per-observation unweighted score at parameter vector `b_vec`.
-fn score_row_with_b(
-    session: &StataSession,
-    est: &EstimationResult,
-    meta: &ScoreMeta,
-    b_vec: &[f64],
-    row: usize,
-) -> Result<Option<Vec<f64>>, SessionError> {
-    let design = &est.design;
-    let Some(mut x_all) = design.evaluate_row(session.dataset(), row, UnseenLevelPolicy::Zero)?
-    else {
-        return Ok(None);
-    };
-    for (c, xj) in design.columns.iter().zip(x_all.iter_mut()) {
-        if c.is_omitted {
-            *xj = 0.0;
+impl<'a> RowScores<'a> {
+    fn of(session: &'a StataSession, est: &'a EstimationResult, meta: &'a ScoreMeta) -> Self {
+        let data = session.dataset();
+        Self {
+            session,
+            meta,
+            design: est.design.rows(data),
+            depvar: data.variable(&est.depvar).map(|v| v.data()),
+            offset: Offset::of(session, est),
+            has_het: est.macros.contains_key("het"),
+            scores: Vec::new(),
         }
     }
-    let Some(off) = eval_model_offset(session, est, row) else {
-        return Ok(None);
-    };
-    let out = match meta {
-        ScoreMeta::Regress => {
-            let Some(y) = numeric_at(session, &est.depvar, row) else {
-                return Ok(None);
-            };
-            let xb: f64 = x_all.iter().zip(b_vec).map(|(a, b)| a * b).sum::<f64>() + off;
-            let s2 = b_vec[b_vec.len() - 1].exp();
-            let resid = y - xb;
-            let mut v: Vec<f64> = x_all.iter().map(|xi| xi * resid / s2).collect();
-            v.push(-0.5 + resid * resid / (2.0 * s2));
-            v
-        }
-        ScoreMeta::SvyRegress => {
-            let Some(y) = numeric_at(session, &est.depvar, row) else {
-                return Ok(None);
-            };
-            let xb: f64 = x_all.iter().zip(b_vec).map(|(a, b)| a * b).sum::<f64>() + off;
-            let resid = y - xb;
-            x_all.iter().map(|xi| xi * resid).collect()
-        }
-        ScoreMeta::Logit => {
-            let Some(y) = numeric_at(session, &est.depvar, row) else {
-                return Ok(None);
-            };
-            let eta: f64 = x_all.iter().zip(b_vec).map(|(a, b)| a * b).sum::<f64>() + off;
-            let p = 1.0 / (1.0 + (-eta).exp());
-            let yy = if y != 0.0 { 1.0 } else { 0.0 };
-            x_all.iter().map(|xi| (yy - p) * xi).collect()
-        }
-        ScoreMeta::Probit => {
-            let Some(y) = numeric_at(session, &est.depvar, row) else {
-                return Ok(None);
-            };
-            let eta: f64 = x_all.iter().zip(b_vec).map(|(a, b)| a * b).sum::<f64>() + off;
-            let lambda = if y != 0.0 {
-                inv_mills(eta)
-            } else {
-                -inv_mills(-eta)
-            };
-            x_all.iter().map(|xi| lambda * xi).collect()
-        }
-        ScoreMeta::Intreg {
-            dep1,
-            dep2,
-            kx,
-            aw_model,
-        } => {
-            let v1 = numeric_at(session, dep1, row);
-            let v2 = numeric_at(session, dep2, row);
-            if v1.is_none() && v2.is_none() {
-                return Ok(None);
+
+    /// The scores of row `row` for the coefficients `b_vec`, `None` if a number is missing.
+    fn get(&mut self, row: usize, b_vec: &[f64]) -> Result<Option<&[f64]>, SessionError> {
+        Ok(self.find(row, b_vec)?.then_some(&self.scores[..]))
+    }
+
+    fn find(&mut self, row: usize, b_vec: &[f64]) -> Result<bool, SessionError> {
+        let session = self.session;
+        // Omitted columns are zero.
+        let Some(x_all) = self.design.get(row)? else {
+            return Ok(false);
+        };
+        let Some(off) = self.offset.at(row) else {
+            return Ok(false);
+        };
+        let depvar = || number_at(self.depvar?, row);
+        let v = &mut self.scores;
+        v.clear();
+        match self.meta {
+            ScoreMeta::Regress => {
+                let Some(y) = depvar() else {
+                    return Ok(false);
+                };
+                let xb: f64 = x_all.iter().zip(b_vec).map(|(a, b)| a * b).sum::<f64>() + off;
+                let s2 = b_vec[b_vec.len() - 1].exp();
+                let resid = y - xb;
+                v.extend(x_all.iter().map(|xi| xi * resid / s2));
+                v.push(-0.5 + resid * resid / (2.0 * s2));
             }
-            let mu: f64 = (0..*kx).map(|j| x_all[j] * b_vec[j]).sum::<f64>() + off;
-            // Without `het()` the log of sigma is one parameter.
-            let own_z = match est.macros.contains_key("het") {
-                true => &x_all[*kx..],
-                false => &[1.0][..],
-            };
-            let ln_s: f64 = own_z.iter().zip(&b_vec[*kx..]).map(|(z, b)| z * b).sum();
-            let aw_sqrt = aw_model.as_ref().map_or(1.0, |v| v[row].sqrt());
-            let s = ln_s.exp() / aw_sqrt;
-            let inv_s = 1.0 / s;
-            let (d_mu, d_ls) = match (v1, v2) {
-                (Some(l), Some(u)) if (u - l).abs() == 0.0 => {
-                    let z = (l - mu) * inv_s;
-                    (z * inv_s, z * z - 1.0)
+            ScoreMeta::SvyRegress => {
+                let Some(y) = depvar() else {
+                    return Ok(false);
+                };
+                let xb: f64 = x_all.iter().zip(b_vec).map(|(a, b)| a * b).sum::<f64>() + off;
+                let resid = y - xb;
+                v.extend(x_all.iter().map(|xi| xi * resid));
+            }
+            ScoreMeta::Logit => {
+                let Some(y) = depvar() else {
+                    return Ok(false);
+                };
+                let eta: f64 = x_all.iter().zip(b_vec).map(|(a, b)| a * b).sum::<f64>() + off;
+                let p = 1.0 / (1.0 + (-eta).exp());
+                let yy = if y != 0.0 { 1.0 } else { 0.0 };
+                v.extend(x_all.iter().map(|xi| (yy - p) * xi));
+            }
+            ScoreMeta::Probit => {
+                let Some(y) = depvar() else {
+                    return Ok(false);
+                };
+                let eta: f64 = x_all.iter().zip(b_vec).map(|(a, b)| a * b).sum::<f64>() + off;
+                let lambda = if y != 0.0 {
+                    inv_mills(eta)
+                } else {
+                    -inv_mills(-eta)
+                };
+                v.extend(x_all.iter().map(|xi| lambda * xi));
+            }
+            ScoreMeta::Intreg {
+                dep1,
+                dep2,
+                kx,
+                aw_model,
+            } => {
+                let v1 = numeric_at(session, dep1, row);
+                let v2 = numeric_at(session, dep2, row);
+                if v1.is_none() && v2.is_none() {
+                    return Ok(false);
                 }
-                (None, Some(u)) => {
-                    let z = (u - mu) * inv_s;
-                    let lam = inv_mills(z);
-                    (-lam * inv_s, -lam * z)
-                }
-                (Some(l), None) => {
-                    let z = (mu - l) * inv_s;
-                    let lam = inv_mills(z);
-                    (lam * inv_s, -lam * z)
-                }
-                (Some(l), Some(u)) => {
-                    let a = (l - mu) * inv_s;
-                    let b = (u - mu) * inv_s;
-                    let ln_p = ln_norm_interval(a, b);
-                    if !ln_p.is_finite() {
-                        (0.0, 0.0)
-                    } else {
-                        let fb = (-LN_SQRT_2PI - 0.5 * b * b - ln_p).exp();
-                        let fa = (-LN_SQRT_2PI - 0.5 * a * a - ln_p).exp();
-                        (-(fb - fa) * inv_s, -(b * fb - a * fa))
+                let mu: f64 = (0..*kx).map(|j| x_all[j] * b_vec[j]).sum::<f64>() + off;
+                // Without `het()` the log of sigma is one parameter.
+                let own_z = match self.has_het {
+                    true => &x_all[*kx..],
+                    false => &[1.0][..],
+                };
+                let ln_s: f64 = own_z.iter().zip(&b_vec[*kx..]).map(|(z, b)| z * b).sum();
+                let aw_sqrt = aw_model.as_ref().map_or(1.0, |v| v[row].sqrt());
+                let s = ln_s.exp() / aw_sqrt;
+                let inv_s = 1.0 / s;
+                let (d_mu, d_ls) = match (v1, v2) {
+                    (Some(l), Some(u)) if (u - l).abs() == 0.0 => {
+                        let z = (l - mu) * inv_s;
+                        (z * inv_s, z * z - 1.0)
                     }
-                }
-                (None, None) => unreachable!(),
-            };
-            let (d_mu, d_ls) = (d_mu / aw_sqrt, d_ls / aw_sqrt);
-            let of_mean = x_all[..*kx].iter().map(|x| d_mu * x);
-            of_mean.chain(own_z.iter().map(|z| d_ls * z)).collect()
-        }
-        ScoreMeta::Tobit { kx, ll, ul } => {
-            let Some(y) = numeric_at(session, &est.depvar, row) else {
-                return Ok(None);
-            };
-            let ll_v = match ll {
-                Some(b) => eval_tobit_bound(session, b, row),
-                None => None,
-            };
-            let ul_v = match ul {
-                Some(b) => eval_tobit_bound(session, b, row),
-                None => None,
-            };
-            let mu: f64 = (0..*kx).map(|j| x_all[j] * b_vec[j]).sum::<f64>() + off;
-            let var = b_vec[*kx];
-            let sigma = var.sqrt();
-            let (d_mu, d_v) = if let Some(lb) = ll_v
-                && y <= lb
-            {
-                let z = (lb - mu) / sigma;
-                let lam = inv_mills(z);
-                (-lam / sigma, -lam * z / (2.0 * var))
-            } else if let Some(ub) = ul_v
-                && y >= ub
-            {
-                let z = (mu - ub) / sigma;
-                let lam = inv_mills(z);
-                (lam / sigma, -lam * z / (2.0 * var))
-            } else {
-                let r = y - mu;
-                (r / var, (r * r - var) / (2.0 * var * var))
-            };
-            let mut v = Vec::with_capacity(*kx + 1);
-            for &xj in &x_all[..*kx] {
-                v.push(d_mu * xj);
-            }
-            v.push(d_v);
-            v
-        }
-        ScoreMeta::Poisson => {
-            let Some(y) = numeric_at(session, &est.depvar, row) else {
-                return Ok(None);
-            };
-            let eta: f64 = x_all.iter().zip(b_vec).map(|(a, b)| a * b).sum::<f64>() + off;
-            let mu = eta.exp();
-            let d = y - mu;
-            x_all.iter().map(|xi| d * xi).collect()
-        }
-        ScoreMeta::Nbreg { kx, constant_disp } => {
-            let Some(y) = numeric_at(session, &est.depvar, row) else {
-                return Ok(None);
-            };
-            let eta: f64 = (0..*kx).map(|j| x_all[j] * b_vec[j]).sum::<f64>() + off;
-            let theta = b_vec[*kx].clamp(-35.0, 35.0);
-            let mu = eta.exp();
-            let (d_eta, d_th) = if *constant_disp {
-                let delta = theta.exp();
-                if delta < 1e-12 {
-                    (y - mu, 0.0)
-                } else {
-                    let m = mu / delta;
-                    let p = 1.0 / (1.0 + delta);
-                    let ln_p = -delta.ln_1p();
-                    let d_term = digamma_diff(y, m) + ln_p;
-                    (m * d_term, -m * d_term + p * (y - mu))
-                }
-            } else {
-                let alpha = theta.exp();
-                let am = alpha * mu;
-                if am < 1e-12 && alpha < 1e-12 {
-                    (y - mu, 0.0)
-                } else {
-                    let m = 1.0 / alpha;
-                    let one_plus = 1.0 + am;
-                    let d_e = (y - mu) / one_plus;
-                    let d_t = -m * (digamma_diff(y, m) - am.ln_1p() + alpha * (mu - y) / one_plus);
-                    (d_e, d_t)
-                }
-            };
-            let mut v = Vec::with_capacity(*kx + 1);
-            for &xj in &x_all[..*kx] {
-                v.push(d_eta * xj);
-            }
-            v.push(d_th);
-            v
-        }
-        ScoreMeta::Ordered { kx, probit, cats } => {
-            let Some(y) = numeric_at(session, &est.depvar, row) else {
-                return Ok(None);
-            };
-            let Some(cat_idx) = cats.iter().position(|&c| (c - y).abs() <= 1e-12) else {
-                return Ok(None);
-            };
-            let eta: f64 = (0..*kx).map(|j| x_all[j] * b_vec[j]).sum::<f64>() + off;
-            let ncut = cats.len() - 1;
-            let cuts = &b_vec[*kx..*kx + ncut];
-            let mut v = vec![0.0; *kx + ncut];
-            let (d_eta, d_cu, d_cl) = if *probit {
-                if cat_idx == 0 {
-                    let u = cuts[0] - eta;
-                    let lam = inv_mills(u);
-                    (-lam, lam, 0.0)
-                } else if cat_idx == ncut {
-                    let l = cuts[ncut - 1] - eta;
-                    let lam = inv_mills(-l);
-                    (lam, 0.0, -lam)
-                } else {
-                    let l = cuts[cat_idx - 1] - eta;
-                    let u = cuts[cat_idx] - eta;
-                    let ln_p = ln_norm_interval(l, u);
-                    if !ln_p.is_finite() {
-                        (0.0, 0.0, 0.0)
-                    } else {
-                        let fu = (-LN_SQRT_2PI - 0.5 * u * u - ln_p).exp();
-                        let fl = (-LN_SQRT_2PI - 0.5 * l * l - ln_p).exp();
-                        (fl - fu, fu, -fl)
+                    (None, Some(u)) => {
+                        let z = (u - mu) * inv_s;
+                        let lam = inv_mills(z);
+                        (-lam * inv_s, -lam * z)
                     }
-                }
-            } else {
-                let logistic = |z: f64| 1.0 / (1.0 + (-z).exp());
-                if cat_idx == 0 {
-                    let fu = logistic(cuts[0] - eta);
-                    let one_m = 1.0 - fu;
-                    (-one_m, one_m, 0.0)
-                } else if cat_idx == ncut {
-                    let fl = logistic(cuts[ncut - 1] - eta);
-                    (fl, 0.0, -fl)
+                    (Some(l), None) => {
+                        let z = (mu - l) * inv_s;
+                        let lam = inv_mills(z);
+                        (lam * inv_s, -lam * z)
+                    }
+                    (Some(l), Some(u)) => {
+                        let a = (l - mu) * inv_s;
+                        let b = (u - mu) * inv_s;
+                        let ln_p = ln_norm_interval(a, b);
+                        if !ln_p.is_finite() {
+                            (0.0, 0.0)
+                        } else {
+                            let fb = (-LN_SQRT_2PI - 0.5 * b * b - ln_p).exp();
+                            let fa = (-LN_SQRT_2PI - 0.5 * a * a - ln_p).exp();
+                            (-(fb - fa) * inv_s, -(b * fb - a * fa))
+                        }
+                    }
+                    (None, None) => unreachable!(),
+                };
+                let (d_mu, d_ls) = (d_mu / aw_sqrt, d_ls / aw_sqrt);
+                v.extend(x_all[..*kx].iter().map(|xj| d_mu * xj));
+                v.extend(own_z.iter().map(|z| d_ls * z));
+            }
+            ScoreMeta::Tobit { kx, ll, ul } => {
+                let Some(y) = depvar() else {
+                    return Ok(false);
+                };
+                let ll_v = match ll {
+                    Some(b) => eval_tobit_bound(session, b, row),
+                    None => None,
+                };
+                let ul_v = match ul {
+                    Some(b) => eval_tobit_bound(session, b, row),
+                    None => None,
+                };
+                let mu: f64 = (0..*kx).map(|j| x_all[j] * b_vec[j]).sum::<f64>() + off;
+                let var = b_vec[*kx];
+                let sigma = var.sqrt();
+                let (d_mu, d_v) = if let Some(lb) = ll_v
+                    && y <= lb
+                {
+                    let z = (lb - mu) / sigma;
+                    let lam = inv_mills(z);
+                    (-lam / sigma, -lam * z / (2.0 * var))
+                } else if let Some(ub) = ul_v
+                    && y >= ub
+                {
+                    let z = (mu - ub) / sigma;
+                    let lam = inv_mills(z);
+                    (lam / sigma, -lam * z / (2.0 * var))
                 } else {
-                    let l = cuts[cat_idx - 1] - eta;
-                    let u = cuts[cat_idx] - eta;
-                    let fl = logistic(l);
-                    let fu = logistic(u);
-                    let p = (fu - fl).max(1e-300);
-                    let du = fu * (1.0 - fu) / p;
-                    let dl = fl * (1.0 - fl) / p;
-                    (fu + fl - 1.0, du, -dl)
-                }
-            };
-            for j in 0..*kx {
-                v[j] = d_eta * x_all[j];
+                    let r = y - mu;
+                    (r / var, (r * r - var) / (2.0 * var * var))
+                };
+                v.extend(x_all[..*kx].iter().map(|xj| d_mu * xj));
+                v.push(d_v);
             }
-            if cat_idx < ncut {
-                v[*kx + cat_idx] = d_cu;
+            ScoreMeta::Poisson => {
+                let Some(y) = depvar() else {
+                    return Ok(false);
+                };
+                let eta: f64 = x_all.iter().zip(b_vec).map(|(a, b)| a * b).sum::<f64>() + off;
+                let mu = eta.exp();
+                let d = y - mu;
+                v.extend(x_all.iter().map(|xi| d * xi));
             }
-            if cat_idx > 0 {
-                v[*kx + cat_idx - 1] = d_cl;
-            }
-            v
-        }
-        ScoreMeta::Mlogit {
-            kx,
-            eq_outcomes,
-            base_eq_pos,
-            base_outcome,
-        } => {
-            let Some(y) = numeric_at(session, &est.depvar, row) else {
-                return Ok(None);
-            };
-            let n_eq = eq_outcomes.len();
-            let mut etas = Vec::with_capacity(n_eq);
-            let mut max_eta = 0.0_f64;
-            for e_idx in 0..n_eq {
-                if Some(e_idx) == *base_eq_pos {
-                    etas.push(0.0);
-                    continue;
-                }
-                let start = e_idx * *kx;
-                let eta: f64 = (0..*kx).map(|j| x_all[start + j] * b_vec[start + j]).sum();
-                if eta > max_eta {
-                    max_eta = eta;
-                }
-                etas.push(eta);
-            }
-            let mut denom = if base_eq_pos.is_none() {
-                (-max_eta).exp()
-            } else {
-                0.0
-            };
-            for (e_idx, &eta) in etas.iter().enumerate() {
-                if Some(e_idx) == *base_eq_pos {
-                    denom += (-max_eta).exp();
+            ScoreMeta::Nbreg { kx, constant_disp } => {
+                let Some(y) = depvar() else {
+                    return Ok(false);
+                };
+                let eta: f64 = (0..*kx).map(|j| x_all[j] * b_vec[j]).sum::<f64>() + off;
+                let theta = b_vec[*kx].clamp(-35.0, 35.0);
+                let mu = eta.exp();
+                let (d_eta, d_th) = if *constant_disp {
+                    let delta = theta.exp();
+                    if delta < 1e-12 {
+                        (y - mu, 0.0)
+                    } else {
+                        let m = mu / delta;
+                        let p = 1.0 / (1.0 + delta);
+                        let ln_p = -delta.ln_1p();
+                        let d_term = digamma_diff(y, m) + ln_p;
+                        (m * d_term, -m * d_term + p * (y - mu))
+                    }
                 } else {
-                    denom += (eta - max_eta).exp();
+                    let alpha = theta.exp();
+                    let am = alpha * mu;
+                    if am < 1e-12 && alpha < 1e-12 {
+                        (y - mu, 0.0)
+                    } else {
+                        let m = 1.0 / alpha;
+                        let one_plus = 1.0 + am;
+                        let d_e = (y - mu) / one_plus;
+                        let d_t =
+                            -m * (digamma_diff(y, m) - am.ln_1p() + alpha * (mu - y) / one_plus);
+                        (d_e, d_t)
+                    }
+                };
+                v.extend(x_all[..*kx].iter().map(|xj| d_eta * xj));
+                v.push(d_th);
+            }
+            ScoreMeta::Ordered { kx, probit, cats } => {
+                let Some(y) = depvar() else {
+                    return Ok(false);
+                };
+                let Some(cat_idx) = cats.iter().position(|&c| (c - y).abs() <= 1e-12) else {
+                    return Ok(false);
+                };
+                let eta: f64 = (0..*kx).map(|j| x_all[j] * b_vec[j]).sum::<f64>() + off;
+                let ncut = cats.len() - 1;
+                let cuts = &b_vec[*kx..*kx + ncut];
+                v.resize(*kx + ncut, 0.0);
+                let (d_eta, d_cu, d_cl) = if *probit {
+                    if cat_idx == 0 {
+                        let u = cuts[0] - eta;
+                        let lam = inv_mills(u);
+                        (-lam, lam, 0.0)
+                    } else if cat_idx == ncut {
+                        let l = cuts[ncut - 1] - eta;
+                        let lam = inv_mills(-l);
+                        (lam, 0.0, -lam)
+                    } else {
+                        let l = cuts[cat_idx - 1] - eta;
+                        let u = cuts[cat_idx] - eta;
+                        let ln_p = ln_norm_interval(l, u);
+                        if !ln_p.is_finite() {
+                            (0.0, 0.0, 0.0)
+                        } else {
+                            let fu = (-LN_SQRT_2PI - 0.5 * u * u - ln_p).exp();
+                            let fl = (-LN_SQRT_2PI - 0.5 * l * l - ln_p).exp();
+                            (fl - fu, fu, -fl)
+                        }
+                    }
+                } else {
+                    let logistic = |z: f64| 1.0 / (1.0 + (-z).exp());
+                    if cat_idx == 0 {
+                        let fu = logistic(cuts[0] - eta);
+                        let one_m = 1.0 - fu;
+                        (-one_m, one_m, 0.0)
+                    } else if cat_idx == ncut {
+                        let fl = logistic(cuts[ncut - 1] - eta);
+                        (fl, 0.0, -fl)
+                    } else {
+                        let l = cuts[cat_idx - 1] - eta;
+                        let u = cuts[cat_idx] - eta;
+                        let fl = logistic(l);
+                        let fu = logistic(u);
+                        let p = (fu - fl).max(1e-300);
+                        let du = fu * (1.0 - fu) / p;
+                        let dl = fl * (1.0 - fl) / p;
+                        (fu + fl - 1.0, du, -dl)
+                    }
+                };
+                for j in 0..*kx {
+                    v[j] = d_eta * x_all[j];
+                }
+                if cat_idx < ncut {
+                    v[*kx + cat_idx] = d_cu;
+                }
+                if cat_idx > 0 {
+                    v[*kx + cat_idx - 1] = d_cl;
                 }
             }
-            let lse = max_eta + denom.ln();
-            let mut v = vec![0.0; n_eq * *kx];
-            let is_base_y = (y - *base_outcome).abs() <= 1e-12;
-            for (e_idx, &out_v) in eq_outcomes.iter().enumerate() {
-                if Some(e_idx) == *base_eq_pos {
-                    continue;
+            ScoreMeta::Mlogit {
+                kx,
+                eq_outcomes,
+                base_eq_pos,
+                base_outcome,
+            } => {
+                let Some(y) = depvar() else {
+                    return Ok(false);
+                };
+                let n_eq = eq_outcomes.len();
+                let mut etas = Vec::with_capacity(n_eq);
+                let mut max_eta = 0.0_f64;
+                for e_idx in 0..n_eq {
+                    if Some(e_idx) == *base_eq_pos {
+                        etas.push(0.0);
+                        continue;
+                    }
+                    let start = e_idx * *kx;
+                    let eta: f64 = (0..*kx).map(|j| x_all[start + j] * b_vec[start + j]).sum();
+                    if eta > max_eta {
+                        max_eta = eta;
+                    }
+                    etas.push(eta);
                 }
-                let p_m = (etas[e_idx] - lse).exp();
-                let ind = if !is_base_y && (y - out_v).abs() <= 1e-12 {
-                    1.0
+                let mut denom = if base_eq_pos.is_none() {
+                    (-max_eta).exp()
                 } else {
                     0.0
                 };
-                let diff = ind - p_m;
-                let start = e_idx * *kx;
-                for j in 0..*kx {
-                    v[start + j] = diff * x_all[start + j];
+                for (e_idx, &eta) in etas.iter().enumerate() {
+                    if Some(e_idx) == *base_eq_pos {
+                        denom += (-max_eta).exp();
+                    } else {
+                        denom += (eta - max_eta).exp();
+                    }
+                }
+                let lse = max_eta + denom.ln();
+                v.resize(n_eq * *kx, 0.0);
+                let is_base_y = (y - *base_outcome).abs() <= 1e-12;
+                for (e_idx, &out_v) in eq_outcomes.iter().enumerate() {
+                    if Some(e_idx) == *base_eq_pos {
+                        continue;
+                    }
+                    let p_m = (etas[e_idx] - lse).exp();
+                    let ind = if !is_base_y && (y - out_v).abs() <= 1e-12 {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let diff = ind - p_m;
+                    let start = e_idx * *kx;
+                    for j in 0..*kx {
+                        v[start + j] = diff * x_all[start + j];
+                    }
                 }
             }
-            v
         }
-    };
-    Ok(Some(out))
+        Ok(true)
+    }
+}
+
+/// Adds the scores of all models, one behind the other.
+struct AllScores<'a> {
+    models: Vec<(&'a ModelBlock, usize, RowScores<'a>)>,
+}
+
+impl<'a> AllScores<'a> {
+    /// The scores of each model begin at its place in `offsets`.
+    fn of(session: &'a StataSession, blocks: &'a [ModelBlock], offsets: &[usize]) -> Self {
+        let models = blocks.iter().zip(offsets).map(|(block, &at)| {
+            let scores = RowScores::of(session, &block.est, &block.meta);
+            (block, at, scores)
+        });
+        Self {
+            models: models.collect(),
+        }
+    }
+
+    /// `out += weight s` for the scores `s` of row `row`, which are zero outside of the active
+    /// sample of a model.
+    fn add_row(&mut self, row: usize, weight: f64, out: &mut [f64]) -> Result<(), SessionError> {
+        for (block, at, scores) in &mut self.models {
+            if block.active_sample[row]
+                && let Some(scores) = scores.get(row, &block.b)?
+            {
+                for (to, score) in out[*at..].iter_mut().zip(scores) {
+                    *to += weight * *score;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `sums += f s s'` for the scores `s`. `filled` is room for a list of columns.
+fn add_outer(sums: &mut [f64], s: &[f64], f: f64, filled: &mut Vec<usize>) {
+    filled.clear();
+    filled.extend((0..s.len()).filter(|&c| s[c] != 0.0));
+    // Zeros add nothing, but for a product with something that is not finite.
+    let few = 2 * filled.len() < s.len() && filled.iter().all(|&c| (f * s[c]).is_finite());
+    for &r in &*filled {
+        let fs = f * s[r];
+        let sums = &mut sums[r * s.len()..][..s.len()];
+        if few {
+            for &c in &*filled {
+                sums[c] += fs * s[c];
+            }
+        } else {
+            for (sum, x) in sums.iter_mut().zip(s) {
+                *sum += fs * *x;
+            }
+        }
+    }
 }
 
 /// Ordered key for survey strata / PSUs (matching `svy.rs` exact value comparison).
@@ -1596,7 +1666,10 @@ fn compute_svy_meat(
     k: usize,
 ) -> Result<(Vec<f64>, f64, usize, usize, bool), SessionError> {
     let mut strata_map: BTreeMap<SvyKey, BTreeMap<SvyKey, Vec<usize>>> = BTreeMap::new();
-    let mut row_scores: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+    // The scores of the union's rows one after the other, and where those of a row begin.
+    let mut row_scores: Vec<f64> = Vec::new();
+    let mut starts = vec![0; union.len()];
+    let mut scores = AllScores::of(session, blocks, offsets);
     let mut n_pop = 0.0;
     for (row, &in_u) in union.iter().enumerate() {
         if !in_u {
@@ -1618,18 +1691,13 @@ fn compute_svy_meat(
             .entry(pkey)
             .or_default()
             .push(row);
-        let mut s = vec![0.0; k];
+        starts[row] = row_scores.len();
+        row_scores.resize(row_scores.len() + k, 0.0);
         if w_mult != 0.0 {
-            for (block, &off) in blocks.iter().zip(offsets) {
-                if let Some(sc) = score_row(session, block, row)? {
-                    for (j, val) in sc.iter().enumerate() {
-                        s[off + j] += w_mult * *val;
-                    }
-                }
-            }
+            scores.add_row(row, w_mult, &mut row_scores[starts[row]..])?;
         }
-        row_scores.insert(row, s);
     }
+    let scores_of = |row: usize| &row_scores[starts[row]..][..k];
 
     let n_strata = strata_map.len();
     let n_psu: usize = strata_map.values().map(BTreeMap::len).sum();
@@ -1638,7 +1706,7 @@ fn compute_svy_meat(
         for psu_map in strata_map.values() {
             for ridxs in psu_map.values() {
                 for &ri in ridxs {
-                    let sc = &row_scores[&ri];
+                    let sc = scores_of(ri);
                     for c in 0..k {
                         grand_mean[c] += sc[c];
                     }
@@ -1684,7 +1752,7 @@ fn compute_svy_meat(
                     if let Some(ridxs) = psu_map.values().next() {
                         let mut z = vec![0.0; k];
                         for &ri in ridxs {
-                            let sc = &row_scores[&ri];
+                            let sc = scores_of(ri);
                             for c in 0..k {
                                 z[c] += sc[c];
                             }
@@ -1710,7 +1778,7 @@ fn compute_svy_meat(
         for ridxs in psu_map.values() {
             let mut z = vec![0.0; k];
             for &ri in ridxs {
-                let sc = &row_scores[&ri];
+                let sc = scores_of(ri);
                 for c in 0..k {
                     z[c] += sc[c];
                 }
@@ -2088,35 +2156,18 @@ pub fn exec_suest(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         let active_meat: Vec<bool> = (0..n_rows)
             .map(|r| union[r] && union_weights.as_ref().is_none_or(|ws| ws[r] != 0.0))
             .collect();
-        // Cluster ids over the active union sample.
-        let cluster_ids: Vec<Option<usize>> = match &cluster {
+        let active_rows: Vec<usize> = (0..n_rows).filter(|&r| active_meat[r]).collect();
+        // The cluster of every active row, numbered as they appear.
+        let clusters = match &cluster {
             Some(var) => {
                 let column = session
                     .dataset()
                     .variable(var)
                     .ok_or_else(|| SessionError::runtime(111, format!("variable {var} not found")))?
-                    .data()
-                    .clone();
-                let mut keys: Vec<(usize, Option<crate::dataset::StataValue>)> = Vec::new();
-                let mut distinct: Vec<crate::dataset::StataValue> = Vec::new();
-                for (r, &is_act) in active_meat.iter().enumerate() {
-                    if !is_act {
-                        keys.push((r, None));
-                        continue;
-                    }
-                    let v = column.get(r);
-                    if let Some(val) = &v
-                        && !distinct.contains(val)
-                    {
-                        distinct.push(val.clone());
-                    }
-                    keys.push((r, v));
-                }
-                keys.into_iter()
-                    .map(|(_, v)| v.and_then(|val| distinct.iter().position(|d| *d == val)))
-                    .collect()
+                    .data();
+                Some(number_rows(column, &active_rows))
             }
-            None => (0..n_rows).map(|r| active_meat[r].then_some(r)).collect(),
+            None => None,
         };
         // Black-box Stata 19.5: a missing (numeric `.`/`.a`-`.z` or empty string) cluster id inside
         // the combined estimation sample is `_rc = 459`; outside it, it is ignored.
@@ -2137,44 +2188,20 @@ pub fn exec_suest(session: &mut StataSession, rest: &str) -> Result<(), SessionE
                 ));
             }
         }
-        n_clusters = {
-            let mut seen: Vec<usize> = cluster_ids.iter().flatten().copied().collect();
-            seen.sort_unstable();
-            seen.dedup();
-            seen.len()
-        };
+        n_clusters = clusters.as_ref().map_or(active_rows.len(), |(_, n)| *n);
 
         let mut meat = vec![0.0; k * k];
+        let mut scores = AllScores::of(session, &blocks, &offsets);
+        let weight = |row: usize| union_weights.as_ref().map_or(1.0, |ws| ws[row]);
+        let mut filled = Vec::with_capacity(k);
+        let mut row_s = vec![0.0; k];
         let scale = if common_wtype == SuestWeightKind::Frequency && cluster.is_none() {
-            let ws = union_weights.as_ref().expect("fweight vector");
             let mut w_total = 0.0;
-            let mut row_s = vec![0.0; k];
-            for (row, &in_u) in union.iter().enumerate() {
-                if !in_u {
-                    continue;
-                }
-                let fw = ws[row];
-                if fw == 0.0 {
-                    continue;
-                }
-                w_total += fw;
+            for &row in &active_rows {
+                w_total += weight(row);
                 row_s.fill(0.0);
-                for (block, &off) in blocks.iter().zip(&offsets) {
-                    if let Some(sc) = score_row(session, block, row)? {
-                        for (j, val) in sc.iter().enumerate() {
-                            row_s[off + j] = *val;
-                        }
-                    }
-                }
-                for r in 0..k {
-                    if row_s[r] == 0.0 {
-                        continue;
-                    }
-                    let wr = fw * row_s[r];
-                    for c in 0..k {
-                        meat[r * k + c] += wr * row_s[c];
-                    }
-                }
+                scores.add_row(row, 1.0, &mut row_s)?;
+                add_outer(&mut meat, &row_s, weight(row), &mut filled);
             }
             if w_total > 1.0 {
                 w_total / (w_total - 1.0)
@@ -2182,31 +2209,21 @@ pub fn exec_suest(session: &mut StataSession, rest: &str) -> Result<(), SessionE
                 1.0
             }
         } else {
-            let mut sums: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-            for (row, cluster_id) in cluster_ids.iter().enumerate() {
-                let Some(cid) = *cluster_id else {
-                    continue;
-                };
-                let w_mult = union_weights.as_ref().map_or(1.0, |ws| ws[row]);
-                if w_mult == 0.0 {
-                    continue;
-                }
-                let entry = sums.entry(cid).or_insert_with(|| vec![0.0; k]);
-                for (block, &off) in blocks.iter().zip(&offsets) {
-                    if let Some(sc) = score_row(session, block, row)? {
-                        for (j, val) in sc.iter().enumerate() {
-                            entry[off + j] += w_mult * *val;
-                        }
+            match &clusters {
+                None => {
+                    for &row in &active_rows {
+                        row_s.fill(0.0);
+                        scores.add_row(row, weight(row), &mut row_s)?;
+                        add_outer(&mut meat, &row_s, 1.0, &mut filled);
                     }
                 }
-            }
-            for s in sums.values() {
-                for r in 0..k {
-                    if s[r] == 0.0 {
-                        continue;
+                Some((of_row, _)) => {
+                    let mut sums = vec![0.0; n_clusters * k];
+                    for (&row, &cluster) in active_rows.iter().zip(of_row) {
+                        scores.add_row(row, weight(row), &mut sums[cluster as usize * k..][..k])?;
                     }
-                    for c in 0..k {
-                        meat[r * k + c] += s[r] * s[c];
+                    for sums in sums.chunks_exact(k.max(1)) {
+                        add_outer(&mut meat, sums, 1.0, &mut filled);
                     }
                 }
             }
@@ -2365,4 +2382,69 @@ fn matmul(a: &[f64], b: &[f64], k: usize) -> Vec<f64> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::session::{MatrixCell, StataScalar, StataSession};
+
+    const MODELS: &str = r#"
+        set seed 3
+        set obs 1200
+        generate double x = rnormal()
+        generate double z = rnormal()
+        generate byte b = x - z + rnormal() > 0
+        generate long id = 1 + mod(_n * 7, 400)
+        generate str name = "u" + string(id * 3 + 1000)
+        generate double half = id / 2 - 50
+        generate long row = 5000 - _n
+        logit b x
+        estimates store second
+        logit b x z
+        estimates store first
+    "#;
+
+    /// The variances after `command`, row by row.
+    fn variances(session: &mut StataSession, command: &str) -> Vec<f64> {
+        session.run_script(command).unwrap();
+        let cells = &session.e_returns().get_matrix("V").unwrap().values;
+        let numbers = cells.iter().map(|cell| match cell {
+            MatrixCell::Finite(v) => *v,
+            other => panic!("{command}: {other:?}"),
+        });
+        numbers.collect()
+    }
+
+    #[test]
+    fn many_clusters_of_every_type() {
+        let mut session = StataSession::new(std::env::temp_dir());
+        session.run_script(MODELS).unwrap();
+        let numbers = variances(&mut session, "suest first second, vce(cluster id)");
+        let clusters = session.e_returns().get_scalar("N_clust");
+        assert!(matches!(clusters, Some(StataScalar::Float(400.0))));
+        for other in ["name", "half"] {
+            let command = format!("suest first second, vce(cluster {other})");
+            assert_eq!(numbers, variances(&mut session, &command), "{other}");
+        }
+        // Every model has the variances of its own fit with these clusters.
+        for (command, width, start) in [
+            ("logit b x z, vce(cluster id)", 3, 0),
+            ("logit b x, vce(cluster id)", 2, 3),
+        ] {
+            let alone = variances(&mut session, command);
+            for (at, v) in alone.iter().enumerate() {
+                let together = numbers[(start + at / width) * 5 + start + at % width];
+                assert!((v - together).abs() < 1e-14, "{command}: {v} {together}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cluster_for_every_row_is_no_cluster() {
+        let mut session = StataSession::new(std::env::temp_dir());
+        session.run_script(MODELS).unwrap();
+        let rows = variances(&mut session, "suest first second");
+        let clusters = variances(&mut session, "suest first second, vce(cluster row)");
+        assert_eq!(rows, clusters);
+    }
 }

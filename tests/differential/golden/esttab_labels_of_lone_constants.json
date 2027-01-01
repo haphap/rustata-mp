@@ -1,0 +1,839 @@
+{
+  "schema_version": 1,
+  "case_id": "esttab_labels_of_lone_constants",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 201,
+      "variables": [
+        {
+          "name": "line",
+          "storage_type": {
+            "kind": "str_l"
+          },
+          "label": null,
+          "display_format": "%9s",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "str_l_text",
+              "value": "--------------------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      (1)          (2)"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      off            y"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "--------------------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "N                     150          150"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "--------------------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      (1)"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      off"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "x                    -0.0"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "_cons                 0.1"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "var(cons)            -4.0"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "var(e)               -2.9"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "N                     150"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\rtf1\\ansi\\deff0 {\\fonttbl\\f0\\fnil Times New Roman;}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "\\deflang1033\\plain\\fs24"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\footer\\pard\\qc\\plain\\f0\\fs24\\chpgn\\par}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\clbrdrt\\brdrw10\\brdrs\\cellx4860\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {(1)}\\cell \\pard\\intbl\\qc {(2)}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\cellx4860\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {off}\\cell \\pard\\intbl\\qc {y}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrb\\brdrw10\\brdrs\\cellx1548\\clbrdrb\\brdrw10\\brdrs\\cellx3204\\clbrdrb\\brdrw10\\brdrs\\cellx4860\\pard\\intbl\\ql {{\\i N}}\\cell \\pard\\intbl\\qc {150}\\cell \\pard\\intbl\\qc {150}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\pard \\par}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {(1)}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {off}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {x}\\cell \\pard\\intbl\\qc {-0.0}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {_cons}\\cell \\pard\\intbl\\qc {0.1}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {var(cons)}\\cell \\pard\\intbl\\qc {-4.0}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrb\\brdrw10\\brdrs\\cellx1548\\clbrdrb\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {var(e)}\\cell \\pard\\intbl\\qc {-2.9}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrb\\brdrw10\\brdrs\\cellx1548\\clbrdrb\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {{\\i N}}\\cell \\pard\\intbl\\qc {150}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\pard \\par}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "--------------------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      (1)          (2)"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      off            y"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "--------------------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "N                     150          150"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "--------------------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      (1)"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      off"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "x                    -0.0"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "_cons                 0.1"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "full                 -4.0"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "lnsig_e              -2.9"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "N                     150"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\rtf1\\ansi\\deff0 {\\fonttbl\\f0\\fnil Times New Roman;}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "\\deflang1033\\plain\\fs24"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\footer\\pard\\qc\\plain\\f0\\fs24\\chpgn\\par}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\clbrdrt\\brdrw10\\brdrs\\cellx4860\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {(1)}\\cell \\pard\\intbl\\qc {(2)}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\cellx4860\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {off}\\cell \\pard\\intbl\\qc {y}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrb\\brdrw10\\brdrs\\cellx1548\\clbrdrb\\brdrw10\\brdrs\\cellx3204\\clbrdrb\\brdrw10\\brdrs\\cellx4860\\pard\\intbl\\ql {{\\i N}}\\cell \\pard\\intbl\\qc {150}\\cell \\pard\\intbl\\qc {150}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\pard \\par}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {(1)}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {off}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {x}\\cell \\pard\\intbl\\qc {-0.0}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {_cons}\\cell \\pard\\intbl\\qc {0.1}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {full}\\cell \\pard\\intbl\\qc {-4.0}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrb\\brdrw10\\brdrs\\cellx1548\\clbrdrb\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {lnsig_e}\\cell \\pard\\intbl\\qc {-2.9}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrb\\brdrw10\\brdrs\\cellx1548\\clbrdrb\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {{\\i N}}\\cell \\pard\\intbl\\qc {150}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\pard \\par}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "--------------------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      (1)          (2)"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      off            y"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "--------------------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "N                     150          150"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "--------------------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      (1)"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      off"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "x                    -0.0"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "_cons                 0.1"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "_cons                -4.0"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "E                    -2.9"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "N                     150"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\rtf1\\ansi\\deff0 {\\fonttbl\\f0\\fnil Times New Roman;}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "\\deflang1033\\plain\\fs24"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\footer\\pard\\qc\\plain\\f0\\fs24\\chpgn\\par}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\clbrdrt\\brdrw10\\brdrs\\cellx4860\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {(1)}\\cell \\pard\\intbl\\qc {(2)}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\cellx4860\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {off}\\cell \\pard\\intbl\\qc {y}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrb\\brdrw10\\brdrs\\cellx1548\\clbrdrb\\brdrw10\\brdrs\\cellx3204\\clbrdrb\\brdrw10\\brdrs\\cellx4860\\pard\\intbl\\ql {{\\i N}}\\cell \\pard\\intbl\\qc {150}\\cell \\pard\\intbl\\qc {150}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\pard \\par}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {(1)}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {off}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {x}\\cell \\pard\\intbl\\qc {-0.0}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {_cons}\\cell \\pard\\intbl\\qc {0.1}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {_cons}\\cell \\pard\\intbl\\qc {-4.0}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrb\\brdrw10\\brdrs\\cellx1548\\clbrdrb\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {E}\\cell \\pard\\intbl\\qc {-2.9}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrb\\brdrw10\\brdrs\\cellx1548\\clbrdrb\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {{\\i N}}\\cell \\pard\\intbl\\qc {150}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\pard \\par}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "--------------------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      (1)          (2)"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      off            y"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "--------------------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "N                     150          150"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "--------------------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      (1)"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      off"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "off                      "
+            },
+            {
+              "kind": "str_l_text",
+              "value": "o x                  -0.0"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "_cons                 0.1"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "lns1_1_1                 "
+            },
+            {
+              "kind": "str_l_text",
+              "value": "_cons                -4.0"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "lnsig_e                  "
+            },
+            {
+              "kind": "str_l_text",
+              "value": "_cons                -2.9"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "N                     150"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\rtf1\\ansi\\deff0 {\\fonttbl\\f0\\fnil Times New Roman;}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "\\deflang1033\\plain\\fs24"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\footer\\pard\\qc\\plain\\f0\\fs24\\chpgn\\par}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\clbrdrt\\brdrw10\\brdrs\\cellx4860\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {(1)}\\cell \\pard\\intbl\\qc {(2)}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\cellx4860\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {off}\\cell \\pard\\intbl\\qc {y}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrb\\brdrw10\\brdrs\\cellx1548\\clbrdrb\\brdrw10\\brdrs\\cellx3204\\clbrdrb\\brdrw10\\brdrs\\cellx4860\\pard\\intbl\\ql {{\\i N}}\\cell \\pard\\intbl\\qc {150}\\cell \\pard\\intbl\\qc {150}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\pard \\par}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {(1)}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {off}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {off}\\cell \\pard\\intbl\\qc {}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {o x}\\cell \\pard\\intbl\\qc {-0.0}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {_cons}\\cell \\pard\\intbl\\qc {0.1}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {lns1_1_1}\\cell \\pard\\intbl\\qc {}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {_cons}\\cell \\pard\\intbl\\qc {-4.0}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {lnsig_e}\\cell \\pard\\intbl\\qc {}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrb\\brdrw10\\brdrs\\cellx1548\\clbrdrb\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {_cons}\\cell \\pard\\intbl\\qc {-2.9}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrb\\brdrw10\\brdrs\\cellx1548\\clbrdrb\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {{\\i N}}\\cell \\pard\\intbl\\qc {150}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\pard \\par}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "--------------------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      (1)          (2)"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      off            y"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "--------------------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "N                     150          150"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "--------------------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      (1)"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "                      off"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "off                      "
+            },
+            {
+              "kind": "str_l_text",
+              "value": "x                    -0.0"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "C                     0.1"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "lns1_1_1                 "
+            },
+            {
+              "kind": "str_l_text",
+              "value": "full                 -4.0"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "lnsig_e                  "
+            },
+            {
+              "kind": "str_l_text",
+              "value": "C                    -2.9"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "N                     150"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "-------------------------"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\rtf1\\ansi\\deff0 {\\fonttbl\\f0\\fnil Times New Roman;}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "\\deflang1033\\plain\\fs24"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\footer\\pard\\qc\\plain\\f0\\fs24\\chpgn\\par}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\clbrdrt\\brdrw10\\brdrs\\cellx4860\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {(1)}\\cell \\pard\\intbl\\qc {(2)}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\cellx4860\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {off}\\cell \\pard\\intbl\\qc {y}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrb\\brdrw10\\brdrs\\cellx1548\\clbrdrb\\brdrw10\\brdrs\\cellx3204\\clbrdrb\\brdrw10\\brdrs\\cellx4860\\pard\\intbl\\ql {{\\i N}}\\cell \\pard\\intbl\\qc {150}\\cell \\pard\\intbl\\qc {150}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\pard \\par}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {(1)}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {}\\cell \\pard\\intbl\\qc {off}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {off}\\cell \\pard\\intbl\\qc {}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {x}\\cell \\pard\\intbl\\qc {-0.0}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {C}\\cell \\pard\\intbl\\qc {0.1}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {lns1_1_1}\\cell \\pard\\intbl\\qc {}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\cellx1548\\cellx3204\\pard\\intbl\\ql {full}\\cell \\pard\\intbl\\qc {-4.0}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrt\\brdrw10\\brdrs\\cellx1548\\clbrdrt\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {lnsig_e}\\cell \\pard\\intbl\\qc {}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrb\\brdrw10\\brdrs\\cellx1548\\clbrdrb\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {C}\\cell \\pard\\intbl\\qc {-2.9}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\trowd\\trgaph108\\trleft-108\\clbrdrb\\brdrw10\\brdrs\\cellx1548\\clbrdrb\\brdrw10\\brdrs\\cellx3204\\pard\\intbl\\ql {{\\i N}}\\cell \\pard\\intbl\\qc {150}\\cell\\row}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "{\\pard \\par}"
+            },
+            {
+              "kind": "str_l_text",
+              "value": "}"
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "Number of observations (_N) was 0, now 150.\n\nPanel variable: id (balanced)\n(75 real changes made)\n  2.     foreach kind in txt rtf {\n  3.         local ++at\n  4.         quietly esttab m1 m2 using t`at'.`kind', cells(none) nonotes `options'\n  5.         quietly esttab m1 using t`at'.`kind', keep(x _cons) b(1) not nonotes nostar append `options'\n  6.         file open in using t`at'.`kind', read text\n  7.         file read in line\n  8.         while !r(eof) {\n  9.             quietly set obs `= _N + 1'\n 10.             quietly replace line = `\"`macval(line)'\"' in L\n 11.             file read in line\n 12.         }\n 13.         quietly drop if strpos(line, \"creatim\")\n 14.         file close in\n 15.     }\n 16. }\n",
+    "output_files": {},
+    "completed": true
+  }
+}

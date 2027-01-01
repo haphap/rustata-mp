@@ -383,7 +383,7 @@ impl KernelPlan {
             KernelMode::DriscollKraay => dk()?,
             KernelMode::Thompson => {
                 let (codes, g) = self.panel_codes.as_ref().expect("Thompson needs the panel");
-                let s1 = vcov::cluster_meat(codes, *g, dim, pool, kron_score)?;
+                let s1 = vcov::cluster_meat(codes, *g, dim, pool, &vcov::ByRow(kron_score))?;
                 let s2 = dk()?;
                 let s3 = hac_panel()?;
                 s1.iter().zip(&s2).zip(&s3).map(|((a, b), c)| a + b - c).collect()

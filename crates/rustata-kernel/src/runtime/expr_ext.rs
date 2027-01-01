@@ -17,11 +17,14 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use statrs::distribution::{Continuous, ContinuousCDF, Normal};
 
 use crate::dataset::{MAX_STATA_DOUBLE, StataNum, StataValue};
 use crate::runtime::expr::{AnyNumFn, BinaryOp, BoundNumExpr, Expr, NumFn, SharedFn};
+use crate::runtime::str_expr::BoundStrExpr;
+use crate::runtime::str_expr::matches::{Engine, Pass, Pattern, RowTexts};
 use crate::runtime::{regex_syntax, str_expr};
 use crate::session::{
     MatrixCell, SessionError, StataMatrix, StataMissing, StataScalar, StataSession,
@@ -1589,7 +1592,7 @@ enum RowCapSlot {
     },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RowCaptureState {
     incarnation: String,
     command: usize,
@@ -1599,10 +1602,13 @@ struct RowCaptureState {
     sparse: HashMap<usize, RowCapSlot>,
     groups: Vec<Option<(usize, usize)>>,
     text_buf: String,
+    /// The rows of a whole command, if nothing else is noted: see [`Self::settle`].
+    pass: Option<Arc<Pass>>,
 }
 
 impl RowCaptureState {
     fn clear_rows(&mut self) {
+        self.pass = None;
         self.last_row = None;
         self.base_row = None;
         self.dense.clear();
@@ -1634,6 +1640,77 @@ impl RowCaptureState {
         }
     }
 
+    /// Whether something was noted in the command that runs now.
+    fn is_of_command(&self, session: &StataSession) -> bool {
+        self.incarnation == session.incarnation_id() && self.command == session.transcript().len()
+    }
+
+    /// Whether the notes of the rows from `first` on take the place of all that is noted.
+    fn is_replaced_from(&self, first: usize) -> bool {
+        // The rows come in ascending order, so the first one that was noted is the lowest.
+        let lowest = self.pass.as_ref().map(|pass| pass.first_row());
+        self.last_row.is_none_or(|last| first < last)
+            || lowest
+                .or(self.base_row)
+                .is_none_or(|lowest| first <= lowest)
+    }
+
+    /// Notes the rows of a pass one by one, which most commands never need.
+    fn settle(&mut self) {
+        if let Some(pass) = self.pass.take() {
+            pass.for_each(|row, groups| self.record(row, groups));
+        }
+    }
+
+    /// Notes the groups of a row, which are none if it did not match.
+    fn record(&mut self, row: usize, captures: &[Option<String>]) {
+        if captures.is_empty() {
+            self.store_slot(row, RowCapSlot::Empty);
+            return;
+        }
+        let group_start = self.groups.len();
+        let text_start = self.text_buf.len();
+        for cap in captures {
+            match cap {
+                Some(s) => {
+                    let lo = self.text_buf.len();
+                    self.text_buf.push_str(s);
+                    let hi = self.text_buf.len();
+                    self.groups.push(Some((lo, hi)));
+                }
+                None => self.groups.push(None),
+            }
+        }
+        self.store_slot(
+            row,
+            RowCapSlot::Matched {
+                group_start,
+                group_len: captures.len(),
+                text_start,
+            },
+        );
+    }
+
+    /// Group `idx` of a row, or nothing if the row did not match. `None` for a row without a note.
+    fn group_at(&self, row: usize, idx: usize) -> Option<&str> {
+        match self.slot_at(row) {
+            RowCapSlot::Unset => None,
+            RowCapSlot::Empty => Some(""),
+            RowCapSlot::Matched {
+                group_start,
+                group_len,
+                ..
+            } => {
+                let place = (idx < group_len).then(|| self.groups[group_start + idx]);
+                Some(
+                    place
+                        .flatten()
+                        .map_or("", |(lo, hi)| &self.text_buf[lo..hi]),
+                )
+            }
+        }
+    }
+
     fn slot_at(&self, row: usize) -> RowCapSlot {
         match self.base_row {
             Some(base) if row >= base && row - base < MAX_DENSE_ROW_OFFSET => self
@@ -1662,7 +1739,10 @@ impl RowCaptureState {
         };
         if self.last_row.is_some_and(|last| r < last) {
             self.clear_rows();
-        } else if let RowCapSlot::Matched {
+            return Some(r);
+        }
+        self.settle();
+        if let RowCapSlot::Matched {
             group_start,
             group_len,
             text_start,
@@ -1712,7 +1792,8 @@ type RegexCacheKey = (RegexMode, bool, String);
 
 thread_local! {
     static REGEX_CACHE: RefCell<RegexCache> = RefCell::new(RegexCache::default());
-    static ROW_CAPTURES: RefCell<RowCaptureState> = RefCell::new(RowCaptureState::default());
+    /// Copied only if it changes while an [`ExpressionState`] keeps it.
+    static ROW_CAPTURES: RefCell<Rc<RowCaptureState>> = RefCell::default();
 }
 
 /// Look up or compile a regex, caching only patterns that are not refused. Hits return a shared `Rc<CompiledRegex>` without cloning the
@@ -1789,7 +1870,8 @@ fn nocase_arg(vals: &[StataValue], idx: usize) -> Result<bool, SessionError> {
 /// Record a non-matching row (or clear row state for scalar calls) with zero heap allocations.
 fn record_row_empty_or_clear(session: &StataSession, row: Option<usize>) {
     ROW_CAPTURES.with(|cell| {
-        let mut state = cell.borrow_mut();
+        let mut cell = cell.borrow_mut();
+        let state = Rc::make_mut(&mut cell);
         if let Some(r) = state.prepare_row_write(session, row) {
             state.store_slot(r, RowCapSlot::Empty);
         }
@@ -1799,7 +1881,8 @@ fn record_row_empty_or_clear(session: &StataSession, row: Option<usize>) {
 /// Record a single-group (`group 0`) match into the flat capture arena.
 fn record_row_single_capture(session: &StataSession, row: Option<usize>, group0: &str) {
     ROW_CAPTURES.with(|cell| {
-        let mut state = cell.borrow_mut();
+        let mut cell = cell.borrow_mut();
+        let state = Rc::make_mut(&mut cell);
         let Some(r) = state.prepare_row_write(session, row) else {
             return;
         };
@@ -1823,36 +1906,94 @@ fn record_row_single_capture(session: &StataSession, row: Option<usize>, group0:
 /// evaluated for every row before the expression) still sees each row's own match.
 fn record_row_captures(session: &StataSession, row: Option<usize>, captures: &[Option<String>]) {
     ROW_CAPTURES.with(|cell| {
-        let mut state = cell.borrow_mut();
-        let Some(r) = state.prepare_row_write(session, row) else {
-            return;
-        };
-        if captures.is_empty() {
-            state.store_slot(r, RowCapSlot::Empty);
-            return;
+        let mut cell = cell.borrow_mut();
+        let state = Rc::make_mut(&mut cell);
+        if let Some(row) = state.prepare_row_write(session, row) {
+            state.record(row, captures);
         }
-        let group_start = state.groups.len();
-        let text_start = state.text_buf.len();
-        for cap in captures {
-            match cap {
-                Some(s) => {
-                    let lo = state.text_buf.len();
-                    state.text_buf.push_str(s);
-                    let hi = state.text_buf.len();
-                    state.groups.push(Some((lo, hi)));
-                }
-                None => state.groups.push(None),
-            }
-        }
-        state.store_slot(
-            r,
-            RowCapSlot::Matched {
-                group_start,
-                group_len: captures.len(),
-                text_start,
-            },
-        );
     });
+}
+
+/// Notes what the rows of a command have matched, as [`fn_regexm`] would do row by row.
+pub(super) fn record_pass(session: &StataSession, pass: &Arc<Pass>) {
+    ROW_CAPTURES.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let state = Rc::make_mut(&mut cell);
+        state.sync_command(session);
+        let first = pass.first_row();
+        if state.is_replaced_from(first) {
+            state.clear_rows();
+            state.last_row = Some(pass.last_row());
+            state.pass = Some(Arc::clone(pass));
+        } else {
+            // The notes of the rows before stay.
+            pass.for_each(|row, captures| {
+                if let Some(row) = state.prepare_row_write(session, Some(row)) {
+                    state.record(row, captures);
+                }
+            });
+        }
+    });
+    session.note_refused();
+    session.set_last_regex_captures(pass.last_groups());
+}
+
+/// `regexs(idx)` for the rows from `first` to `last`, in an expression without a `regexm()`: what
+/// each row has matched earlier in the same command, or else the last match of all. `None` if the
+/// texts are too long all together.
+pub(super) fn recorded_group(
+    session: &StataSession,
+    idx: usize,
+    first: usize,
+    last: usize,
+) -> Option<BoundStrExpr> {
+    let of_all = session.last_regex_capture(idx).unwrap_or_default();
+    let of_all = of_all.into_bytes();
+    ROW_CAPTURES.with(|cell| {
+        let state = cell.borrow();
+        let noted = state.last_row.filter(|_| state.is_of_command(session));
+        let Some(noted) = noted.filter(|&noted| first < noted) else {
+            return Some(BoundStrExpr::Const(of_all));
+        };
+        // The last row that was noted counts as the one that is evaluated now.
+        let texts = if let Some(pass) = &state.pass {
+            let mut texts = pass.group(idx, session.processors(), of_all)?;
+            texts.forget(noted);
+            texts
+        } else {
+            let mut texts = RowTexts::new(first, last, of_all);
+            for row in first..noted.min(last + 1) {
+                if let Some(text) = state.group_at(row, idx) {
+                    texts.put(row, text.as_bytes())?;
+                }
+            }
+            texts
+        };
+        Some(BoundStrExpr::Group(Arc::new(texts)))
+    })
+}
+
+/// The pattern of a function, compiled for many rows. `None` if it is refused: the row evaluator
+/// says why, or gives what Stata gives for it.
+pub(super) fn pattern_of(pattern: &[u8], unicode: bool, nocase: bool) -> Option<Pattern> {
+    let pattern = String::from_utf8_lossy(pattern);
+    let engine = |mode| {
+        let compiled = lookup_or_compile_regex(&pattern, mode, nocase).ok()??;
+        Some(match compiled.as_ref() {
+            CompiledRegex::Bytes { re, .. } => Engine::of_bytes(re),
+            CompiledRegex::Unicode { re, .. } => Engine::of_text(re),
+        })
+    };
+    if unicode {
+        let plain = engine(RegexMode::Unicode)?;
+        return Some(Pattern { plain, lines: None });
+    }
+    let plain = engine(RegexMode::Bytes)?;
+    let lines = match RegexMode::of(&pattern, b"\n") {
+        RegexMode::Lines => Some(engine(RegexMode::Lines)?),
+        _ => None,
+    };
+    Some(Pattern { plain, lines })
 }
 
 /// Move the captures that the current command recorded with the rows of the data: `moves` gives the
@@ -1862,53 +2003,55 @@ pub(crate) fn move_row_captures(
     moves: impl Iterator<Item = (usize, usize)>,
 ) {
     ROW_CAPTURES.with(|cell| {
-        let mut state = cell.borrow_mut();
+        let mut cell = cell.borrow_mut();
+        let state = Rc::make_mut(&mut cell);
         state.sync_command(session);
         if state.last_row.is_some() {
+            state.settle();
             state.move_rows(moves);
         }
     });
 }
 
+/// All that the expressions of a command can change: the random numbers and the last matches of
+/// `regexm()`, also those of each row. A command that starts again gets it back.
+pub(crate) struct ExpressionState {
+    random: crate::runtime::rng::StataRng,
+    last_match: Vec<Option<String>>,
+    row_matches: Rc<RowCaptureState>,
+}
+
+impl ExpressionState {
+    pub(crate) fn of(session: &StataSession) -> Self {
+        Self {
+            random: session.rng_state(),
+            last_match: session.last_regex_captures(),
+            row_matches: ROW_CAPTURES.with_borrow(Rc::clone),
+        }
+    }
+
+    pub(crate) fn put_back(self, session: &StataSession) {
+        session.set_rng_state(self.random);
+        session.set_last_regex_captures(self.last_match);
+        ROW_CAPTURES.set(self.row_matches);
+        reset_running_sums();
+    }
+}
+
 /// Look up capture group `idx` for `row` if the current command already recorded a later row.
 /// Returns `None` when no row-scoped record applies (caller falls back to session's last match),
-/// `Some(None)` when the row was recorded as non-matching or `idx` was unmatched/out-of-bounds,
-/// and `Some(Some(text))` for a matched group.
-fn row_capture_at(
-    session: &StataSession,
-    row: Option<usize>,
-    idx: usize,
-) -> Option<Option<String>> {
+/// and an empty text when the row was recorded as non-matching or `idx` was
+/// unmatched/out-of-bounds.
+fn row_capture_at(session: &StataSession, row: Option<usize>, idx: usize) -> Option<String> {
     let row = row?;
-    let inc = session.incarnation_id();
-    let cmd = session.transcript().len();
     ROW_CAPTURES.with(|cell| {
-        let state = cell.borrow();
-        if state.incarnation.as_str() != inc || state.command != cmd {
+        let mut cell = cell.borrow_mut();
+        if !cell.is_of_command(session) || cell.last_row? <= row {
             return None;
         }
-        let last = state.last_row?;
-        if last <= row {
-            return None;
-        }
-        match state.slot_at(row) {
-            RowCapSlot::Unset => None,
-            RowCapSlot::Empty => Some(None),
-            RowCapSlot::Matched {
-                group_start,
-                group_len,
-                ..
-            } => {
-                if idx >= group_len {
-                    Some(None)
-                } else {
-                    match state.groups[group_start + idx] {
-                        Some((lo, hi)) => Some(Some(state.text_buf[lo..hi].to_string())),
-                        None => Some(None),
-                    }
-                }
-            }
-        }
+        let state = Rc::make_mut(&mut cell);
+        state.settle();
+        state.group_at(row, idx).map(str::to_string)
     })
 }
 
@@ -2000,10 +2143,7 @@ fn fn_regexs(
         StataNum::Finite(v) if (0.0..1e6).contains(&v) => v.trunc() as usize,
         _ => return Ok(StataValue::Str(String::new())),
     };
-    let capture = match row_capture_at(session, row, idx) {
-        Some(found) => found,
-        None => session.last_regex_capture(idx),
-    };
+    let capture = row_capture_at(session, row, idx).or_else(|| session.last_regex_capture(idx));
     Ok(StataValue::Str(capture.unwrap_or_default()))
 }
 
@@ -3109,17 +3249,48 @@ pub(crate) fn format_parsed(value: StataNum, parsed: &DisplayFormat) -> Option<S
     Some(if left { pad_right(&text, width) } else { text })
 }
 
+/// Append what [`format_parsed`] gives to `out`, nothing for a format that no number can have.
+pub(crate) fn write_parsed(out: &mut Vec<u8>, value: StataNum, parsed: &DisplayFormat) {
+    if let (
+        StataNum::Finite(x),
+        DisplayFormat::Numeric {
+            kind,
+            width,
+            decimals,
+            comma,
+            euro_comma: false,
+            left: false,
+            zero_pad: false,
+        },
+    ) = (value, parsed)
+    {
+        match kind {
+            NumericKind::General if *decimals == 0 => {
+                return write_render_g(out, x, *width, *comma);
+            }
+            NumericKind::Fixed if write_exact_f(out, x, *width, *decimals, *comma) => return,
+            _ => {}
+        }
+    }
+    if let Some(text) = format_parsed(value, parsed) {
+        out.extend_from_slice(text.as_bytes());
+    }
+}
+
 /// Render a numeric value with a Stata display format, right-justified to the format's display
 /// width (as Stata shows it in a fixed-width column).
 #[must_use]
 pub fn format_display_padded(value: StataNum, fmt: &str) -> Option<String> {
-    let parsed = parse_display_format(fmt)?;
+    format_parsed_padded(value, &parse_display_format(fmt)?)
+}
+
+/// [`format_display_padded`] with a parsed format.
+pub(crate) fn format_parsed_padded(value: StataNum, parsed: &DisplayFormat) -> Option<String> {
     if matches!(parsed, DisplayFormat::Str { .. }) {
         return None;
     }
-    let text = render_with(&parsed, value);
-    let width = display_width(&parsed);
-    Some(pad_left(&text, width))
+    let text = render_with(parsed, value);
+    Some(pad_left(&text, display_width(parsed)))
 }
 
 fn pad_left(text: &str, width: usize) -> String {
@@ -3127,7 +3298,10 @@ fn pad_left(text: &str, width: usize) -> String {
     if len >= width {
         text.to_string()
     } else {
-        format!("{}{text}", " ".repeat(width - len))
+        let mut out = String::with_capacity(text.len() + width - len);
+        out.extend(std::iter::repeat_n(' ', width - len));
+        out.push_str(text);
+        out
     }
 }
 
@@ -3177,6 +3351,9 @@ pub fn write_display_trimmed(out: &mut String, fmt: &DisplayFormat, x: f64) -> b
                 match kind {
                     NumericKind::General if *decimals == 0 => {
                         write_render_g(out, x, *width, *comma);
+                        return true;
+                    }
+                    NumericKind::Fixed if write_exact_f(out, x, *width, *decimals, *comma) => {
                         return true;
                     }
                     NumericKind::Fixed if !*comma && *decimals <= 20 && x != 0.0 => {
@@ -3310,6 +3487,36 @@ fn render_with(fmt: &DisplayFormat, value: StataNum) -> String {
     }
 }
 
+/// Where the text of a number is written to: ASCII characters.
+trait Numerals {
+    fn byte(&mut self, byte: u8);
+    fn text(&mut self, text: &str);
+}
+
+impl Numerals for String {
+    #[inline]
+    fn byte(&mut self, byte: u8) {
+        self.push(char::from(byte));
+    }
+
+    #[inline]
+    fn text(&mut self, text: &str) {
+        self.push_str(text);
+    }
+}
+
+impl Numerals for Vec<u8> {
+    #[inline]
+    fn byte(&mut self, byte: u8) {
+        self.push(byte);
+    }
+
+    #[inline]
+    fn text(&mut self, text: &str) {
+        self.extend_from_slice(text.as_bytes());
+    }
+}
+
 struct StackBuf<const N: usize> {
     buf: [u8; N],
     len: usize,
@@ -3346,10 +3553,24 @@ const SIG: usize = 19;
 /// The most places `%w.df` fills without an exponent, however large `w` is.
 const FIXED_MAX: usize = 26;
 
+/// The powers of ten below 2^64.
+const TEN: [u64; 20] = {
+    let mut powers = [1; 20];
+    let mut k = 1;
+    while k < powers.len() {
+        powers[k] = powers[k - 1] * 10;
+        k += 1;
+    }
+    powers
+};
+
 /// The first `SIG` decimal digits of a positive finite double: value = d0.d1d2... × 10^exp.
 /// Any requested digit beyond them is implicitly `0`.
 struct Digits {
-    digits: [u8; SIG],
+    /// The digits that are known, as one number.
+    number: u64,
+    known: usize,
+    /// How many are asked for.
     len: usize,
     exp: i32,
 }
@@ -3357,69 +3578,43 @@ struct Digits {
 impl Digits {
     fn new(a: f64) -> Self {
         use std::fmt::Write as _;
-        if let Some((mut number, exp)) = crate::runtime::exact_digits::nineteen_digits(a) {
-            let mut digits = [0u8; SIG];
-            for digit in digits.iter_mut().rev() {
-                *digit = (number % 10) as u8;
-                number /= 10;
-            }
-            return Self {
-                digits,
-                len: SIG,
-                exp,
-            };
-        }
-        let mut buf = StackBuf::<32>::new();
-        let _ = write!(&mut buf, "{a:.0$e}", SIG - 1);
-        let (mantissa, exp) = buf.as_str().split_once('e').unwrap_or(("0", "0"));
-        let mut digits = [0u8; SIG];
-        let numerals = mantissa.bytes().filter(u8::is_ascii_digit);
-        for (digit, numeral) in digits.iter_mut().zip(numerals) {
-            *digit = numeral - b'0';
-        }
+        let (number, exp) = crate::runtime::exact_digits::nineteen_digits(a).unwrap_or_else(|| {
+            let mut buf = StackBuf::<32>::new();
+            let _ = write!(&mut buf, "{a:.0$e}", SIG - 1);
+            let (mantissa, exp) = buf.as_str().split_once('e').unwrap_or(("0", "0"));
+            let numerals = mantissa.bytes().filter(u8::is_ascii_digit);
+            let number = numerals.fold(0, |number, b| number * 10 + u64::from(b - b'0'));
+            (number, exp.parse().unwrap_or(0))
+        });
         Self {
-            digits,
+            number,
+            known: SIG,
             len: SIG,
-            exp: exp.parse().unwrap_or(0),
+            exp,
         }
     }
 
     #[inline]
     fn digit(&self, idx: usize) -> u8 {
-        self.digits.get(idx).copied().unwrap_or(0)
+        if idx >= self.known {
+            return 0;
+        }
+        (self.number / TEN[self.known - 1 - idx] % 10) as u8
     }
 
     /// Round half-up to `n >= 1` significant digits.
     fn round_sig(&self, n: usize) -> Self {
-        let mut digits = [0u8; SIG];
-        let copy_len = n.min(SIG);
-        digits[..copy_len].copy_from_slice(&self.digits[..copy_len]);
-        let mut exp = self.exp;
-        if self.digit(n) >= 5 {
-            let mut i = n;
-            loop {
-                if i == 0 {
-                    if n > 1 {
-                        digits.copy_within(0..n - 1, 1);
-                    }
-                    digits[0] = 1;
-                    exp += 1;
-                    break;
-                }
-                i -= 1;
-                if digits[i] == 9 {
-                    digits[i] = 0;
-                } else {
-                    digits[i] += 1;
-                    break;
-                }
+        let mut rounded = Self { len: n, ..*self };
+        if n < self.known {
+            let cut = TEN[self.known - n];
+            rounded.known = n;
+            rounded.number = self.number / cut + u64::from(self.number % cut >= cut / 2);
+            if rounded.number == TEN[n] {
+                rounded.number = TEN[n - 1];
+                rounded.exp += 1;
             }
         }
-        Self {
-            digits,
-            len: n,
-            exp,
-        }
+        rounded
     }
 
     /// Round half-up to `decimals` places after the decimal point; `None` when it rounds to 0.
@@ -3428,10 +3623,9 @@ impl Digits {
         if keep >= 1 {
             Some(self.round_sig(keep as usize))
         } else if keep == 0 && self.digit(0) >= 5 {
-            let mut digits = [0u8; SIG];
-            digits[0] = 1;
             Some(Self {
-                digits,
+                number: 1,
+                known: 1,
                 len: 1,
                 exp: -decimals,
             })
@@ -3440,35 +3634,48 @@ impl Digits {
         }
     }
 
-    #[inline]
-    fn digit_at_power(&self, power: i32) -> u8 {
-        let idx = self.exp - power;
-        if idx < 0 { 0 } else { self.digit(idx as usize) }
+    /// The first `SIG` digits as characters.
+    fn numerals(&self) -> [u8; SIG] {
+        let mut numerals = [b'0'; SIG];
+        let mut number = self.number;
+        for numeral in numerals[..self.known].iter_mut().rev() {
+            *numeral = b'0' + (number % 10) as u8;
+            number /= 10;
+        }
+        numerals
     }
 
+    /// The digits of the powers of ten in `powers`, from the first on, as characters.
+    fn numerals_at(&self, powers: impl Iterator<Item = i32>) -> impl Iterator<Item = u8> {
+        let (numerals, exp) = (self.numerals(), self.exp);
+        powers.map(move |power| {
+            let place = usize::try_from(exp - power).ok();
+            let known = place.and_then(|place| numerals.get(place));
+            known.copied().unwrap_or(b'0')
+        })
+    }
+
+    /// `decimals` without the zeros at the end.
     fn trimmed_frac_len(&self, decimals: usize) -> usize {
-        let mut len = decimals;
-        while len > 0 && self.digit_at_power(-(len as i32)) == 0 {
-            len -= 1;
+        let (mut number, mut last) = (self.number, self.exp - self.known as i32 + 1);
+        if number == 0 {
+            return 0;
         }
-        len
+        while number % 10 == 0 {
+            number /= 10;
+            last += 1;
+        }
+        decimals.min(usize::try_from(-last).unwrap_or(0))
     }
 
     /// Fixed-point rendering with exactly `decimals` fraction digits (`int.frac`).
     fn fixed(&self, decimals: usize) -> (String, String) {
-        let mut int_part = String::new();
-        if self.exp < 0 {
-            int_part.push('0');
-        } else {
-            for power in (0..=self.exp).rev() {
-                int_part.push(char::from(b'0' + self.digit_at_power(power)));
-            }
-        }
-        let mut frac = String::new();
-        for p in 1..=decimals as i32 {
-            frac.push(char::from(b'0' + self.digit_at_power(-p)));
-        }
-        (int_part, frac)
+        let int_part = self.numerals_at((0..=self.exp.max(0)).rev());
+        let frac = self.numerals_at((1..=decimals as i32).map(|place| -place));
+        (
+            int_part.map(char::from).collect(),
+            frac.map(char::from).collect(),
+        )
     }
 }
 
@@ -3489,24 +3696,35 @@ fn exp_mantissa_decimals(width: usize, exp: i32) -> usize {
 }
 
 fn write_render_exp_auto(
-    out: &mut String,
+    out: &mut impl Numerals,
     exact: &Digits,
     width: usize,
     max_decimals: Option<usize>,
 ) {
-    use std::fmt::Write as _;
     // The exponent before the rounding decides: `9.96e-100` is `1.0e-99` in `%9.2e`.
     let room = exp_mantissa_decimals(width, exact.exp);
-    let rounded = exact.round_sig(max_decimals.map_or(room, |m| room.min(m)) + 1);
-    out.push(char::from(b'0' + rounded.digit(0)));
-    out.push('.');
+    write_exp(
+        out,
+        &exact.round_sig(max_decimals.map_or(room, |m| room.min(m)) + 1),
+    );
+}
+
+/// `d.ddde+XX` with all the digits that `rounded` was rounded to.
+fn write_exp(out: &mut impl Numerals, rounded: &Digits) {
+    let numerals = rounded.numerals();
+    out.byte(numerals[0]);
+    out.byte(b'.');
     for i in 1..rounded.len {
-        out.push(char::from(b'0' + rounded.digit(i)));
+        out.byte(numerals.get(i).copied().unwrap_or(b'0'));
     }
-    let sign = if rounded.exp < 0 { '-' } else { '+' };
-    out.push('e');
-    out.push(sign);
-    let _ = write!(out, "{:02}", rounded.exp.unsigned_abs());
+    out.byte(b'e');
+    out.byte(if rounded.exp < 0 { b'-' } else { b'+' });
+    let exp = rounded.exp.unsigned_abs();
+    if exp >= 100 {
+        out.byte(b'0' + (exp / 100) as u8);
+    }
+    out.byte(b'0' + (exp / 10 % 10) as u8);
+    out.byte(b'0' + (exp % 10) as u8);
 }
 
 /// Stata-style exponential rendering of `|x|` (half-up rounding) with the `%w.0g` mantissa rule,
@@ -3550,27 +3768,28 @@ fn general_fixed(exact: &Digits, width: usize) -> Option<(Digits, usize)> {
 
 /// Write `value` with up to `decimals` decimals, without trailing zeros and without a `0`
 /// before the point.
-fn write_fixed(out: &mut String, value: &Digits, decimals: usize, comma: bool) {
-    for power in (0..=value.exp).rev() {
-        out.push(char::from(b'0' + value.digit_at_power(power)));
-        if comma && power > 0 && power % 3 == 0 {
-            out.push(',');
-        }
-    }
+fn write_fixed(out: &mut impl Numerals, value: &Digits, decimals: usize, comma: bool) {
     let decimals = value.trimmed_frac_len(decimals) as i32;
-    if decimals > 0 {
-        out.push('.');
+    let whole = value.exp.max(-1);
+    let numerals = value.numerals_at((-decimals..=whole).rev());
+    if whole < 0 && decimals > 0 {
+        out.byte(b'.');
     }
-    for p in 1..=decimals {
-        out.push(char::from(b'0' + value.digit_at_power(-p)));
+    for (power, numeral) in (-decimals..=whole).rev().zip(numerals) {
+        out.byte(numeral);
+        if power == 0 && decimals > 0 {
+            out.byte(b'.');
+        } else if comma && power > 0 && power % 3 == 0 {
+            out.byte(b',');
+        }
     }
 }
 
 /// `%w.0g` of `x`. The commas of `%w.0gc` take their places from the digits; they are left out
 /// where that would need an exponent, and from 16 integer digits.
-fn write_render_g(out: &mut String, x: f64, width: usize, comma: bool) {
+fn write_render_g(out: &mut impl Numerals, x: f64, width: usize, comma: bool) {
     if x < 0.0 {
-        out.push('-');
+        out.byte(b'-');
     }
     let ax = x.abs();
     // Fast path for integers that need neither rounding nor an exponent.
@@ -3595,7 +3814,7 @@ fn write_render_g(out: &mut String, x: f64, width: usize, comma: bool) {
         }
         let commas = buf.len() - pos - len;
         if width >= commas + len.max(2) + 2 {
-            out.push_str(std::str::from_utf8(&buf[pos..]).expect("ASCII integer digits"));
+            out.text(std::str::from_utf8(&buf[pos..]).expect("ASCII integer digits"));
             return;
         }
     }
@@ -3639,17 +3858,8 @@ fn fraction_text(exact: &Digits, decimals: i32) -> String {
 
 /// `d.ddde+XX` with exactly `decimals` mantissa decimals (half-up on the exact value).
 fn exp_text(exact: &Digits, decimals: usize) -> String {
-    use std::fmt::Write as _;
-    let rounded = exact.round_sig(decimals + 1);
     let mut out = String::with_capacity(decimals + 8);
-    out.push(char::from(b'0' + rounded.digit(0)));
-    out.push('.');
-    for i in 1..rounded.len {
-        out.push(char::from(b'0' + rounded.digit(i)));
-    }
-    out.push('e');
-    out.push(if rounded.exp < 0 { '-' } else { '+' });
-    let _ = write!(out, "{:02}", rounded.exp.unsigned_abs());
+    write_exp(&mut out, &exact.round_sig(decimals + 1));
     out
 }
 
@@ -3748,13 +3958,99 @@ fn render_g_digits(x: f64, width: usize, d: usize, comma: bool) -> String {
     format!("{sign}{body}")
 }
 
+/// [`render_f`] in whole numbers, which is quick. `false` without a character written for numbers
+/// that take an exponent or have too many digits here.
+///
+/// Nothing is estimated: `x` times a power of ten is a whole number divided by a power of two.
+fn write_exact_f(
+    out: &mut impl Numerals,
+    x: f64,
+    width: usize,
+    decimals: usize,
+    comma: bool,
+) -> bool {
+    let a = x.abs();
+    if decimals > 15 || a >= 1e18 {
+        return false;
+    }
+    let bits = a.to_bits();
+    let shift = (bits >> 52) as i32 - 1075;
+    let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
+    let scaled = u128::from(mantissa) * u128::from(TEN[decimals]);
+    let number = match shift {
+        0.. => scaled << shift,
+        -127..=-1 => {
+            let half = 1_u128 << (-shift - 1);
+            let (number, rest) = (scaled >> -shift, scaled & (2 * half - 1));
+            number + u128::from(rest > half || (rest == half && number % 2 == 1))
+        }
+        // Zero, or far too small for a digit.
+        _ => 0,
+    };
+    let Ok(number) = u64::try_from(number) else {
+        return false;
+    };
+    let digits = |number: u64| number.checked_ilog10().map_or(1, |log| log as usize + 1);
+    let (whole, part) = (number / TEN[decimals], number % TEN[decimals]);
+    let sign = usize::from(x < 0.0);
+    let tail = if decimals > 0 { decimals + 1 } else { 0 };
+    let shown = sign + digits(whole) + (digits(whole) - 1) / 3 + tail;
+    let comma = comma && shown <= width.min(FIXED_MAX);
+    let below_one = a > 0.0 && a < 1.0;
+    if !comma && !below_one && sign + digits(a as u64) + tail > width.clamp(8, FIXED_MAX) {
+        return false;
+    }
+    let mut text = [0; 40];
+    let mut start = text.len();
+    let mut put = |b: u8| {
+        start -= 1;
+        text[start] = b;
+    };
+    let mut rest = part;
+    for _ in 0..decimals {
+        put(b'0' + (rest % 10) as u8);
+        rest /= 10;
+    }
+    if decimals > 0 {
+        put(b'.');
+    }
+    let (mut rest, mut place) = (whole, 0);
+    loop {
+        if comma && place > 0 && place % 3 == 0 {
+            put(b',');
+        }
+        put(b'0' + (rest % 10) as u8);
+        (rest, place) = (rest / 10, place + 1);
+        if rest == 0 {
+            break;
+        }
+    }
+    if x < 0.0 {
+        put(b'-');
+    }
+    out.text(std::str::from_utf8(&text[start..]).unwrap_or_default());
+    true
+}
+
 /// `%w.df` rendering (unpadded): round-half-even fixed point. A number whose digits before the
 /// rounding need more than `w` places (at least 8, at most 26) takes an exponent, one below 1
 /// never does; commas are shown where the result has room for them.
 fn render_f(x: f64, width: usize, decimals: usize, comma: bool) -> String {
+    let mut out = String::new();
+    if write_exact_f(&mut out, x, width, decimals, comma) {
+        return out;
+    }
+    render_any_f(x, width, decimals, comma)
+}
+
+/// [`render_f`] of any number.
+fn render_any_f(x: f64, width: usize, decimals: usize, comma: bool) -> String {
+    use std::fmt::Write as _;
     let decimals = if decimals > FIXED_MAX { 0 } else { decimals };
     let x = if x == 0.0 { 0.0 } else { x };
-    let plain = format!("{x:.decimals$}");
+    // With room for all of it: asking for more memory costs as much as the digits.
+    let mut plain = String::with_capacity(width.clamp(8, 32));
+    let _ = write!(plain, "{x:.decimals$}");
     let sign = if x < 0.0 { "-" } else { "" };
     if comma {
         let body = &plain[sign.len()..];
@@ -4126,6 +4422,96 @@ mod tests {
         format_display(StataNum::Finite(x), fmt).expect("valid format")
     }
 
+    /// Numbers of every size, with ties and neighbours of powers of ten.
+    fn numbers() -> Vec<f64> {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut numbers = vec![0.0, 5e-324, 1e-300, 0.5, 1.5, 2.5, 0.125, 0.375, 1e17, 1e18];
+        for power in -20..=20 {
+            let ten = 10_f64.powi(power);
+            numbers.extend([ten.next_down(), ten, ten.next_up(), 0.5 * ten, 9.995 * ten]);
+        }
+        for _ in 0..3000 {
+            let (whole, scale) = (
+                random() % 1_000_000_007,
+                10_f64.powi((random() % 14) as i32),
+            );
+            numbers.push(whole as f64 / scale);
+            numbers.push((random() % 4096) as f64 / 64.0);
+            numbers.push(f64::from_bits(random() % (0x7ff << 52)));
+        }
+        let negative: Vec<f64> = numbers.iter().map(|x| -x).collect();
+        numbers.extend(negative);
+        numbers
+    }
+
+    #[test]
+    fn fixed_numbers_from_whole_numbers_are_those_of_the_library() {
+        let mut quick = 0;
+        for x in numbers() {
+            for (width, decimals) in [(9, 0), (9, 2), (12, 4), (4, 1), (20, 15), (3, 2), (26, 8)] {
+                for comma in [false, true] {
+                    let mut text = String::new();
+                    if write_exact_f(&mut text, x, width, decimals, comma) {
+                        let wanted = render_any_f(x, width, decimals, comma);
+                        assert_eq!(text, wanted, "{x:e} in %{width}.{decimals}f, {comma}");
+                        quick += 1;
+                    } else {
+                        assert_eq!(text, "");
+                    }
+                }
+            }
+        }
+        assert!(quick > 100_000, "{quick}");
+    }
+
+    /// Against digits that are taken from the text of the number and rounded one by one.
+    #[test]
+    fn rounded_digits_are_those_of_the_text() {
+        for x in numbers().into_iter().filter(|x| *x > 0.0) {
+            let text = format!("{x:.18e}");
+            let (mantissa, exp) = text.split_once('e').unwrap();
+            let digits: Vec<u8> = mantissa.bytes().filter(u8::is_ascii_digit).collect();
+            let exact = Digits::new(x);
+            assert_eq!(exact.numerals(), digits[..]);
+            for n in 1..=22 {
+                let mut wanted = digits.clone();
+                wanted.resize(23, b'0');
+                let mut wanted_exp: i32 = exp.parse().unwrap();
+                let up = wanted[n] >= b'5';
+                wanted.truncate(n);
+                if up {
+                    let nines = wanted
+                        .iter()
+                        .rev()
+                        .take_while(|digit| **digit == b'9')
+                        .count();
+                    wanted.truncate(n - nines);
+                    match wanted.last_mut() {
+                        Some(last) => *last += 1,
+                        None => {
+                            wanted.push(b'1');
+                            wanted_exp += 1;
+                        }
+                    }
+                    wanted.resize(n, b'0');
+                }
+                let rounded = exact.round_sig(n);
+                let is: Vec<u8> = (0..n).map(|k| b'0' + rounded.digit(k)).collect();
+                assert_eq!(
+                    (is, rounded.exp, rounded.len),
+                    (wanted, wanted_exp, n),
+                    "{x:e}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn general_format_matches_stata() {
         assert_eq!(g(1.0 / 3.0, "%9.0g"), ".3333333");
@@ -4275,7 +4661,7 @@ mod tests {
         });
         assert_eq!(
             row_capture_at(&session, Some(5), 1),
-            Some(Some("grp-5".to_string()))
+            Some("grp-5".to_string())
         );
 
         // 2. High-offset pass followed by low-offset pass resets `base_row` instead of spilling
@@ -4292,7 +4678,7 @@ mod tests {
         });
         assert_eq!(
             row_capture_at(&session, Some(0), 0),
-            Some(Some("low0".to_string()))
+            Some("low0".to_string())
         );
 
         // 3. Repeated 1-row overwrites (`N == 1`, `row == last_row`) and chained same-row

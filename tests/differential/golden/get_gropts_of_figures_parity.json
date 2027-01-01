@@ -1,0 +1,1600 @@
+{
+  "schema_version": 1,
+  "case_id": "get_gropts_of_figures_parity",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 194,
+      "variables": [
+        {
+          "name": "key",
+          "storage_type": {
+            "kind": "str",
+            "width": 32
+          },
+          "label": null,
+          "display_format": "%32s",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "str",
+              "value": "c0"
+            },
+            {
+              "kind": "str",
+              "value": "c0"
+            },
+            {
+              "kind": "str",
+              "value": "c0"
+            },
+            {
+              "kind": "str",
+              "value": "c0"
+            },
+            {
+              "kind": "str",
+              "value": "c0"
+            },
+            {
+              "kind": "str",
+              "value": "c0"
+            },
+            {
+              "kind": "str",
+              "value": "c0"
+            },
+            {
+              "kind": "str",
+              "value": "c0"
+            },
+            {
+              "kind": "str",
+              "value": "c0"
+            },
+            {
+              "kind": "str",
+              "value": "c1"
+            },
+            {
+              "kind": "str",
+              "value": "c1"
+            },
+            {
+              "kind": "str",
+              "value": "c1"
+            },
+            {
+              "kind": "str",
+              "value": "c1"
+            },
+            {
+              "kind": "str",
+              "value": "c1"
+            },
+            {
+              "kind": "str",
+              "value": "c1"
+            },
+            {
+              "kind": "str",
+              "value": "c2"
+            },
+            {
+              "kind": "str",
+              "value": "c2"
+            },
+            {
+              "kind": "str",
+              "value": "c2"
+            },
+            {
+              "kind": "str",
+              "value": "c2"
+            },
+            {
+              "kind": "str",
+              "value": "c2"
+            },
+            {
+              "kind": "str",
+              "value": "c2"
+            },
+            {
+              "kind": "str",
+              "value": "c3"
+            },
+            {
+              "kind": "str",
+              "value": "c3"
+            },
+            {
+              "kind": "str",
+              "value": "c3"
+            },
+            {
+              "kind": "str",
+              "value": "c3"
+            },
+            {
+              "kind": "str",
+              "value": "c3"
+            },
+            {
+              "kind": "str",
+              "value": "c3"
+            },
+            {
+              "kind": "str",
+              "value": "c4"
+            },
+            {
+              "kind": "str",
+              "value": "c4"
+            },
+            {
+              "kind": "str",
+              "value": "c4"
+            },
+            {
+              "kind": "str",
+              "value": "c4"
+            },
+            {
+              "kind": "str",
+              "value": "c4"
+            },
+            {
+              "kind": "str",
+              "value": "c4"
+            },
+            {
+              "kind": "str",
+              "value": "c5"
+            },
+            {
+              "kind": "str",
+              "value": "c5"
+            },
+            {
+              "kind": "str",
+              "value": "c5"
+            },
+            {
+              "kind": "str",
+              "value": "c5"
+            },
+            {
+              "kind": "str",
+              "value": "c5"
+            },
+            {
+              "kind": "str",
+              "value": "c5"
+            },
+            {
+              "kind": "str",
+              "value": "c6"
+            },
+            {
+              "kind": "str",
+              "value": "c6"
+            },
+            {
+              "kind": "str",
+              "value": "c6"
+            },
+            {
+              "kind": "str",
+              "value": "c6"
+            },
+            {
+              "kind": "str",
+              "value": "c6"
+            },
+            {
+              "kind": "str",
+              "value": "c6"
+            },
+            {
+              "kind": "str",
+              "value": "c7"
+            },
+            {
+              "kind": "str",
+              "value": "c7"
+            },
+            {
+              "kind": "str",
+              "value": "c7"
+            },
+            {
+              "kind": "str",
+              "value": "c7"
+            },
+            {
+              "kind": "str",
+              "value": "c7"
+            },
+            {
+              "kind": "str",
+              "value": "c8"
+            },
+            {
+              "kind": "str",
+              "value": "c8"
+            },
+            {
+              "kind": "str",
+              "value": "c8"
+            },
+            {
+              "kind": "str",
+              "value": "c8"
+            },
+            {
+              "kind": "str",
+              "value": "c8"
+            },
+            {
+              "kind": "str",
+              "value": "c8"
+            },
+            {
+              "kind": "str",
+              "value": "c9"
+            },
+            {
+              "kind": "str",
+              "value": "c9"
+            },
+            {
+              "kind": "str",
+              "value": "c9"
+            },
+            {
+              "kind": "str",
+              "value": "c9"
+            },
+            {
+              "kind": "str",
+              "value": "c9"
+            },
+            {
+              "kind": "str",
+              "value": "c9"
+            },
+            {
+              "kind": "str",
+              "value": "c10"
+            },
+            {
+              "kind": "str",
+              "value": "c10"
+            },
+            {
+              "kind": "str",
+              "value": "c10"
+            },
+            {
+              "kind": "str",
+              "value": "c10"
+            },
+            {
+              "kind": "str",
+              "value": "c10"
+            },
+            {
+              "kind": "str",
+              "value": "c10"
+            },
+            {
+              "kind": "str",
+              "value": "c11"
+            },
+            {
+              "kind": "str",
+              "value": "c11"
+            },
+            {
+              "kind": "str",
+              "value": "c11"
+            },
+            {
+              "kind": "str",
+              "value": "c11"
+            },
+            {
+              "kind": "str",
+              "value": "c11"
+            },
+            {
+              "kind": "str",
+              "value": "c11"
+            },
+            {
+              "kind": "str",
+              "value": "c12"
+            },
+            {
+              "kind": "str",
+              "value": "c12"
+            },
+            {
+              "kind": "str",
+              "value": "c12"
+            },
+            {
+              "kind": "str",
+              "value": "c12"
+            },
+            {
+              "kind": "str",
+              "value": "c12"
+            },
+            {
+              "kind": "str",
+              "value": "c13"
+            },
+            {
+              "kind": "str",
+              "value": "c13"
+            },
+            {
+              "kind": "str",
+              "value": "c13"
+            },
+            {
+              "kind": "str",
+              "value": "c13"
+            },
+            {
+              "kind": "str",
+              "value": "c13"
+            },
+            {
+              "kind": "str",
+              "value": "c13"
+            },
+            {
+              "kind": "str",
+              "value": "c14"
+            },
+            {
+              "kind": "str",
+              "value": "c14"
+            },
+            {
+              "kind": "str",
+              "value": "c14"
+            },
+            {
+              "kind": "str",
+              "value": "c14"
+            },
+            {
+              "kind": "str",
+              "value": "c14"
+            },
+            {
+              "kind": "str",
+              "value": "c14"
+            },
+            {
+              "kind": "str",
+              "value": "c14"
+            },
+            {
+              "kind": "str",
+              "value": "c14"
+            },
+            {
+              "kind": "str",
+              "value": "c15"
+            },
+            {
+              "kind": "str",
+              "value": "c15"
+            },
+            {
+              "kind": "str",
+              "value": "c15"
+            },
+            {
+              "kind": "str",
+              "value": "c15"
+            },
+            {
+              "kind": "str",
+              "value": "c15"
+            },
+            {
+              "kind": "str",
+              "value": "c15"
+            },
+            {
+              "kind": "str",
+              "value": "c16"
+            },
+            {
+              "kind": "str",
+              "value": "c16"
+            },
+            {
+              "kind": "str",
+              "value": "c16"
+            },
+            {
+              "kind": "str",
+              "value": "c16"
+            },
+            {
+              "kind": "str",
+              "value": "c16"
+            },
+            {
+              "kind": "str",
+              "value": "c16"
+            },
+            {
+              "kind": "str",
+              "value": "c17"
+            },
+            {
+              "kind": "str",
+              "value": "c17"
+            },
+            {
+              "kind": "str",
+              "value": "c17"
+            },
+            {
+              "kind": "str",
+              "value": "c17"
+            },
+            {
+              "kind": "str",
+              "value": "c17"
+            },
+            {
+              "kind": "str",
+              "value": "c17"
+            },
+            {
+              "kind": "str",
+              "value": "c17"
+            },
+            {
+              "kind": "str",
+              "value": "c17"
+            },
+            {
+              "kind": "str",
+              "value": "c17"
+            },
+            {
+              "kind": "str",
+              "value": "c17"
+            },
+            {
+              "kind": "str",
+              "value": "c18"
+            },
+            {
+              "kind": "str",
+              "value": "c18"
+            },
+            {
+              "kind": "str",
+              "value": "c18"
+            },
+            {
+              "kind": "str",
+              "value": "c18"
+            },
+            {
+              "kind": "str",
+              "value": "c18"
+            },
+            {
+              "kind": "str",
+              "value": "c18"
+            },
+            {
+              "kind": "str",
+              "value": "c19"
+            },
+            {
+              "kind": "str",
+              "value": "c19"
+            },
+            {
+              "kind": "str",
+              "value": "c19"
+            },
+            {
+              "kind": "str",
+              "value": "c19"
+            },
+            {
+              "kind": "str",
+              "value": "c19"
+            },
+            {
+              "kind": "str",
+              "value": "c19"
+            },
+            {
+              "kind": "str",
+              "value": "c20"
+            },
+            {
+              "kind": "str",
+              "value": "c20"
+            },
+            {
+              "kind": "str",
+              "value": "c20"
+            },
+            {
+              "kind": "str",
+              "value": "c20"
+            },
+            {
+              "kind": "str",
+              "value": "c20"
+            },
+            {
+              "kind": "str",
+              "value": "c20"
+            },
+            {
+              "kind": "str",
+              "value": "c21"
+            },
+            {
+              "kind": "str",
+              "value": "c21"
+            },
+            {
+              "kind": "str",
+              "value": "c21"
+            },
+            {
+              "kind": "str",
+              "value": "c21"
+            },
+            {
+              "kind": "str",
+              "value": "c21"
+            },
+            {
+              "kind": "str",
+              "value": "c21"
+            },
+            {
+              "kind": "str",
+              "value": "c21"
+            },
+            {
+              "kind": "str",
+              "value": "c21"
+            },
+            {
+              "kind": "str",
+              "value": "c21"
+            },
+            {
+              "kind": "str",
+              "value": "c22"
+            },
+            {
+              "kind": "str",
+              "value": "c22"
+            },
+            {
+              "kind": "str",
+              "value": "c22"
+            },
+            {
+              "kind": "str",
+              "value": "c22"
+            },
+            {
+              "kind": "str",
+              "value": "c22"
+            },
+            {
+              "kind": "str",
+              "value": "c22"
+            },
+            {
+              "kind": "str",
+              "value": "c23"
+            },
+            {
+              "kind": "str",
+              "value": "c23"
+            },
+            {
+              "kind": "str",
+              "value": "c23"
+            },
+            {
+              "kind": "str",
+              "value": "c23"
+            },
+            {
+              "kind": "str",
+              "value": "c23"
+            },
+            {
+              "kind": "str",
+              "value": "c23"
+            },
+            {
+              "kind": "str",
+              "value": "c24"
+            },
+            {
+              "kind": "str",
+              "value": "c24"
+            },
+            {
+              "kind": "str",
+              "value": "c24"
+            },
+            {
+              "kind": "str",
+              "value": "c24"
+            },
+            {
+              "kind": "str",
+              "value": "c24"
+            },
+            {
+              "kind": "str",
+              "value": "c24"
+            },
+            {
+              "kind": "str",
+              "value": "c25"
+            },
+            {
+              "kind": "str",
+              "value": "c25"
+            },
+            {
+              "kind": "str",
+              "value": "c25"
+            },
+            {
+              "kind": "str",
+              "value": "c25"
+            },
+            {
+              "kind": "str",
+              "value": "c25"
+            },
+            {
+              "kind": "str",
+              "value": "c25"
+            },
+            {
+              "kind": "str",
+              "value": "c26"
+            },
+            {
+              "kind": "str",
+              "value": "c26"
+            },
+            {
+              "kind": "str",
+              "value": "c26"
+            },
+            {
+              "kind": "str",
+              "value": "c26"
+            },
+            {
+              "kind": "str",
+              "value": "c26"
+            },
+            {
+              "kind": "str",
+              "value": "c26"
+            },
+            {
+              "kind": "str",
+              "value": "c27"
+            },
+            {
+              "kind": "str",
+              "value": "c27"
+            },
+            {
+              "kind": "str",
+              "value": "c27"
+            },
+            {
+              "kind": "str",
+              "value": "c28"
+            },
+            {
+              "kind": "str",
+              "value": "c28"
+            },
+            {
+              "kind": "str",
+              "value": "c28"
+            },
+            {
+              "kind": "str",
+              "value": "c29"
+            },
+            {
+              "kind": "str",
+              "value": "c29"
+            },
+            {
+              "kind": "str",
+              "value": "c29"
+            },
+            {
+              "kind": "str",
+              "value": "c29"
+            },
+            {
+              "kind": "str",
+              "value": "c29"
+            },
+            {
+              "kind": "str",
+              "value": "c29"
+            },
+            {
+              "kind": "str",
+              "value": "c999"
+            },
+            {
+              "kind": "str",
+              "value": "c999"
+            },
+            {
+              "kind": "str",
+              "value": "c999"
+            },
+            {
+              "kind": "str",
+              "value": "c999"
+            },
+            {
+              "kind": "str",
+              "value": "c999"
+            },
+            {
+              "kind": "str",
+              "value": "c999"
+            },
+            {
+              "kind": "str",
+              "value": "c999"
+            },
+            {
+              "kind": "str",
+              "value": "c999"
+            },
+            {
+              "kind": "str",
+              "value": "c999"
+            },
+            {
+              "kind": "str",
+              "value": "c999"
+            }
+          ]
+        },
+        {
+          "name": "value",
+          "storage_type": {
+            "kind": "str",
+            "width": 200
+          },
+          "label": null,
+          "display_format": "%200s",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts legend(1) recast(1) rows(1) cols(1) holes(1) iscale(1) imargin(1) legend(2) name(2) recast(2) saving(2) scale(2) scheme(2) rows(2) cols(2) holes(2) iscale(2) imargin(2) draw ycommon xcommon"
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  scale(1) scheme(1) name(1) saving(1) nodraw  r1title(1) r2title(1) l1title(1) l2title(1) t1title(1) t2title(1) b1title(1) b2title(1) note(1) caption(1) subtitle(1) title(1) ysize(1) xsize"
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts aspectratio(1) legend(1) recast(1) text(1) tlabel(1) tline(1) tmlabel(1) tmtick(1) tscale(1) ttext(1) ttick(1) ttitle(1) xlabel(1) xline(1) xmlabel(1) xmtick(1) xscale(1) xtick(1) xtitle(1)"
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  rows(1) cols(1) holes(1) imargins(1) scale(1) iscale(1) scheme(1) name(1) saving(1) colfirst altshrink ycommon xcommon commonscheme nodraw  r1title(1) r2title(1) l1title(1) l2title(1) t1"
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts legend(1) recast(1) rows(1) cols(1) holes(1) iscale(1) imargin(1) legend(2) name(2) recast(2) saving(2) scale(2) scheme(2) rows(2) cols(2) holes(2) iscale(2) imargin(2) draw ycommon xcommon"
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  scale(1) scheme(1) name(1) saving(1) nodraw  r1title(1) r2title(1) l1title(1) l2title(1) t1title(1) t2title(1) b1title(1) b2title(1) note(1) caption(1) subtitle(1) title(2) ysize(1) xsize"
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts a(1) as(1) asp(1) aspe(1) aspec(1) c(1) ca(1) g(1) gr(1) gra(1) grap(1) graph(1)."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  b1title(1) b2title(1) caption(1) graphregion(1) aspectratio(1) b1title(1) b2title(1) caption(1) graphregion(1) aspectratio(1) b1title(1) b2title(1) caption(1) graphregion(1) aspectratio(1"
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts a(1) as(1) asp(1) aspe(1) aspec(1) aspect(1) aspectr(1) aspectra(1) aspectrat(1) aspectrati(1) aspectratio(1) ca(1) g(1) gr(1) gra(1) grap(1) graph(1)."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  cols(1)  b1title(1) b2title(1) caption(1) graphregion(1) b1title(1) b2title(1) caption(1) graphregion(1) b1title(1) b2title(1) caption(1) graphregion(1) b1title(1) b2title(1) caption(1) "
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts le(1) leg(1) lege(1) legen(1) legend(1) n(1) na(1) nam(1) n(1) no(1) not(1)."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  name(1)  l1title(1) l2title(1) note(1) l1title(1) l2title(1) l1title(1) l2title(1) l1title(1) l2title(1) l1title(1) l2title(1) l1title(1) l2title(1) l1title(1) l2title(1) l1title(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts le(1) leg(1) lege(1) legen(1) legend(1) n(1) na(1) nam(1) n(1) no(1) not(1)."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  name(1)  l1title(1) l2title(1) note(1) l1title(1) l2title(1) l1title(1) l2title(1) l1title(1) l2title(1) l1title(1) l2title(1) l1title(1) l2title(1) l1title(1) l2title(1) l1title(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts p(1) pl(1) plo(1) plot(1) re(1) rec(1) reca(1) recas(1) recast(1) s(1) sa(1) savi(1) savin(1) saving(1)."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  saving(1)  r1title(1) r2title(1) plotregion(1) r1title(1) r2title(1) plotregion(1) r1title(1) r2title(1) plotregion(1) r1title(1) r2title(1) plotregion(1) r1title(1) r2title(1) plotregion"
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts p(1) pl(1) plo(1) plot(1) re(1) rec(1) reca(1) recas(1) recast(1) s(1) sa(1) savi(1) savin(1) saving(1)."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  rows(1) saving(1)  r1title(1) r2title(1) plotregion(1) r1title(1) r2title(1) plotregion(1) r1title(1) r2title(1) plotregion(1) r1title(1) r2title(1) plotregion(1) r1title(1) r2title(1) p"
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts s(1) sc(1) sca(1) scal(1) s sc sch sche schem scheme s(1) su(1)."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  scale(1)  t1title(1) t2title(1) subtitle(1) t1title(1) t2title(1) subtitle(1) t1title(1) t2title(1) subtitle(1) t1title(1) t2title(1) subtitle(1) t1title(1) t2title(1) subtitle(1) t1title"
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts s(1) sc(1) sca(1) scal(1) s sc sch sche schem scheme s(1) su(1)."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  scale(1)  t1title(1) t2title(1) subtitle(1) t1title(1) t2title(1) subtitle(1) t1title(1) t2title(1) subtitle(1) t1title(1) t2title(1) subtitle(1) t1title(1) t2title(1) subtitle(1) t1titl"
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts te(1) tex(1) tla(1) tm(1) tml(1) tmla(1)."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  t1title(1) t2title(1) title(1) tline(1) text(1) tlabel(1) tmlabel(1) t1title(1) t2title(1) title(1) tline(1) tlabel(1) tmlabel(1) t1title(1) title(1) tline(1) tlabel(1) tmlabel(1) title(1"
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts te(1) tex(1) text(1) tl(1) tla(1) tlab(1) tlabe(1) tlabel(1) tl(1) tli(1) tlin(1) tline(1) tm(1) tml(1) tmla(1) tmlab(1) tmlabe(1) tmlabel(1)."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  t1title(1) t2title(1) title(1) t1title(1) t2title(1) title(1) t1title(1) title(1) title(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts tm(1) tmt(1) tmti(1) ts(1) tt(1) tte(1) ttex(1) tt(1) tt(1)."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  t1title(1) t2title(1) title(1) ttext(1) tscale(1) ttick(1) tmtick(1) ttitle(1) t1title(1) t2title(1) tscale(1) ttick(1) tmtick(1) ttitle(1) tscale(1) ttitle(1) tscale(1) ttitle(1) ttitle("
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts tm(1) tmt(1) tmti(1) tmtic(1) tmtick(1) ts(1) tsc(1) tsca(1) tscal(1) tscale(1) tt(1) tte(1) ttex(1) ttext(1) tt(1) tti(1) ttic(1) ttick(1) tt(1) tti(1) ttit(1) ttitl(1) ttitle(1)."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  t1title(1) t2title(1) title(1) t1title(1) t2title(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts x(1) xla(1) x(1) x(1) xm(1) xml(1) xmla(1) x(1) xm(1) xmt(1) xmti(1) x(1) xs(1)."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  xline(1) xscale(1) xlabel(1) xmlabel(1) xmtick(1) xline(1) xscale(1) xlabel(1) xmlabel(1) xmtick(1) xline(1) xscale(1) xlabel(1) xmlabel(1) xline(1) xscale(1) xline(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts x(1) xl(1) xla(1) xlab(1) xlabe(1) xlabel(1) x(1) xl(1) xli(1) xlin(1) xline(1) x(1) xm(1) xml(1) xmla(1) xmlab(1) xmlabe(1) xmlabel(1) x(1) xm(1) xmt(1) xmti(1) xmtic(1) xmtick(1) x(1) xs("
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts x(1) xs(1) xsi(1) x(1) xt(1) x(1) xt(1) y(1) yla(1) y(1)."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  xsize(1) yline(1) ylabel(1) xtick(1) xtitle(1) xsize(1) yline(1) ylabel(1) xtick(1) xtitle(1) yline(1) ylabel(1) xtitle(1) yline(1) xtitle(1) yline(1) xtitle(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts x(1) xs(1) xsi(1) x(1) xt(1) xti(1) xtic(1) xtick(1) x(1) xt(1) xti(1) xtit(1) xtitl(1) xtitle(1) y(1) yl(1) yla(1) ylab(1) ylabe(1) ylabel(1) y(1) yl(1) yli(1) ylin(1) yline(1)."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  xsize(1) xsize(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts y(1) ym(1) yml(1) ymla(1) y(1) ym(1) ymt(1) ymti(1) y(1) ys(1) y(1) ys(1) ysi(1) y(1) yt(1)."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  ysize(1) yscale(1) ytick(1) ymlabel(1) ymtick(1) ytitle(1) ysize(1) yscale(1) ytick(1) ymlabel(1) ymtick(1) yscale(1) ymlabel(1) yscale(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts y(1) ym(1) yml(1) ymla(1) ymlab(1) ymlabe(1) ymlabel(1) y(1) ym(1) ymt(1) ymti(1) ymtic(1) ymtick(1) y(1) ys(1) ysc(1) ysca(1) yscal(1) yscale(1) y(1) ys(1) ysi(1) y(1) yt(1) yti(1) ytic(1)"
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  ysize(1) ysize(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts y(1) yt(1) ro(1) row(1) rows(1) c(1) co(1) col(1) cols(1) h(1) ho(1) hol(1) hole(1) holes(1) i(1) is(1) isc(1) isca(1) iscal(1) iscale(1)."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  r1title(1) ytitle(1) ytitle(1) ytitle(1) ytitle(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts y(1) yt(1) yti(1) ytit(1) ytitl(1) ytitle(1) ro(1) row(1) rows(1) co(1) col(1) cols(1) h(1) ho(1) hole(1) holes(1) i(1) is(1) isc(1) isca(1) iscal(1)."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  rows(1) cols(1) holes(1) iscale(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts i(1) im(1) ima(1) imar(1) imarg(1) imargi(1) imargin(1) n no nod nodr nodra d dr dra draw y yc yco ycom ycomm ycommo ycommon x xc xco xcom xcomm xcommo xcommon."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  nodraw."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts i(1) ima(1) imar(1) imarg(1) imargi(1) imargin(1) n no nod nodr nodra d dr dra draw y yc yco ycomm ycommo ycommon x xc xco xcomm xcommo xcommon."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  imargins(1) ycommon xcommon nodraw."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts c co com comm commo common commons commonsc commonsch commonsche commonschem commonscheme a al alt alts altsh altshr altshri altshrin altshrink c co col colf colfi colfir colfirs colfirst."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts c co comm commo common commons commonsc commonsch commonsche commonschem commonscheme a al alt alts altsh altshr altshri altshrin c co col colfi colfir colfirs colfirst."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  colfirst altshrink commonscheme."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts title(b)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts title(b)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  title(b)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts title(b)."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  note(c) title(a)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts title(b)."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  note(c) title(a)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  note(c) title(b)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts name(g)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts name(g)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts name(g)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  r1title(1) r2title(3) r1title(2)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  rows(1)  r1title(2) r2title(3)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  r1title(1) r2title(3) r1title(2)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts foo( ) foo."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  b1title(  c d ) title(  a  )."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts foo( ) foo."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  b1title(  c d ) title(  a  )."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts foo."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  b1title(  c d )."
+            },
+            {
+              "kind": "str",
+              "value": " foo  ."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  name( )  title( )."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  name( )  title( )."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  name( )."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  ylabel(1) xlabel(1) xlabel(2, add)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts xlabel(1) xlabel(2, add) ylabel(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  ylabel(1) xlabel(1) xlabel(2, add)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts noycommon noxcom nocol nocolf."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts nocol."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts noycommon noxcom nocol nocolf."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts nonodraw."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  nodraw."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts nonodraw."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  nodraw."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts nonodraw."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  nodraw."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts nonodraw foo."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts nonodraw foo."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts nonodraw foo."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  name(1)  title(a)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  name(1)  title(a)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  name(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts nodraw(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts nodraw(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts nodraw(1)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts ylabels(1) xticks(2)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts ylabels(1) xticks(2)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts ylabels(1) xticks(2)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts TItle(a)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts TItle(a)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " graphopts TItle(a)."
+            },
+            {
+              "kind": "str",
+              "value": " 198."
+            },
+            {
+              "kind": "str",
+              "value": " 198."
+            },
+            {
+              "kind": "str",
+              "value": " 198."
+            },
+            {
+              "kind": "str",
+              "value": " 198."
+            },
+            {
+              "kind": "str",
+              "value": " 198."
+            },
+            {
+              "kind": "str",
+              "value": " 198."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  title(a) title(b)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " combineopts  title(a) title(b)."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " twowayopts  title(b)."
+            },
+            {
+              "kind": "str",
+              "value": " 198."
+            },
+            {
+              "kind": "str",
+              "value": " 198."
+            },
+            {
+              "kind": "str",
+              "value": " 198."
+            },
+            {
+              "kind": "str",
+              "value": " 198."
+            },
+            {
+              "kind": "str",
+              "value": " 0."
+            },
+            {
+              "kind": "str",
+              "value": " byopts title(  a )."
+            },
+            {
+              "kind": "str",
+              "value": " by_legend legend( on )."
+            },
+            {
+              "kind": "str",
+              "value": " 198."
+            },
+            {
+              "kind": "str",
+              "value": " 101."
+            },
+            {
+              "kind": "str",
+              "value": " 191."
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "",
+    "output_files": {},
+    "completed": true
+  }
+}

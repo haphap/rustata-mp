@@ -1,0 +1,235 @@
+{
+  "schema_version": 1,
+  "case_id": "sysuse_folders_of_one_letter",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {
+      "scalar(cf0)": {
+        "kind": "string",
+        "value": "extra/swin.dta"
+      },
+      "scalar(cf1)": {
+        "kind": "string",
+        "value": "adoplus/z/zfirst.dta"
+      },
+      "scalar(cf10)": {
+        "kind": "string",
+        "value": "./c/clet.dta"
+      },
+      "scalar(cf11)": {
+        "kind": "string",
+        "value": "./zzdup.dta"
+      },
+      "scalar(cf2)": {
+        "kind": "string",
+        "value": "adoplus/z/zfirst.dta"
+      },
+      "scalar(cf3)": {
+        "kind": "string",
+        "value": "adoplus/_/_und.dta"
+      },
+      "scalar(cf4)": {
+        "kind": "string",
+        "value": "adoplus/1/1plus.dta"
+      },
+      "scalar(cf5)": {
+        "kind": "string",
+        "value": "adoplus/1/1plus.dta"
+      },
+      "scalar(cf6)": {
+        "kind": "string",
+        "value": "adoplus/1/1plus.dta"
+      },
+      "scalar(cf7)": {
+        "kind": "string",
+        "value": "adoplus/ZZboth.dta"
+      },
+      "scalar(cf8)": {
+        "kind": "string",
+        "value": "extra/s/slet.dta"
+      },
+      "scalar(cf9)": {
+        "kind": "string",
+        "value": "extra/swin.dta"
+      },
+      "scalar(fn0)": {
+        "kind": "string",
+        "value": ""
+      },
+      "scalar(fn1)": {
+        "kind": "string",
+        "value": "adoplus/z/zfirst.dta"
+      },
+      "scalar(fn10)": {
+        "kind": "string",
+        "value": "./c/clet.dta"
+      },
+      "scalar(fn11)": {
+        "kind": "string",
+        "value": "./zzdup.dta"
+      },
+      "scalar(fn2)": {
+        "kind": "string",
+        "value": ""
+      },
+      "scalar(fn3)": {
+        "kind": "string",
+        "value": "adoplus/_/_und.dta"
+      },
+      "scalar(fn4)": {
+        "kind": "string",
+        "value": "adoplus/1/1plus.dta"
+      },
+      "scalar(fn5)": {
+        "kind": "string",
+        "value": ""
+      },
+      "scalar(fn6)": {
+        "kind": "string",
+        "value": ""
+      },
+      "scalar(fn7)": {
+        "kind": "string",
+        "value": "adoplus/ZZboth.dta"
+      },
+      "scalar(fn8)": {
+        "kind": "string",
+        "value": "extra/s/slet.dta"
+      },
+      "scalar(fn9)": {
+        "kind": "string",
+        "value": "extra/swin.dta"
+      },
+      "scalar(n0)": {
+        "kind": "float",
+        "value": 2.0
+      },
+      "scalar(n1)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(n10)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(n11)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(n2)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(n3)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(n4)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(n5)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(n6)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(n7)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(n8)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(n9)": {
+        "kind": "float",
+        "value": 2.0
+      },
+      "scalar(rc0)": {
+        "kind": "float",
+        "value": 601.0
+      },
+      "scalar(rc1)": {
+        "kind": "float",
+        "value": 0.0
+      },
+      "scalar(rc10)": {
+        "kind": "float",
+        "value": 0.0
+      },
+      "scalar(rc11)": {
+        "kind": "float",
+        "value": 0.0
+      },
+      "scalar(rc2)": {
+        "kind": "float",
+        "value": 601.0
+      },
+      "scalar(rc3)": {
+        "kind": "float",
+        "value": 0.0
+      },
+      "scalar(rc4)": {
+        "kind": "float",
+        "value": 0.0
+      },
+      "scalar(rc5)": {
+        "kind": "float",
+        "value": 601.0
+      },
+      "scalar(rc6)": {
+        "kind": "float",
+        "value": 601.0
+      },
+      "scalar(rc7)": {
+        "kind": "float",
+        "value": 0.0
+      },
+      "scalar(rc8)": {
+        "kind": "float",
+        "value": 0.0
+      },
+      "scalar(rc9)": {
+        "kind": "float",
+        "value": 0.0
+      }
+    },
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 1,
+      "variables": [
+        {
+          "name": "x",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": null,
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "Number of observations (_N) was 0, now 1.\n  [1]  (BASE)      \"/usr/local/stata19/ado/base/\"\n  [2]  (SITE)      \"/usr/local/ado/\"\n  [3]              \".\"\n  [4]  (PERSONAL)  \"~/ado/personal/\"\n  [5]  (PLUS)      \"~/ado/plus/\"\n  [6]  (OLDPLACE)  \"~/ado/\"\n  [7]              \"adoplus\"\n  [1]  (BASE)      \"/usr/local/stata19/ado/base/\"\n  [2]  (SITE)      \"/usr/local/ado/\"\n  [3]              \".\"\n  [4]  (PERSONAL)  \"~/ado/personal/\"\n  [5]  (PLUS)      \"~/ado/plus/\"\n  [6]  (OLDPLACE)  \"~/ado/\"\n  [7]              \"adoplus\"\n  [8]              \"extra\"\n",
+    "output_files": {},
+    "completed": true
+  }
+}

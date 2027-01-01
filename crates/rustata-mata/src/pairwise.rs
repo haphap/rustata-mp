@@ -4,16 +4,19 @@
 //! and the variances of a column depend on its partner. Every sum takes its rows one after the other
 //! and so has the bits of a plain loop over the two columns. NaN stands for a missing value.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use faer::traits::pulp::{Arch, Simd, WithSimd};
 
-use crate::pair_sums::{PairSums, WeightOrder};
+use crate::pair_sums::{PairSums, WIDTH, WeightOrder};
 
 /// The pairs that are added at once.
 pub const LANES: usize = 8;
 /// Rows that are added at once: two panels of that length fit the first-level cache.
 pub const ROWS: usize = 128;
+/// The most panels of partners that one of several threads takes at once.
+const PANELS: usize = 4;
 
 /// The rows where the columns `x` and `y` both have a number.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -45,12 +48,45 @@ impl Both {
     }
 }
 
+/// What a column has without a partner.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Alone {
+    /// The rows that have a number, one bit each.
+    known: Vec<u64>,
+    rows: usize,
+    weight: f64,
+    mean: f64,
+}
+
+impl Alone {
+    #[must_use]
+    pub fn new(column: &[f64], weights: Option<&[f64]>) -> Self {
+        let known = bits_of_numbers(column);
+        let rows = known.iter().map(|bits| bits.count_ones() as usize).sum();
+        let numbers = column.iter().filter(|x| !x.is_nan());
+        let (weight, sum) = match weights {
+            None => (rows as f64, numbers.fold(0.0, |sum, x| sum + x)),
+            Some(w) => {
+                let pairs = column.iter().zip(w).filter(|(x, _)| !x.is_nan());
+                pairs.fold((0.0, 0.0), |(weight, sum), (x, w)| {
+                    (weight + w, sum + x * w)
+                })
+            }
+        };
+        Self {
+            known,
+            rows,
+            weight,
+            mean: sum / weight,
+        }
+    }
+}
+
 /// All pairs of some columns, in parts that can be computed side by side.
 pub struct Pairwise<'a> {
     columns: &'a [Vec<f64>],
     weights: Option<&'a [f64]>,
-    /// The rows of each column that have a number, one bit each.
-    known: Vec<Vec<u64>>,
+    alone: Vec<Alone>,
     /// The first column that has its numbers on the same rows.
     first_alike: Vec<usize>,
 }
@@ -58,8 +94,13 @@ pub struct Pairwise<'a> {
 /// Some pairs of columns, see [`Pairwise::parts`].
 #[derive(Debug, Clone)]
 pub enum Part {
-    /// All pairs of these columns, which have their numbers on the same rows.
-    Alike(Vec<usize>),
+    /// Pairs of these columns, which have their numbers on the same rows: those at the places from
+    /// `from` on with those up to themselves at the places before `to`.
+    Alike {
+        columns: Vec<usize>,
+        from: usize,
+        to: usize,
+    },
     /// The pairs of the columns of this range and of later ones that are not alike.
     Others(Range<usize>),
 }
@@ -72,38 +113,73 @@ pub fn place_of_pair(a: usize, b: usize) -> usize {
 }
 
 impl<'a> Pairwise<'a> {
-    /// All columns have the same length, and so do the `weights`.
+    /// All columns have the same length, and so do the `weights`. `alone` holds what
+    /// [`Alone::new`] finds for each column.
     #[must_use]
-    pub fn new(columns: &'a [Vec<f64>], weights: Option<&'a [f64]>) -> Self {
-        let known: Vec<Vec<u64>> = columns.iter().map(|x| bits_of_numbers(x)).collect();
-        let alike = |a: usize| (0..a).find(|&b| known[b] == known[a]).unwrap_or(a);
+    pub fn new(columns: &'a [Vec<f64>], weights: Option<&'a [f64]>, alone: Vec<Alone>) -> Self {
+        assert_eq!(columns.len(), alone.len());
+        let is_alike = |a: usize, b: usize| {
+            let (a, b): (&Alone, &Alone) = (&alone[a], &alone[b]);
+            a.rows == b.rows && a.known == b.known
+        };
+        let alike = |a: usize| (0..a).find(|&b| is_alike(a, b)).unwrap_or(a);
         let first_alike = (0..columns.len()).map(alike).collect();
         Self {
             columns,
             weights,
-            known,
+            alone,
             first_alike,
         }
     }
 
-    /// Parts that contain each pair once, also those of a column with itself.
+    /// Parts that contain each pair once, also those of a column with itself. More and smaller ones
+    /// if there are `several` threads.
     #[must_use]
-    pub fn parts(&self) -> Vec<Part> {
+    pub fn parts(&self, several: bool) -> Vec<Part> {
         let k = self.columns.len();
-        let alike = |a| (a..k).filter(|&b| self.first_alike[b] == a).collect();
         let firsts = (0..k).filter(|&a| self.first_alike[a] == a);
+        let mut parts = Vec::new();
+        for first in firsts {
+            let alike = (first..k).filter(|&b| self.first_alike[b] == first);
+            let columns: Vec<usize> = alike.collect();
+            if several {
+                split(&columns, &mut parts);
+            } else {
+                let (from, to) = (0, columns.len());
+                parts.push(Part::Alike { columns, from, to });
+            }
+        }
         let panels = (0..k).step_by(LANES).map(|b| b..(b + LANES).min(k));
         let with_others = panels.filter(|panel| self.others(panel).next().is_some());
-        let mut parts: Vec<Part> = firsts.map(|a| Part::Alike(alike(a))).collect();
         parts.extend(with_others.map(Part::Others));
         parts
     }
 
-    /// The sums of a part, with the numbers `(a, b)` of the columns `x` and `y`, `b <= a`.
+    /// The sums of all pairs in the order of [`place_of_pair`], from those of all parts.
+    #[must_use]
+    pub fn all(&self, found: impl IntoIterator<Item = (usize, usize, Both)>) -> Vec<Both> {
+        let k = self.columns.len();
+        let mut sums = vec![Both::default(); k * (k + 1) / 2];
+        for (a, b, both) in found {
+            sums[place_of_pair(a, b)] = both;
+        }
+        for a in 0..k {
+            for b in (0..=a).filter(|&b| self.first_alike[a] == self.first_alike[b]) {
+                let of_one = |a| sums[place_of_pair(a, a)].xy;
+                let (xx, yy) = (of_one(a), of_one(b));
+                let both = &mut sums[place_of_pair(a, b)];
+                (both.xx, both.yy) = (xx, yy);
+            }
+        }
+        sums
+    }
+
+    /// The sums of a part, with the numbers `(a, b)` of the columns `x` and `y`, `b <= a`. A pair
+    /// of columns that are alike gets its variances from [`Self::all`].
     #[must_use]
     pub fn sums(&self, part: &Part) -> Vec<(usize, usize, Both)> {
         match part {
-            Part::Alike(columns) => self.sums_of_alike(columns),
+            Part::Alike { columns, from, to } => self.sums_of_alike(columns, *from, *to),
             Part::Others(panel) => self.sums_of_others(panel),
         }
     }
@@ -117,41 +193,39 @@ impl<'a> Pairwise<'a> {
     }
 
     /// Here a column has the same mean and the same variance with every partner.
-    fn sums_of_alike(&self, columns: &[usize]) -> Vec<(usize, usize, Both)> {
-        let first = &self.columns[columns[0]];
-        let known = &self.known[columns[0]];
-        let rows: usize = known.iter().map(|bits| bits.count_ones() as usize).sum();
-        let weights: Vec<f64> = match self.weights {
+    fn sums_of_alike(
+        &self,
+        columns: &[usize],
+        from: usize,
+        to: usize,
+    ) -> Vec<(usize, usize, Both)> {
+        let first = columns[0];
+        let Alone { rows, weight, .. } = self.alone[first];
+        let weights: Cow<'_, [f64]> = match self.weights {
+            Some(w) if rows == w.len() => Cow::Borrowed(w),
             Some(w) => {
-                let known = w.iter().zip(first).filter(|(_, x)| !x.is_nan());
-                known.map(|(w, _)| *w).collect()
+                let known = w.iter().zip(&self.columns[first]);
+                let known = known.filter(|(_, x)| !x.is_nan());
+                Cow::Owned(known.map(|(w, _)| *w).collect())
             }
-            None => vec![1.0; rows],
+            None => Cow::Owned(vec![1.0; rows]),
         };
-        let numbers = |a: usize| self.columns[a].iter().copied().filter(|x| !x.is_nan());
-        let weight = match self.weights {
-            Some(_) => weights.iter().fold(0.0, |sum, w| sum + w),
-            None => rows as f64,
-        };
-        let mean = |&a: &usize| {
-            let terms = numbers(a).zip(&weights).map(|(x, w)| x * w);
-            terms.fold(0.0, |sum, term| sum + term) / weight
-        };
-        let means: Vec<f64> = columns.iter().map(mean).collect();
-        let sums = PairSums::new(columns.len(), &weights, WeightOrder::First, 0.0, |j| {
-            let mean = means[j];
-            numbers(columns[j]).map(move |x| x - mean)
+        let (k, order) = (columns.len(), WeightOrder::First);
+        let sums = PairSums::from_column(from, k, &weights, order, 0.0, |j| {
+            let mean = self.alone[columns[j]].mean;
+            let numbers = self.columns[columns[j]].iter().filter(|x| !x.is_nan());
+            numbers.map(move |x| x - mean)
         });
-        let mut pairs = Vec::with_capacity(columns.len() * (columns.len() + 1) / 2);
-        for (i, &a) in columns.iter().enumerate() {
-            for (j, &b) in columns[..=i].iter().enumerate() {
+        let mut pairs = Vec::new();
+        for (i, &a) in columns.iter().enumerate().skip(from) {
+            for (j, &b) in columns[..to.min(i + 1)].iter().enumerate() {
                 let both = Both {
                     rows,
                     weight,
-                    mean_x: means[i],
-                    mean_y: means[j],
-                    xx: sums.get(i, i),
-                    yy: sums.get(j, j),
+                    mean_x: self.alone[a].mean,
+                    mean_y: self.alone[b].mean,
+                    xx: f64::NAN,
+                    yy: f64::NAN,
                     xy: sums.get(i, j),
                 };
                 pairs.push((a, b, both));
@@ -165,7 +239,7 @@ impl<'a> Pairwise<'a> {
         let mut lanes = vec![Lanes::default(); left.len()];
         for (lanes, &a) in lanes.iter_mut().zip(&left) {
             for (rows, b) in lanes.rows.iter_mut().zip(panel.clone()) {
-                let both = self.known[a].iter().zip(&self.known[b]);
+                let both = self.alone[a].known.iter().zip(&self.alone[b].known);
                 *rows = both.map(|(a, b)| (a & b).count_ones() as usize).sum();
             }
         }
@@ -188,16 +262,34 @@ impl<'a> Pairwise<'a> {
     }
 }
 
+/// Parts with all pairs of `columns`, which are alike: a few columns on the left side, and on the
+/// right side as many as pay for reading those again.
+fn split(columns: &[usize], parts: &mut Vec<Part>) {
+    let panels: Vec<&[usize]> = columns.chunks(WIDTH).collect();
+    for (p, left) in panels.iter().enumerate() {
+        for right in panels[..=p].chunks(PANELS) {
+            let mut columns = right.concat();
+            let has_left = right.last() == Some(left);
+            if !has_left {
+                columns.extend_from_slice(left);
+            }
+            let from = columns.len() - left.len();
+            let to = if has_left { columns.len() } else { from };
+            parts.push(Part::Alike { columns, from, to });
+        }
+    }
+}
+
 /// The sums of each column in `xs`, at most [`LANES`], with the one at its place in `ys`.
 #[must_use]
-pub fn sums_side_by_side(xs: &[&[f64]], ys: &[&[f64]]) -> [Both; LANES] {
+pub fn sums_side_by_side(xs: &[&[f64]], ys: &[&[f64]], weights: Option<&[f64]>) -> [Both; LANES] {
     let mut lanes = [Lanes::default()];
     for ((rows, x), y) in lanes[0].rows.iter_mut().zip(xs).zip(ys) {
         let both = x.iter().zip(*y);
         *rows = both.filter(|(x, y)| !x.is_nan() && !y.is_nan()).count();
     }
     let mut packed = Packed::new();
-    two_passes(ys, None, &mut lanes, |lanes, rows, ys, w, pass| {
+    two_passes(ys, weights, &mut lanes, |lanes, rows, ys, w, pass| {
         add_rows(Xs::Each(packed.take(xs, rows)), ys, w, pass, &mut lanes[0]);
     });
     std::array::from_fn(|lane| lanes[0].both(lane))
@@ -542,6 +634,35 @@ mod tests {
         (0..k).map(column).collect()
     }
 
+    fn all_pairs(columns: &[Vec<f64>], weights: Option<&[f64]>, several: bool) -> Vec<Both> {
+        let alone = columns.iter().map(|x| Alone::new(x, weights)).collect();
+        let pairs = Pairwise::new(columns, weights, alone);
+        let parts = pairs.parts(several);
+        let found: Vec<_> = parts.iter().flat_map(|part| pairs.sums(part)).collect();
+        let mut places: Vec<usize> = found.iter().map(|&(a, b, _)| place_of_pair(a, b)).collect();
+        places.sort_unstable();
+        let k = columns.len();
+        assert!(places.into_iter().eq(0..k * (k + 1) / 2));
+        assert!(found.iter().all(|(a, b, _)| b <= a));
+        pairs.all(found)
+    }
+
+    #[test]
+    fn many_columns_with_the_same_rows_are_split_for_several_threads() {
+        let mut draw = draws();
+        for k in [8, 9, 33, 50, 83] {
+            let columns: Vec<Vec<f64>> = (0..k)
+                .map(|_| (0..150).map(|_| draw() - 0.5).collect())
+                .collect();
+            let weights: Vec<f64> = (0..150).map(|_| draw()).collect();
+            for weights in [None, Some(&weights[..])] {
+                let of = |several| all_pairs(&columns, weights, several);
+                let (one, several) = (of(false), of(true));
+                assert!(one.iter().zip(&several).all(|(a, b)| bits(a) == bits(b)));
+            }
+        }
+    }
+
     const SIZES: [(usize, usize); 8] = [
         (0, 2),
         (1, 3),
@@ -561,19 +682,14 @@ mod tests {
             let whole: Vec<f64> = (0..n).map(|_| (draw() * 5.0).ceil()).collect();
             let broken: Vec<f64> = (0..n).map(|_| draw() + 1e-3).collect();
             for weights in [None, Some(&whole[..]), Some(&broken[..])] {
-                let pairs = Pairwise::new(&columns, weights);
-                let mut found = vec![None; k * (k + 1) / 2];
-                for part in pairs.parts() {
-                    for (a, b, both) in pairs.sums(&part) {
-                        assert!(b <= a && found[place_of_pair(a, b)].is_none());
-                        found[place_of_pair(b, a)] = Some(both);
-                    }
-                }
-                for a in 0..k {
-                    for b in 0..=a {
-                        let both = found[place_of_pair(a, b)].expect("a pair is missing");
-                        let plain = plain(&columns[a], &columns[b], weights);
-                        assert_eq!(bits(&both), bits(&plain), "{n} rows, {a} and {b}");
+                for several in [false, true] {
+                    let found = all_pairs(&columns, weights, several);
+                    for a in 0..k {
+                        for b in 0..=a {
+                            let both = found[place_of_pair(b, a)];
+                            let plain = plain(&columns[a], &columns[b], weights);
+                            assert_eq!(bits(&both), bits(&plain), "{n} rows, {a} and {b}");
+                        }
                     }
                 }
             }
@@ -586,9 +702,7 @@ mod tests {
         let y = [2.0, 1.0, 4.0, f64::NAN, 6.0];
         let of_both = |rows: usize, weights: Option<&[f64]>| {
             let columns = [y[..rows].to_vec(), x[..rows].to_vec()];
-            let pairs = Pairwise::new(&columns, weights);
-            let mut sums = pairs.parts().into_iter().flat_map(|part| pairs.sums(&part));
-            let (_, _, both) = sums.find(|(a, b, _)| a != b).expect("one pair");
+            let both = all_pairs(&columns, weights, false)[place_of_pair(0, 1)];
             (both.rows, both.weight, both.correlation())
         };
         let (n, sw, r) = of_both(5, None);
@@ -608,14 +722,14 @@ mod tests {
             let (xs, ys) = (columns(n, k, &mut draw), columns(n, k, &mut draw));
             let x: Vec<&[f64]> = xs.iter().map(Vec::as_slice).collect();
             let y: Vec<&[f64]> = ys.iter().map(Vec::as_slice).collect();
-            let panels = x.chunks(LANES).zip(y.chunks(LANES));
-            let found = panels.flat_map(|(x, y)| sums_side_by_side(x, y));
-            for (j, both) in found.take(k).enumerate() {
-                assert_eq!(
-                    bits(&both),
-                    bits(&plain(&xs[j], &ys[j], None)),
-                    "{n} rows, {j}"
-                );
+            let weights: Vec<f64> = (0..n).map(|_| draw() + 1e-3).collect();
+            for weights in [None, Some(&weights[..])] {
+                let panels = x.chunks(LANES).zip(y.chunks(LANES));
+                let found = panels.flat_map(|(x, y)| sums_side_by_side(x, y, weights));
+                for (j, both) in found.take(k).enumerate() {
+                    let plain = plain(&xs[j], &ys[j], weights);
+                    assert_eq!(bits(&both), bits(&plain), "{n} rows, {j}");
+                }
             }
         }
     }

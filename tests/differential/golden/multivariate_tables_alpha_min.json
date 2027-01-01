@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "case_id": "multivariate_tables_alpha_min",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {
+      "r(Alpha)": {
+        "rows": 1,
+        "cols": 3,
+        "row_stripes": [
+          [
+            "",
+            "r1"
+          ]
+        ],
+        "col_stripes": [
+          [
+            "",
+            "x1"
+          ],
+          [
+            "",
+            "x2"
+          ],
+          [
+            "",
+            "x3"
+          ]
+        ],
+        "values": [
+          {
+            "kind": "finite",
+            "value": 0.743046794521704
+          },
+          {
+            "kind": "finite",
+            "value": 0.8472784675261699
+          },
+          {
+            "kind": "finite",
+            "value": 0.9130296891359185
+          }
+        ]
+      }
+    },
+    "sample": null,
+    "dataset": null,
+    "stdout": "\nTest scale = mean(unstandardized items)\n\nAverage interitem covariance:     .7907443\nNumber of items in the scale:            3\nScale reliability coefficient:      0.8855\n459.\nnote: variables c1, c2 are constant in the estimation sample and have been\n      dropped\n\nTest scale = mean(standardized items)\n\nAverage interitem correlation:      0.7678\nNumber of items in the scale:            3\nScale reliability coefficient:      0.9084\n\n    Variable |        Obs        Mean    Std. dev.       Min        Max\n-------------+---------------------------------------------------------\n           s |         55   -.0599427    .9327408  -2.228923   1.626585\nnote: variables c1, c2 are constant in the estimation sample and have been\n      dropped\n\nTest scale = mean(unstandardized items)\n\n                                                            Average\n                             Item-test     Item-rest       interitem\nItem         |  Obs  Sign   correlation   correlation     covariance      alpha\n-------------+-----------------------------------------------------------------\nx1           |   49    +       0.9291        0.8038        .6189142      0.7430\nx2           |   49    +       0.9492        0.8244        .7025141      0.8473\nx3           |   40    +       0.8947        0.7106        .8412051      0.9130\n-------------+-----------------------------------------------------------------\nTest scale   |                                             .7306341      0.8901\n-------------------------------------------------------------------------------\n",
+    "output_files": {},
+    "completed": true
+  }
+}

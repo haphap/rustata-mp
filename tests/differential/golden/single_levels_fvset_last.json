@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "case_id": "single_levels_fvset_last",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 6,
+      "variables": [
+        {
+          "name": "names",
+          "storage_type": {
+            "kind": "str",
+            "width": 244
+          },
+          "label": null,
+          "display_format": "%244s",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "str",
+              "value": "6: 2.g 1b.h 2.h 3.h 2o.g#1b.h 2.g#2.h 2.g#3.h x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "5: 2bn.g 1.g#c.x 2bn.g#c.x 3.g#c.x 4o.g#co.x x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "2: 1.g 3b.g x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "3: 2b.g 1.h 2b.h 3.h 2b.g#1o.h 2b.g#2b.h 2b.g#3o.h x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "4: 2b.g 1.g#c.x 2b.g#co.x 3.g#c.x 4.g#c.x x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "3: 1.g 2b.g 3.g x _cons"
+            }
+          ]
+        },
+        {
+          "name": "x",
+          "storage_type": {
+            "kind": "double"
+          },
+          "label": null,
+          "display_format": "%10.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.9692937548025955
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.3166359182746208
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.1082349819889266
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.01913418867702
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.4349307203430393
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.8898066205042503
+              }
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "Number of observations (_N) was 0, now 120.\n(7 real changes made)\n(11 real changes made)\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n",
+    "output_files": {},
+    "completed": true
+  }
+}

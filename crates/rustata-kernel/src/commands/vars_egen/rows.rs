@@ -150,7 +150,7 @@ impl<'a> RowValues<'a> {
             missing
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if n_obs.saturating_mul(self.cols.len()) >= MANY_CELLS
+        if crate::parallel::is_worth_threads(n_obs.saturating_mul(self.cols.len()), MANY_CELLS)
             && let Some(filled) = crate::parallel::collect_blocks::<_, _, FLAT_BLOCK_LEN>(
                 threads,
                 n_obs,
@@ -484,6 +484,7 @@ mod tests {
             opts: parse_options(opts.trim_start_matches(", ")).expect("options"),
             values: std::cell::RefCell::new(None),
             few_values: std::cell::RefCell::new(None),
+            whole: std::cell::OnceCell::new(),
         }
     }
 

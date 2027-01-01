@@ -1956,7 +1956,11 @@ impl RealMatrix {
         data: crate::cells::Cells<MataReal>,
         has_missing: bool,
     ) -> Self {
-        debug_assert!(rows * cols > 1 && rows * cols == data.len());
+        debug_assert!(rows > 0 && cols > 0 && rows * cols == data.len());
+        // A product with missing inputs can reach the blocked kernel even for a scalar.
+        if rows == 1 && cols == 1 {
+            return Self::scalar(data[0]);
+        }
         debug_assert_eq!(has_missing, data.iter().any(|x| x.is_missing()));
         let state = if has_missing {
             MissingState::Any
@@ -2591,6 +2595,11 @@ impl MataStruct {
         let inner = Arc::get_mut(&mut self.inner)?;
         let idx = inner.layout.field_index(name)?;
         inner.values.get_mut(idx)
+    }
+
+    /// Where this instance is stored.
+    pub(crate) fn place(&self) -> impl Hash {
+        Arc::as_ptr(&self.inner)
     }
 
     /// Whether two struct handles point to the exact same backing `Arc<MataStructInner>`.

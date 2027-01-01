@@ -162,6 +162,13 @@ pub struct LayerStyle {
     pub line_width: Option<f64>,
     #[serde(default)]
     pub fill_opacity: Option<f64>,
+    /// The fill of markers, bars and areas that a do-file asks for: `#rrggbb`, `#rrggbbaa` or
+    /// `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<String>,
+    /// The outline of markers, bars and areas that a do-file asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<String>,
 }
 
 /// How histogram bar heights are scaled.

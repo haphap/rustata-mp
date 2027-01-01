@@ -19,6 +19,9 @@ use crate::estimation::estimability::{DesignAliasSnapshot, DesignAliases};
 use crate::estimation::sample::SampleIndexMap;
 use crate::session::SessionError;
 
+mod single_levels;
+pub(crate) use single_levels::{WithoutFvsetBase, set_thread_user_version};
+
 /// Base-level selection policy for a Stata factor operator (`i.`, `ib#.`, `ibn.`, `ib(first|last|freq).`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BaseSpec {
@@ -78,15 +81,31 @@ impl FactorAtom {
 }
 
 /// A single main term or `#`-interaction term (after `##` full-factorial expansion).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct InteractionTerm {
     pub atoms: Vec<FactorAtom>,
+    /// `##` made this main effect. That is how it was typed, not a part of what it is.
+    from_double: bool,
+    /// The token had `ib#.g` beside a level of `g` (`2.g#ib3.g`), of which `2.g` is left.
+    names_base: bool,
 }
+
+impl PartialEq for InteractionTerm {
+    fn eq(&self, other: &Self) -> bool {
+        self.atoms == other.atoms
+    }
+}
+
+impl Eq for InteractionTerm {}
 
 impl InteractionTerm {
     #[must_use]
     pub fn new(atoms: Vec<FactorAtom>) -> Self {
-        Self { atoms }
+        Self {
+            atoms,
+            from_double: false,
+            names_base: false,
+        }
     }
 }
 
@@ -1877,10 +1896,18 @@ fn parse_term_token_in(
     token: &str,
     in_interaction: bool,
 ) -> Result<Vec<InteractionTerm>, SessionError> {
-    Ok(parse_term_token_in_with_main_flags(token, in_interaction)?
-        .into_iter()
-        .map(|(atoms, _)| InteractionTerm::new(atoms))
-        .collect())
+    // A token in parentheses is parsed within the one around it, which keeps what it found.
+    let around = SWALLOWED_BASE.replace(false);
+    let terms = parse_term_token_in_with_main_flags(token, in_interaction);
+    let names_base = SWALLOWED_BASE.get();
+    SWALLOWED_BASE.set(around || names_base);
+    let terms = terms?;
+    let term = |(atoms, from_double)| InteractionTerm {
+        atoms,
+        from_double,
+        names_base,
+    };
+    Ok(terms.into_iter().map(term).collect())
 }
 
 /// Like [`parse_term_token_in`], also returning whether each term is a standalone main effect
@@ -1899,6 +1926,13 @@ fn parse_term_token_in_with_main_flags(
     let cross = |l: &[FactorAtom], r: &[FactorAtom]| {
         let atoms = merge_interaction_atoms(l, r)?;
         let levels = single_levels(&atoms);
+        let is_swallowed = |atom: &FactorAtom| {
+            matches!(atom, FactorAtom::Factor { var, base, .. }
+                if *base != BaseSpec::Default && levels.iter().any(|(own, _)| own == var))
+        };
+        if l.iter().chain(r).any(is_swallowed) {
+            SWALLOWED_BASE.set(true);
+        }
         let same_variable =
             |(i, (var, _)): (usize, &(String, i64))| levels[..i].iter().any(|(v, _)| v == var);
         if has_list && levels.iter().enumerate().any(same_variable) {
@@ -3695,6 +3729,8 @@ pub fn expand_design_matrix(
 
 std::thread_local! {
     static SKIP_OMITTED_TERMS: Cell<bool> = const { Cell::new(false) };
+    /// In the token that is parsed, a level swallowed `ib#.` of its own variable.
+    static SWALLOWED_BASE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// While it lives, omitted terms give interactions no base. `stepwise` splits its list into single
@@ -3713,6 +3749,46 @@ impl Drop for OmittedTermsSkipped {
     }
 }
 
+/// What a thread knows about the terms of its fits beside their text. Another thread that makes
+/// some of the fits has to know it, too.
+#[derive(Clone, Copy)]
+pub(crate) struct TermRules {
+    skips_omitted: bool,
+    skips_base: bool,
+    shares_levels: bool,
+}
+
+/// Gives the thread its own rules back.
+pub(crate) struct TakenOver(TermRules);
+
+impl TermRules {
+    pub(crate) fn of_this_thread() -> Self {
+        Self {
+            skips_omitted: SKIP_OMITTED_TERMS.get(),
+            skips_base: single_levels::SKIPS_BASE.get(),
+            shares_levels: single_levels::SHARED_LEVELS.get(),
+        }
+    }
+
+    pub(crate) fn take_over(self) -> TakenOver {
+        let own = Self::of_this_thread();
+        self.set();
+        TakenOver(own)
+    }
+
+    fn set(self) {
+        SKIP_OMITTED_TERMS.set(self.skips_omitted);
+        single_levels::SKIPS_BASE.set(self.skips_base);
+        single_levels::SHARED_LEVELS.set(self.shares_levels);
+    }
+}
+
+impl Drop for TakenOver {
+    fn drop(&mut self) {
+        self.0.set();
+    }
+}
+
 /// Zero-copy counterpart of [`expand_design_matrix`] returning [`BorrowedDesignMatrix`]: borrows
 /// missing-free `ColumnData::Double` slices directly when `all_rows == true`, and keeps `_cons`
 /// and omitted columns allocation-free via [`DesignColumnView::Constant`] / [`DesignColumnView::Zero`].
@@ -3722,6 +3798,59 @@ pub fn expand_design_matrix_borrowed<'a>(
     parsed: &ParsedTermList,
     equation: &str,
     include_constant: bool,
+) -> Result<BorrowedDesignMatrix<'a>, SessionError> {
+    let caller = Caller::Other;
+    expand_terms(dataset, sample, parsed, equation, include_constant, caller)
+}
+
+/// Which command expands its terms, where that changes the bases beside single levels.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    Regress,
+    /// The terms have the bases already that `fvset` names.
+    ZeroInflated,
+    Other,
+}
+
+/// [`expand_design_matrix`] for `zip` and `zinb`, which settle the bases of `fvset` themselves.
+pub(crate) fn expand_design_matrix_with_bases(
+    dataset: &StataDataset,
+    sample: &SampleIndexMap,
+    parsed: &ParsedTermList,
+    equation: &str,
+    include_constant: bool,
+) -> Result<ExpandedDesignMatrix, SessionError> {
+    let caller = Caller::ZeroInflated;
+    expand_terms(dataset, sample, parsed, equation, include_constant, caller)
+        .map(BorrowedDesignMatrix::into_owned)
+}
+
+/// [`expand_design_matrix_borrowed`] for `regress`, which tells `2b.g##i.h` from
+/// `2b.g i.h 2b.g#i.h`: it omits `2b.g#2.h` of the first. The other commands estimate it in both,
+/// but for `svy: regress`, `meta regress`, and `stepwise` with any command.
+pub(crate) fn expand_design_matrix_of_regress<'a>(
+    dataset: &'a StataDataset,
+    sample: &SampleIndexMap,
+    parsed: &ParsedTermList,
+    include_constant: bool,
+) -> Result<BorrowedDesignMatrix<'a>, SessionError> {
+    expand_terms(
+        dataset,
+        sample,
+        parsed,
+        "",
+        include_constant,
+        Caller::Regress,
+    )
+}
+
+fn expand_terms<'a>(
+    dataset: &'a StataDataset,
+    sample: &SampleIndexMap,
+    parsed: &ParsedTermList,
+    equation: &str,
+    include_constant: bool,
+    caller: Caller,
 ) -> Result<BorrowedDesignMatrix<'a>, SessionError> {
     let n_rows = sample.n_kept();
     let kept_rows = sample.kept_rows();
@@ -3934,6 +4063,15 @@ pub fn expand_design_matrix_borrowed<'a>(
         .iter()
         .map(|term| unpack_and_canonicalize_term(&term.atoms))
         .collect();
+    let observed_levels = factor_levels.clone();
+    let settled = single_levels::settle(
+        dataset,
+        parsed,
+        &mut logical_terms,
+        &mut factor_levels,
+        &mut factor_counts,
+        caller != Caller::ZeroInflated,
+    )?;
 
     // Black-box Stata 19.5: if a standalone full factor with an explicit numeric base (`ib1.g`)
     // appears BEFORE a standalone SingleLevel of the same variable (`ib1.g 2.g`, `ib1.g 1.g 2.g`,
@@ -4063,14 +4201,11 @@ pub fn expand_design_matrix_borrowed<'a>(
     };
     let (mut logical_terms, based) =
         merge_omitted_levels(logical_terms, resolve_explicit_base, base_among)?;
-    mark_listed_base(
-        &mut logical_terms,
-        &based,
-        |var| match resolve_fvset_base_spec(dataset, var) {
-            BaseSpec::Default => resolve_explicit_base(var, BaseSpec::First),
-            spec => resolve_explicit_base(var, spec),
-        },
-    );
+    let default_base = |var: &str| match resolve_fvset_base_spec(dataset, var) {
+        BaseSpec::Default => resolve_explicit_base(var, BaseSpec::First),
+        spec => resolve_explicit_base(var, spec),
+    };
+    mark_listed_base(&mut logical_terms, &based, default_base);
 
     // Collect merged standalone factor specs (`BaseSpec`, `omitted_all`, `omitted_levels`) and
     // detect variables that also have standalone `SingleLevel` indicators (`1.z i.z`, `o2.g 2.g`).
@@ -4469,21 +4604,19 @@ pub fn expand_design_matrix_borrowed<'a>(
                             && narrowed_vars_in_sig.contains(var.as_str())
                         {
                             let is_bn = *base == BaseSpec::None;
-                            let is_own_explicit =
-                                !matches!(*base, BaseSpec::Default | BaseSpec::None);
+                            // Only `ib#.g` names a level. The others stand for level 0, which is
+                            // an empty cell in most data (`2.g#i.h 3.g#1.h` has `2o.g#0o.h`).
+                            let is_own_explicit = matches!(*base, BaseSpec::Level(_));
                             let b_lvl_opt = if is_own_explicit {
                                 resolve_explicit_base(var, *base)
                             } else {
-                                factor_levels.get(var).and_then(|v| v.first().copied())
+                                Some(0)
                             };
                             if let Some(b_lvl) = b_lvl_opt {
-                                let mark_base = !is_bn
-                                    && (is_own_explicit
-                                        || !explicit_factor_bases.contains_key(var));
                                 *atom = LogicalAtom::SingleLevel {
                                     var: var.clone(),
                                     level: b_lvl,
-                                    base: mark_base,
+                                    base: is_own_explicit,
                                     base_none: is_bn,
                                     omitted: *omitted_all,
                                 };
@@ -4621,6 +4754,7 @@ pub fn expand_design_matrix_borrowed<'a>(
                 reordered.push(latoms);
             }
             logical_terms = reordered;
+            mark_listed_base(&mut logical_terms, &based, default_base);
         }
     }
 
@@ -4766,6 +4900,7 @@ pub fn expand_design_matrix_borrowed<'a>(
         let mut all_single_lvls: HashMap<String, BTreeSet<i64>> = HashMap::new();
         let mut first_single_lvl: HashMap<String, i64> = HashMap::new();
         let mut has_default_factor_atom: HashSet<String> = HashSet::new();
+        let mut has_open_cell_and_base: HashMap<String, (bool, bool)> = HashMap::new();
         for latoms in &logical_terms {
             let sig_opt = if latoms.len() > 1 {
                 Some(logical_term_sig(latoms))
@@ -4774,7 +4909,12 @@ pub fn expand_design_matrix_borrowed<'a>(
             };
             for atom in latoms {
                 match atom {
-                    LogicalAtom::SingleLevel { var, level, .. } => {
+                    LogicalAtom::SingleLevel {
+                        var, level, base, ..
+                    } => {
+                        let found = has_open_cell_and_base.entry(var.clone()).or_default();
+                        found.0 |= *level == 0 && latoms.len() > 1;
+                        found.1 |= *base;
                         all_single_lvls
                             .entry(var.clone())
                             .or_default()
@@ -4818,6 +4958,7 @@ pub fn expand_design_matrix_borrowed<'a>(
             if ((lvls.len() >= 2 && !has_default_factor_atom.contains(&var)) || multi_via_factor)
                 && !standalone_base_levels.contains_key(&var)
                 && !has_non_none_explicit
+                && has_open_cell_and_base.get(&var) != Some(&(true, true))
                 && let Some(&target_lvl) = first_single_lvl.get(&var)
             {
                 single_level_bn_target.insert(var, target_lvl);
@@ -4990,9 +5131,13 @@ pub fn expand_design_matrix_borrowed<'a>(
                         {
                             let mark_is_base = multi_in_sig
                                 || all_factors_explicit_base
+                                || (has_factor_atom_in_term
+                                    && has_standalone_base
+                                    && caller == Caller::Regress
+                                    && settled.from_double.contains(var))
                                 || (is_lone_standalone_base
                                     && has_factor_atom_in_term
-                                    && (*base || has_factor_explicit_base));
+                                    && has_factor_explicit_base);
                             (LevelTag::Base, mark_is_base, *omitted)
                         } else if *base && multi_in_sig {
                             // Explicit `1b.g4#c.z` in a multi-level interaction keeps its `b.`
@@ -5086,6 +5231,7 @@ pub fn expand_design_matrix_borrowed<'a>(
                     }
                     if let BaseSpec::Level(lvl) = effective_base
                         && levels.binary_search(&lvl).is_err()
+                        && !(latoms.len() > 1 && settled.without_cells.contains(var))
                     {
                         levels.push(lvl);
                     }
@@ -5399,7 +5545,7 @@ pub fn expand_design_matrix_borrowed<'a>(
         spec: FittedDesignSpec {
             equation: equation.to_string(),
             columns,
-            factor_levels,
+            factor_levels: observed_levels,
             include_constant,
             aliases: None,
             alias_snapshot: None,

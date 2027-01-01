@@ -483,3 +483,67 @@ fn get_gropts_with_by_parity() {
     }
     check("get_gropts_with_by_parity", &body);
 }
+
+/// `_get_gropts` with `gettwoway` and `getcombine`: which options, how short, in which order.
+#[test]
+fn get_gropts_of_figures_parity() {
+    let twoway = "aspectratio b1title b2title caption graphregion l1title l2title legend name note \
+                  plotregion r1title r2title recast saving scale scheme subtitle t1title t2title text \
+                  title tlabel tline tmlabel tmtick tscale ttext ttick ttitle xlabel xline xmlabel \
+                  xmtick xscale xsize xtick xtitle ylabel yline ymlabel ymtick yscale ysize ytick \
+                  ytitle rows cols holes iscale imargin";
+    let flags = "nodraw draw ycommon xcommon commonscheme altshrink colfirst";
+    let twice = |n| {
+        twoway
+            .split_whitespace()
+            .map(move |name| format!("{name}({n}) "))
+    };
+    let all: String = twice(1).chain(twice(2)).collect();
+    let mut lists = vec![format!("{all}{flags} {flags}")];
+    let names: Vec<_> = (twoway.split_whitespace())
+        .chain(flags.split_whitespace())
+        .collect();
+    for names in names.chunks(5) {
+        // All short forms of a name at once.
+        let short = names.iter().flat_map(|name| {
+            let arg = if flags.contains(name) { "" } else { "(1)" };
+            (1..=name.len()).map(move |end| format!("{}{arg} ", &name[..end]))
+        });
+        lists.push(short.collect());
+    }
+    let more = "title() title(b)|title(a) title() title(b) note(c)|name() name(g)|r(1) r1(2) r(3)|\
+                title(  a  ) foo( ) foo b(  c d )|title( ) name( )|xlabel(1) xlabel(2, add) ylabel(1)|\
+                noycommon noxcom nocol nocolf|nodraw nonodraw|nonodraw nonodraw foo|\
+                name(1) title(a)|nodraw(1)|ylabels(1) xticks(2)|TItle(a)|title(a), extra|a b, c d|\
+                title(a)title(b)";
+    lists.extend(more.split('|').map(|list| list.trim().to_string()));
+    let mut body = String::from("generate z = 1\n");
+    let mut call = |at: usize, call: String| {
+        body += &format!(
+            "sreturn clear\ncapture _get_gropts , {call}\nput c{at} `=_rc'\n\
+             foreach m in graphopts twowayopts combineopts byopts foo by_legend {{\n\
+             if `\"`s(`m')'\"' != \"\" put c{at} `m' `s(`m')'.\n}}\n"
+        );
+    };
+    for (at, list) in lists.iter().enumerate() {
+        // The short names do not depend on `getallowed()`.
+        let is_short = (1..=names.len().div_ceil(5)).contains(&at);
+        let hows = ["gettwoway", "getcombine", "gettwoway getallowed(foo title)"];
+        for how in &hows[..if is_short { 2 } else { 3 }] {
+            call(at, format!("graphopts({list}) {how}"));
+        }
+    }
+    for other in [
+        "graphopts(title(a)) gettwoway getcombine",
+        "graphopts(title(a)) getallowed(plot*)",
+        "graphopts(title(a)) getallowed(a, b)",
+        "graphopts(by(z, cols(2), extra)) grbyable",
+        "graphopts(by(z, legend( on ) title(  a ))) grbyable getbyallowed(LEGend)",
+        "graphopts(by(1)) grbyable",
+        "graphopts(by(z#w)) grbyable",
+        "graphopts(by(z)) getallowed(BYlist)",
+    ] {
+        call(999, other.to_string());
+    }
+    check("get_gropts_of_figures_parity", &body);
+}

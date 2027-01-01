@@ -5,24 +5,26 @@
 //! - Syntax: `ivregress estimator depvar [exog] (endog = excluded) [if] [in] [weight] [, ...]`
 //!   with `[fw|aw|pw|iw]` (`[aw]` / `[pw]` normalised to sum to `N`), `noconstant`, `small`,
 //!   `vce(unadjusted|robust|cluster var|hac kernel #)`, `perfect`, `first` (display only), and
-//!   for `gmm` `wmatrix(robust|cluster var|unadjusted|hac kernel #)`.
+//!   for `gmm` `wmatrix(robust|cluster var|unadjusted|hac kernel #)` and `center`.
 //! - `2sls` / `liml` share the k-class solution `b = [(1-k) X'WX + k X'P_Z X]^{-1} [(1-k) X'Wy +
 //!   k X'P_Z y]` (`k = 1` for 2SLS, the smallest LIML eigenvalue otherwise); the model-based
 //!   variance is `s^2 A^{-1}` with `s^2 = RSS / N` (`/ (N - k)` with `small`), and the robust /
 //!   cluster / HAC sandwiches use the k-class instruments `(1-k) x_i + k xhat_i`.
 //! - `gmm` is two-step efficient GMM from 2SLS residuals, posting `e(J)`, `e(W)` and `e(S)`.
-//! - Unimplemented valid options (`igmm`, `center`, `vce(bootstrap|jackknife)`, `hac
+//! - Unimplemented valid options (`igmm`, `vce(bootstrap|jackknife)`, `hac
 //!   quadraticspectral`, automatic HAC lags) are `_rc = 199`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use crate::commands::split_options;
-use crate::dataset::StataNum;
 use crate::dataset::ts_ops::{materialize_ts_columns, with_ts_columns};
+use crate::dataset::{StataNum, StataVariable};
 use crate::estimation::estat::trunc_iweight_sum;
 use crate::estimation::factor::{
-    UnseenLevelPolicy, expand_design_matrix, expand_plain_wildcards, parse_factor_varlist,
+    expand_design_matrix, expand_plain_wildcards, parse_factor_varlist,
 };
+use crate::estimation::hac::LagPairs;
+pub(crate) use crate::estimation::hac::hac_meat;
 use crate::estimation::ml_common::{
     ModelDataSpec, VceSpec, abbrev, build_model_data, cluster_groups, cross, cross_vec,
     cross_with_threads, embed, invert_sym, matmul, put, put_macros, put_weight_macros,
@@ -36,6 +38,7 @@ use crate::estimation::sample::WeightKind;
 use crate::estimation::timeseries::{
     kept_panels, not_one_panel, panel_numbers, time_not_set, tsset_names,
 };
+use crate::estimation::xb_rows::{Covariance, XbRows};
 use crate::runtime::ado_loader::split_option_tokens;
 use crate::session::{MatrixCell, SessionError, StataMatrix, StataMissing, StataSession};
 
@@ -81,6 +84,8 @@ pub(crate) struct IvOpts {
     pub small: bool,
     pub vce: Option<MomentSpec>,
     pub wmatrix: Option<MomentSpec>,
+    /// `center` or `nocenter` of `gmm`, if given.
+    pub center: Option<bool>,
     pub level: f64,
 }
 
@@ -147,6 +152,7 @@ fn parse_iv_opts(estimator: IvEstimator, opts_raw: &str) -> Result<IvOpts, Sessi
         small: false,
         vce: None,
         wmatrix: None,
+        center: None,
         level: crate::estimation::result::DEFAULT_CONFIDENCE_LEVEL,
     };
     let mut vce_builder = crate::estimation::VceOptionBuilder::<MomentSpec, String>::default();
@@ -171,6 +177,16 @@ fn parse_iv_opts(estimator: IvEstimator, opts_raw: &str) -> Result<IvOpts, Sessi
                 ));
             }
             out.wmatrix = Some(parse_moment_spec(arg.unwrap_or(""), "wmatrix")?);
+        } else if estimator == IvEstimator::Gmm
+            && ["", "no"].iter().any(|no| {
+                let center = opt.name.strip_prefix(no).unwrap_or_default();
+                !center.is_empty() && "center".starts_with(center)
+            })
+        {
+            if arg.is_some() || out.center.is_some() {
+                return Err(SessionError::option_not_allowed(&opt.name));
+            }
+            out.center = Some(!opt.name.starts_with("no"));
         } else if crate::estimation::result::is_level_option(&lower) {
             out.level = crate::estimation::result::parse_level_option(arg)?;
         } else if lower == "first"
@@ -183,7 +199,7 @@ fn parse_iv_opts(estimator: IvEstimator, opts_raw: &str) -> Result<IvOpts, Sessi
         {
         } else if estimator != IvEstimator::Gmm
             && (lower == "igmm"
-                || lower == "center"
+                || opt.name == "center"
                 || lower == "eps"
                 || lower == "weps"
                 || abbrev(&lower, "iterate", 4))
@@ -194,7 +210,6 @@ fn parse_iv_opts(estimator: IvEstimator, opts_raw: &str) -> Result<IvOpts, Sessi
             ));
         } else if abbrev(&lower, "hascons", 4)
             || lower == "igmm"
-            || lower == "center"
             || lower == "eps"
             || lower == "weps"
             || abbrev(&lower, "iterate", 4)
@@ -347,168 +362,6 @@ pub(crate) fn cholesky(a: &[f64], n: usize) -> Option<Vec<f64>> {
     Some(l)
 }
 
-/// Kernel weight of lag `l` with `lags` truncation lags.
-fn kernel_weight(kernel: &str, l: usize, lags: usize) -> f64 {
-    let z = l as f64 / (lags as f64 + 1.0);
-    match kernel {
-        "parzen" => {
-            if z <= 0.5 {
-                1.0 - 6.0 * z * z + 6.0 * z * z * z
-            } else {
-                2.0 * (1.0 - z).powi(3)
-            }
-        }
-        _ => 1.0 - z,
-    }
-}
-
-/// Largest distance of `(t_i - t_j) / delta` from an integer that still counts as an exact lag
-/// when either `times` or `delta` is fractional (stored doubles for a `delta(0.1)` grid are off
-/// by a few ulps). Integer times with an integer `delta` (including `%tc` millisecond clocks up
-/// to `2^53`) are compared exactly so a 1-millisecond offset on a biweekly grid never rounds into
-/// a lag pair.
-const LAG_STEP_TOL: f64 = 1e-12;
-const EXACT_INT_MAX: f64 = 9_007_199_254_740_992.0; // 2^53
-
-/// The within-panel lag partners of every row: `out[i]` lists `(l, j)` for each row `j` of the
-/// same panel with `t_i - t_j = l * delta` exactly (exact equality for integer times and integer
-/// `delta` up to `2^53`, else within [`LAG_STEP_TOL`] in units of `delta`), `1 <= l <= lags`, in
-/// increasing `l`. A time difference that is not an integer multiple of `delta` is never a lag
-/// (black-box Stata 19.5: on `t = 1, 6, 8, 11` with `delta(2)` only `(6, 8)` is a lag-1 pair,
-/// since `5 / 2` and `3 / 2` are not integers, so `newey, lag(1) force` is `r(2001)`; on a
-/// biweekly millisecond grid `delta(1209600000)`, a gap of `1209600001` is likewise not a lag-1
-/// pair). The difference is taken pair by pair, so a grid crossing zero keeps its spacing
-/// (`t = -1, 1, 3` with `delta(2)` has both lag-1 pairs).
-pub(crate) fn ts_lag_partners(
-    panel: &[i64],
-    times: &[f64],
-    delta: f64,
-    lags: usize,
-) -> Vec<Vec<(usize, usize)>> {
-    let n = times.len();
-    let mut out: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
-    if lags == 0 || delta.is_nan() || delta <= 0.0 {
-        return out;
-    }
-    let mut by_panel: HashMap<i64, Vec<usize>> = HashMap::new();
-    for (i, &p) in panel.iter().enumerate().take(n) {
-        by_panel.entry(p).or_default().push(i);
-    }
-    let max_steps = lags as f64 + 0.5;
-    let delta_is_int = delta.fract() == 0.0 && delta <= EXACT_INT_MAX;
-    for rows in by_panel.values_mut() {
-        rows.sort_by(|&a, &b| times[a].total_cmp(&times[b]));
-        for (a, &j) in rows.iter().enumerate() {
-            for &i in &rows[a + 1..] {
-                let diff = times[i] - times[j];
-                let q = diff / delta;
-                if q > max_steps {
-                    break;
-                }
-                let l = q.round();
-                if l >= 1.0 && l <= lags as f64 {
-                    let is_exact_int_grid = delta_is_int
-                        && times[i].fract() == 0.0
-                        && times[j].fract() == 0.0
-                        && times[i].abs() <= EXACT_INT_MAX
-                        && times[j].abs() <= EXACT_INT_MAX
-                        && diff.abs() <= EXACT_INT_MAX;
-                    let is_lag = if is_exact_int_grid {
-                        diff == l * delta
-                    } else {
-                        (q - l).abs() <= LAG_STEP_TOL
-                    };
-                    if is_lag {
-                        out[i].push((l as usize, j));
-                    }
-                }
-            }
-        }
-    }
-    for partners in &mut out {
-        partners.sort_unstable();
-    }
-    out
-}
-
-/// Kernel-weighted long-run cross-product sum of the row scores `h` (`n x q`, row-major):
-/// `sum_i h_i h_i' + sum_{l=1..lags} k(l) sum_t (h_t h_{t-l}' + h_{t-l} h_t')`, pairing rows of
-/// one panel whose times differ by exactly `l * delta` ([`ts_lag_partners`]).
-pub(crate) fn hac_meat(
-    h: &[f64],
-    q: usize,
-    panel: &[i64],
-    times: &[f64],
-    delta: f64,
-    kernel: &str,
-    lags: usize,
-) -> Vec<f64> {
-    let partners = ts_lag_partners(panel, times, delta, lags);
-    hac_meat_of(h, q, &partners, kernel, lags)
-}
-
-/// Black-box Stata 19.5: `ivregress` finds the row `l` periods earlier only among the `l` rows before
-/// in the panel. So with times closer together than `delta` a pair can be missed.
-fn near_lag_partners(
-    panel: &[i64],
-    times: &[f64],
-    delta: f64,
-    lags: usize,
-) -> Vec<Vec<(usize, usize)>> {
-    let mut partners = ts_lag_partners(panel, times, delta, lags);
-    let mut order: Vec<usize> = (0..times.len()).collect();
-    order.sort_by(|&a, &b| (panel[a].cmp(&panel[b])).then(times[a].total_cmp(&times[b])));
-    let mut place = vec![0; order.len()];
-    for (at, &row) in order.iter().enumerate() {
-        place[row] = at;
-    }
-    for (row, partners) in partners.iter_mut().enumerate() {
-        partners.retain(|&(l, j)| place[row] - place[j] <= l);
-    }
-    partners
-}
-
-fn hac_meat_of(
-    h: &[f64],
-    q: usize,
-    partners: &[Vec<(usize, usize)>],
-    kernel: &str,
-    lags: usize,
-) -> Vec<f64> {
-    let n = partners.len();
-    let mut out = vec![0.0; q * q];
-    for i in 0..n {
-        let hi = &h[i * q..(i + 1) * q];
-        for a in 0..q {
-            for b in 0..q {
-                out[a * q + b] += hi[a] * hi[b];
-            }
-        }
-    }
-    if lags == 0 {
-        return out;
-    }
-    for l in 1..=lags {
-        let kw = kernel_weight(kernel, l, lags);
-        if kw == 0.0 {
-            continue;
-        }
-        for i in 0..n {
-            let Some(&(_, j)) = partners[i].iter().find(|&&(pl, _)| pl == l) else {
-                continue;
-            };
-            let hi = &h[i * q..(i + 1) * q];
-            let hj = &h[j * q..(j + 1) * q];
-            for a in 0..q {
-                for b in 0..q {
-                    out[a * q + b] += kw * (hi[a] * hj[b] + hj[a] * hi[b]);
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Time-series layout (panel ids and times) of the kept rows for HAC estimation.
 pub(crate) fn ts_layout_for(
     session: &StataSession,
@@ -575,6 +428,8 @@ pub(crate) struct MomentContext<'a> {
     pub kind: Option<WeightKind>,
     pub clusters: Option<(&'a [usize], usize)>,
     pub ts: Option<&'a (Vec<i64>, Vec<f64>, f64)>,
+    /// Take the mean of the moments away first, with these weights (`center` of `gmm`).
+    pub centered: Option<&'a [f64]>,
 }
 
 /// Unscaled moment cross-product `sum c_i u_i^2 v_i v_i'` (robust), the cluster / HAC
@@ -588,6 +443,24 @@ pub(crate) fn moment_sum(
     n_eff: f64,
 ) -> Vec<f64> {
     let n = u.len();
+    if let Some(shares) = ctx.centered.filter(|_| *spec != MomentSpec::Unadjusted) {
+        // Black-box Stata 19.5: with every weight matrix and VCE but the unadjusted one, which stays as
+        // it is.
+        let ones = vec![1.0; n];
+        let mut h = row_scores(v, q, u, &ones);
+        let sw: f64 = shares.iter().sum();
+        let mean: Vec<f64> = (0..q)
+            .map(|a| (0..n).map(|i| shares[i] * h[i * q + a]).sum::<f64>() / sw)
+            .collect();
+        for row in h.chunks_exact_mut(q) {
+            row.iter_mut().zip(&mean).for_each(|(x, m)| *x -= m);
+        }
+        let ctx = MomentContext {
+            centered: None,
+            ..*ctx
+        };
+        return moment_sum(spec, &h, q, &ones, &ctx, n_eff);
+    }
     match spec {
         MomentSpec::Unadjusted => {
             // Black-box Stata 19.5: GMM `wmatrix(unadjusted)` scales `Z'Z` by the weighted
@@ -651,8 +524,7 @@ pub(crate) fn moment_sum(
             } else {
                 row_scores(v, q, u, ctx.w)
             };
-            let partners = near_lag_partners(panel, times, *delta, *lags);
-            hac_meat_of(&h, q, &partners, kernel, *lags)
+            LagPairs::near(panel, times, *delta, *lags).sum(&h, q, kernel, *lags)
         }
     }
 }
@@ -1027,6 +899,7 @@ impl IvSetup {
                 .as_ref()
                 .map(|(ids, g, _)| (ids.as_slice(), *g)),
             ts: self.ts.as_ref(),
+            centered: None,
         }
     }
 
@@ -1040,6 +913,7 @@ impl IvSetup {
                 .as_ref()
                 .map(|(ids, g, _)| (ids.as_slice(), *g)),
             ts: self.ts.as_ref(),
+            centered: None,
         }
     }
 }
@@ -1063,8 +937,18 @@ fn exec_ivregress_with_mode(
     let setup = prepare_iv_as(session, &effective_rest, legacy_ivreg)?;
     let cmd_name = if legacy_ivreg { "ivreg" } else { "ivregress" };
     let rest = rest.trim();
-    let ctx = setup.ctx();
-    let wm_ctx = setup.wm_ctx();
+    // The tests after the fit (`estat`) don't center.
+    // Black-box Stata 19.5: the weight matrix takes the weighted mean, the VCE that of the rows.
+    let centered = setup.opts.center == Some(true);
+    let equal = vec![1.0; setup.n];
+    let ctx = MomentContext {
+        centered: centered.then_some(equal.as_slice()),
+        ..setup.ctx()
+    };
+    let wm_ctx = MomentContext {
+        centered: centered.then_some(setup.w.as_slice()),
+        ..setup.wm_ctx()
+    };
     let IvSetup {
         estimator,
         ref opts,
@@ -1530,6 +1414,9 @@ fn exec_ivregress_with_mode(
             other => other.macro_text(),
         };
         macros.insert("wmatrix".into(), wm_text);
+        if centered {
+            macros.insert("moments".into(), "centered".into());
+        }
     }
     if opts.small {
         put_macros(
@@ -1619,8 +1506,7 @@ fn leading_block(m: &[f64], width: usize, rows: usize, cols: usize) -> Vec<f64> 
 fn fitted_rows(z: &[f64], q_mat: &[f64], l: usize, k: usize) -> Vec<f64> {
     let q_cols = transpose(q_mat, k, l);
     let mut xhat = vec![0.0; z.len() / l * k];
-    // `dispatch` only selects the instruction set.
-    faer::traits::pulp::Arch::new().dispatch(
+    rustata_mata::wide::wide(
         #[inline(always)]
         || {
             for (out, zi) in xhat.chunks_exact_mut(k).zip(z.chunks_exact(l)) {
@@ -1767,17 +1653,18 @@ pub(crate) fn predict_linear_v2(
     let pdf = |z: f64| statrs::distribution::Continuous::pdf(&normal, z);
     let n_obs = session.dataset().n_obs();
     let mut values: Vec<Option<f64>> = vec![None; n_obs];
+    let depvar = session.dataset().variable(&est.depvar);
+    let depvar = depvar.map(StataVariable::data);
+    let mut rows = XbRows::of_model(est, session.dataset());
+    let covariance = Covariance::new(&est.v, k);
+    let mut x = Vec::new();
     for (row, &active) in mask.iter().enumerate() {
         if !active {
             continue;
         }
-        let Some(xrow) =
-            est.design
-                .evaluate_row(session.dataset(), row, UnseenLevelPolicy::Zero)?
-        else {
+        let Some(xb) = rows.get(row)? else {
             continue;
         };
-        let xb: f64 = xrow.iter().zip(&est.b).map(|(a, c)| a * c).sum();
         // Standardised bounds and their normal cdf / pdf (unbounded sides at 0 / 1).
         let bounds = |a: Option<f64>, b: Option<f64>| {
             let (fa, pa) = a.map_or((0.0, 0.0), |a| {
@@ -1792,12 +1679,14 @@ pub(crate) fn predict_linear_v2(
         };
         let val = match stat {
             LinearStat::Xb => xb,
-            LinearStat::Stdp => {
-                crate::estimation::discrete::quad_form(&xrow, &est.v, k, &range).sqrt()
+            LinearStat::Stdp | LinearStat::Stdf => {
+                rows.nonzeros(row, &mut x)?;
+                let variance = covariance.quad_form(&x, &range).max(0.0);
+                match stat {
+                    LinearStat::Stdp => variance.sqrt(),
+                    _ => (variance + sigma * sigma).sqrt(),
+                }
             }
-            LinearStat::Stdf => (crate::estimation::discrete::quad_form(&xrow, &est.v, k, &range)
-                + sigma * sigma)
-                .sqrt(),
             LinearStat::Pr(a, b) => {
                 let (fa, _, fb, _) = bounds(a, b);
                 fb - fa
@@ -1813,21 +1702,16 @@ pub(crate) fn predict_linear_v2(
                 let hi = b.map_or(0.0, |b| (1.0 - fb) * b);
                 lo + mid + hi
             }
-            LinearStat::Residuals => {
-                match session
-                    .dataset()
-                    .variable(&est.depvar)
-                    .and_then(|v| v.data().get_num(row))
-                {
-                    Some(StataNum::Finite(yv)) => yv - xb,
-                    _ => continue,
-                }
-            }
+            LinearStat::Residuals => match depvar.and_then(|depvar| depvar.get_num(row)) {
+                Some(StataNum::Finite(yv)) => yv - xb,
+                _ => continue,
+            },
         };
         if val.is_finite() {
             values[row] = Some(val);
         }
     }
+    drop(rows);
     let dv = &est.depvar;
     let fmt = crate::estimation::ml_common::fmt_value;
     let range_text = |a: Option<f64>, b: Option<f64>, var: &str| match (a, b) {
@@ -1908,34 +1792,5 @@ mod tests {
                 assert_eq!(got.to_bits(), f64::to_bits(want), "{n} {k} {l}: {i} {a}");
             }
         }
-    }
-
-    #[test]
-    fn bartlett_and_parzen_weights() {
-        assert!((kernel_weight("bartlett", 1, 2) - 2.0 / 3.0).abs() < 1e-15);
-        assert!((kernel_weight("parzen", 1, 3) - (1.0 - 6.0 / 16.0 + 6.0 / 64.0)).abs() < 1e-15);
-        assert!((kernel_weight("parzen", 3, 3) - 2.0 / 64.0).abs() < 1e-15);
-    }
-
-    #[test]
-    fn hac_meat_pairs_rows_by_time() {
-        // Two rows one period apart, scalar scores 1 and 2, one Bartlett lag (weight 1/2).
-        let h = [1.0, 2.0];
-        let out = hac_meat(&h, 1, &[0, 0], &[1.0, 2.0], 1.0, "bartlett", 1);
-        assert!((out[0] - (1.0 + 4.0 + 0.5 * 4.0)).abs() < 1e-12);
-    }
-
-    #[test]
-    fn lag_partners_need_exact_multiples_of_delta() {
-        // `t = 1, 6, 8, 11` with `delta(2)`: only `(6, 8)` is a lag-1 pair (5/2 and 3/2 are not
-        // integers), and `(6, 11)`, `(1, 8)` are no lag-2 / lag-4 pairs either.
-        let p = ts_lag_partners(&[0; 4], &[1.0, 6.0, 8.0, 11.0], 2.0, 4);
-        assert_eq!(p, vec![vec![], vec![], vec![(1, 1)], vec![]]);
-        // A grid crossing zero keeps every lag (data order is irrelevant).
-        let p = ts_lag_partners(&[0; 3], &[3.0, -1.0, 1.0], 2.0, 2);
-        assert_eq!(p, vec![vec![(1, 2), (2, 1)], vec![], vec![(1, 1)]]);
-        // A decimal grid is exact to the tolerance; panels never pair across.
-        let p = ts_lag_partners(&[0, 0, 1, 1], &[0.1, 0.3, 0.2, 0.3], 0.1, 2);
-        assert_eq!(p, vec![vec![], vec![(2, 0)], vec![], vec![(1, 2)]]);
     }
 }

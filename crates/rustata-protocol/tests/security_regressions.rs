@@ -585,7 +585,7 @@ fn user_ado_dirs_outside_the_root_need_a_grant_and_only_package_commands_write_t
         fs::create_dir_all(&pkg).unwrap();
         fs::write(
             pkg.join("adodemo.pkg"),
-            "v 3\nd 'ADODEMO': demo\nf adodemo.ado\nf adodemo_aux.do\ne\n",
+            "v 3\nd 'ADODEMO': demo\nf adodemo.ado\nF adodemo_aux.do\ne\n",
         )
         .unwrap();
         fs::write(

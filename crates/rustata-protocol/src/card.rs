@@ -162,7 +162,7 @@ impl EstimationCard {
         let stats = CARD_STATS
             .iter()
             .filter_map(|(name, label)| {
-                scalar_value(e.scalars.get(*name)).map(|value| CardStat {
+                scalar_value(e.scalars.get(name)).map(|value| CardStat {
                     name: (*name).to_string(),
                     label: (*label).to_string(),
                     value,

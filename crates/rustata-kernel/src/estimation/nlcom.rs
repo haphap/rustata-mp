@@ -510,10 +510,8 @@ pub fn exec_nlcom(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         published?;
     }
     if session.output_enabled() {
-        let lines = result.format_table_at_level(level);
-        let split = lines.iter().position(String::is_empty).map_or(0, |p| p + 1);
-        for line in &lines[split..] {
-            session.write_output_line(line);
+        for line in result.table_lines(session, level) {
+            session.write_output_line(&line);
         }
     }
     let table = result.coefficient_table(level);

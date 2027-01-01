@@ -702,31 +702,9 @@ pub fn sym_invsym_pivoted(a: &[f64], n: usize) -> (Vec<f64>, usize) {
         let Some(k) = best_k else {
             break;
         };
-        let d = m[k * n + k];
         swept[k] = true;
         rank += 1;
-        for i in 0..n {
-            if i == k {
-                continue;
-            }
-            let aik = m[i * n + k];
-            if aik == 0.0 {
-                continue;
-            }
-            let f = aik / d;
-            for j in 0..n {
-                if j != k {
-                    m[i * n + j] -= f * m[k * n + j];
-                }
-            }
-        }
-        for i in 0..n {
-            if i != k {
-                m[i * n + k] /= d;
-                m[k * n + i] /= d;
-            }
-        }
-        m[k * n + k] = -1.0 / d;
+        crate::row_loops::sweep_by_rows(&mut m, n, k);
     }
     let mut out = vec![0.0; n * n];
     for i in 0..n {

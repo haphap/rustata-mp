@@ -562,6 +562,144 @@ end
     run(&case);
 }
 
+/// One simplex delta counts for every parameter, and so does any count of equal ones. Each other wrong
+/// setting has its own error, and the parameters go back to the starting values.
+#[test]
+fn mata_v2_simplex_deltas() {
+    let _guard = engine_lock();
+    let show = r##"
+clear all
+set linesize 80
+mata:
+void one(todo, p, v, g, H) v = -(p[1] - 1.5)^2
+void two(todo, p, v, g, H) v = -(p[1] - 1.5)^2 - 2 * (p[2] + 1.5)^2 - .5 * p[1] * p[2]
+void three(todo, p, v, g, H) v = -(p[1] - 1)^2 - (p[2] + 2)^2 - 3 * (p[3] - p[1])^2
+void none(todo, p, v, g, H) v = .
+void steps(todo, p, v, g, H) v = -abs(p[1] - .37) - .1 * floor(8 * p[1] + p[2]) / 8 - round(p[2]^2, .1)
+void edge(todo, p, v, g, H) v = (p[1] > .55 ? . : p[1]^2)
+void line(string scalar name, real matrix m)
+{
+    real scalar j
+    printf("%s", name)
+    for (j = 1; j <= cols(m); j++) printf(" %10.0g", m[1, j])
+    printf("\n")
+}
+void outcome(transmorphic S, real scalar rc)
+{
+    printf("error %g, r(%g), %g iterations, converged %g\n", rc, optimize_result_returncode(S), optimize_result_iterations(S), optimize_result_converged(S))
+    if (rc) printf("%s\n", substr(optimize_result_errortext(S), 1, 60))
+    line("value", optimize_result_value(S))
+    line("at", optimize_result_params(S))
+    line("deltas", optimize_init_nmsimplexdeltas(S))
+}
+transmorphic problem(pointer scalar f, real rowvector start, real rowvector deltas)
+{
+    transmorphic S
+    S = optimize_init()
+    optimize_init_evaluator(S, f)
+    optimize_init_technique(S, "nm")
+    optimize_init_tracelevel(S, "none")
+    if (cols(deltas)) optimize_init_nmsimplexdeltas(S, deltas)
+    optimize_init_params(S, start)
+    return(S)
+}
+void solve(string scalar name, pointer scalar f, real rowvector start, real rowvector deltas)
+{
+    transmorphic S
+    printf("\n%s\n", name)
+    S = problem(f, start, deltas)
+    outcome(S, _optimize(S))
+}
+void again()
+{
+    transmorphic S
+    real scalar i
+    real rowvector ptol, delta
+    S = problem(&two(), (0, 0), .1)
+    printf("\nseveral runs\n")
+    outcome(S, _optimize(S))
+    optimize_init_nmsimplexdeltas(S, .5)
+    outcome(S, _optimize(S))
+    optimize_init_nmsimplexdeltas(S, 0)
+    outcome(S, _optimize(S))
+    optimize_init_nmsimplexdeltas(S, (.1, .2, .3))
+    outcome(S, _optimize(S))
+    optimize_init_nmsimplexdeltas(S, (.1, .2))
+    outcome(S, _optimize(S))
+    printf("\nwider limits for a run that goes on\n")
+    S = problem(&two(), (0, 0), (.1, .2))
+    optimize_init_conv_maxiter(S, 3)
+    optimize_init_conv_warning(S, "off")
+    outcome(S, _optimize(S))
+    optimize_init_conv_ptol(S, .5)
+    outcome(S, _optimize_evaluate(S))
+    outcome(S, _optimize(S))
+    optimize_init_nmsimplexdeltas(S, (.1, .2))
+    outcome(S, _optimize(S))
+    printf("\nonly evaluated\n")
+    S = problem(&two(), (0, 0), (.1, .1, .1))
+    outcome(S, _optimize_evaluate(S))
+    S = problem(&two(), (0, 0), 0)
+    outcome(S, _optimize_evaluate(S))
+    S = problem(&two(), (0, 0), J(1, 0, .))
+    outcome(S, _optimize_evaluate(S))
+    optimize_init_verbose(S, 0)
+    outcome(S, _optimize(S))
+    printf("\nthe limit follows ptol\n")
+    ptol = (.01, .01, .3, .3, .3, 1e-8, 1e-8, 0)
+    delta = (.1, .0999, 3, -3, .5, 1e-7, 1e-9, 1e-12)
+    for (i = 1; i <= cols(ptol); i++) {
+        S = problem(&two(), (0, 0), delta[i])
+        optimize_init_conv_ptol(S, ptol[i])
+        outcome(S, _optimize(S))
+    }
+}
+void set(real matrix deltas)
+{
+    transmorphic S
+    S = problem(&two(), (0, 0), J(1, 0, .))
+    optimize_init_nmsimplexdeltas(S, deltas)
+}
+real rowvector run(real matrix deltas)
+{
+    transmorphic S
+    S = problem(&two(), (0, 0), deltas)
+    return(optimize(S))
+}
+end
+program try
+    capture mata: `0'
+    display `"`0' r("' _rc ")"
+end
+program show
+    mata: solve("one parameter, one delta", &one(), 0, .1)
+    mata: solve("one parameter, two equal deltas", &one(), 0, (1, 1))
+    foreach d in ".1" "1" "-.1" "1e-5" "5" "(.1, .1)" "(.1, .1, .1)" "(.1, .2)" "(.1, .2, .3)" "0" "1e-9" "(0, .1)" "(0, .1, .2, .3)" "J(1, 0, .)" {
+        mata: solve("two parameters, `d'", &two(), (0, 0), `d')
+    }
+    mata: solve("three parameters, one delta", &three(), (0, 0, 0), .5)
+    mata: solve("three parameters, two deltas", &three(), (0, 0, 0), (.1, .2))
+    mata: solve("missing values", &none(), (0, 0), .1)
+    foreach d in .1 .01 -.3 1 {
+        mata: solve("function with steps, `d'", &steps(), (0, .5), `d')
+        mata: solve("missing values on the way, `d'", &edge(), 0, `d')
+    }
+    mata: solve("missing values in the first step", &edge(), .5, -.3)
+    mata: again()
+    foreach d in "." "(.1, .)" ".a" "(.1 \ .1)" "J(0, 0, .)" "J(2, 2, .1)" "J(1, 0, .)" "0" {
+        try set(`d')
+    }
+    foreach d in ".1" "0" "(.1, .2, .3)" "J(1, 0, .)" {
+        try run(`d')
+    }
+end
+"##;
+    let case = DiffCase::new("mata_v2_simplex_deltas", "run show.do\nshow\n* @OBSERVE\n")
+        .with_input_file("show.do", show.as_bytes().to_vec())
+        .compare_stdout(true);
+    run(&case);
+}
+
 // =============================================================================================
 // 5. Distributions, panels, reductions, indices, introspection, asarray iteration
 // =============================================================================================

@@ -917,6 +917,24 @@ pub(crate) fn sort_packed_u32_key_rows_with_threads(
     radix_sort_slice(packed, 0u64, 3, use_par, threads, |p| p >> 32);
 }
 
+/// Sorts numbers in the order of [`f64::total_cmp`]. A comparison of whole numbers takes less time
+/// than one of `f64`.
+pub(crate) fn sort_numbers(values: &mut [f64]) {
+    const SIGN: u64 = 1 << 63;
+    // Too few to be worth a second vector.
+    if values.len() <= 64 {
+        return values.sort_unstable_by(f64::total_cmp);
+    }
+    let flipped = |bits: u64, is_negative: bool| if is_negative { !bits } else { bits ^ SIGN };
+    let mut keys: Vec<u64> = (values.iter())
+        .map(|value| flipped(value.to_bits(), value.is_sign_negative()))
+        .collect();
+    keys.sort_unstable();
+    for (value, key) in values.iter_mut().zip(keys) {
+        *value = f64::from_bits(flipped(key, key & SIGN == 0));
+    }
+}
+
 /// Sort `pairs: &mut [(u64, u32)]` stably by `pair.0`.
 pub(crate) fn sort_key_row_pairs_with_threads(
     pairs: &mut [(u64, u32)],
@@ -1075,6 +1093,19 @@ fn sort_fixed_str_pairs_rec<'a>(
         return;
     }
     sort_key_row_pairs_with_threads(pairs, use_par, threads);
+    sort_behind_equal_prefixes(width, bytes_of, pairs, offset, depth, use_par, threads);
+}
+
+/// The rest of [`sort_fixed_str_pairs_rec`] for `pairs` sorted by the 8 bytes from `offset` on.
+fn sort_behind_equal_prefixes<'a>(
+    width: usize,
+    bytes_of: impl Fn(usize) -> &'a [u8] + Copy + Sync,
+    pairs: &mut [(u64, u32)],
+    offset: usize,
+    depth: usize,
+    use_par: bool,
+    threads: usize,
+) {
     let next_offset = offset + 8;
     if next_offset >= width {
         return;
@@ -1358,7 +1389,8 @@ fn is_sorted_single_col_par(
 
 /// Whether the rows are in ascending order by `cols`.
 pub(crate) fn rows_in_order(cols: &[&ColumnData], n_obs: usize, threads: usize) -> bool {
-    let parallel = threads > 1 && n_obs >= crate::parallel::PARALLEL_SORT_THRESHOLD;
+    let parallel = threads > 1
+        && crate::parallel::is_worth_threads(n_obs, crate::parallel::PARALLEL_SORT_THRESHOLD);
     match cols {
         [] => true,
         [col] => is_sorted_single_col_par(col, 0, n_obs, parallel, threads),
@@ -1476,22 +1508,58 @@ fn extract_perm_from_triples(
     perm
 }
 
-/// Parallel-capable stable ascending Stata sort permutation for `key_indices` over
-/// `start..end_excl`.
+/// Fills `changes` for `n` sorted rows, whose keys have these `widths` in bits: the first key that
+/// differs from the row before, or the number of keys if there is none. `equal_bits` says in how
+/// many bits the packed keys at a place agree with those before it, from the first bit on.
+fn note_changes(
+    changes: &mut Vec<u16>,
+    n: usize,
+    widths: &[u32],
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] use_par: bool,
+    equal_bits: impl Fn(usize) -> u32 + Sync,
+) {
+    let of_key = |(key, &width): (u16, &u32)| std::iter::repeat_n(key, width as usize);
+    let mut key_of_bit: Vec<u16> = (0..).zip(widths).flat_map(of_key).collect();
+    key_of_bit.push(widths.len() as u16);
+    changes.clear();
+    changes.resize(n, 0);
+    let fill = |(first, part): (usize, &mut [u16])| {
+        for (place, change) in (first..).zip(part) {
+            *change = key_of_bit[equal_bits(place) as usize];
+        }
+    };
+    let parts = changes[1..].chunks_mut(crate::parallel::CHUNK_SIZE);
+    let parts = (1..).step_by(crate::parallel::CHUNK_SIZE).zip(parts);
+    #[cfg(not(target_arch = "wasm32"))]
+    if use_par {
+        use rayon::prelude::*;
+        let parts: Vec<_> = parts.collect();
+        parts.into_par_iter().for_each(fill);
+        return;
+    }
+    parts.for_each(fill);
+}
+
+/// Parallel-capable stable ascending Stata sort permutation for `key_indices` over `rows`.
+///
+/// Keys that are packed for the sort also tell which rows are equal: then `changes` gets what
+/// [`note_changes`] finds, and else it stays as it is.
 pub(crate) fn sort_order_for_keys_impl(
     vars: &[StataVariable],
     n_obs: usize,
     key_indices: &[usize],
-    start: usize,
-    end_excl: usize,
+    rows: std::ops::Range<usize>,
     threads: usize,
+    changes: Option<&mut Vec<u16>>,
 ) -> Option<Vec<usize>> {
+    let (start, end_excl) = (rows.start, rows.end);
     let n_sort = end_excl.saturating_sub(start);
     if n_sort <= 1 || key_indices.is_empty() {
         return None;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let use_par = threads > 1 && n_sort >= crate::parallel::PARALLEL_SORT_THRESHOLD;
+    let use_par = threads > 1
+        && crate::parallel::is_worth_threads(n_sort, crate::parallel::PARALLEL_SORT_THRESHOLD);
     #[cfg(target_arch = "wasm32")]
     let use_par = {
         let _ = threads;
@@ -1521,7 +1589,7 @@ pub(crate) fn sort_order_for_keys_impl(
             return None;
         }
         let src = RowSource::All(n_obs);
-        let run_packed = |par: bool| -> Vec<usize> {
+        let run_packed = |par: bool, changes: Option<&mut Vec<u16>>| -> Vec<usize> {
             if total_bits <= 32 {
                 let mut packed = pack_u32_keys(
                     &cols,
@@ -1534,6 +1602,12 @@ pub(crate) fn sort_order_for_keys_impl(
                     par,
                 );
                 sort_packed_u32_key_rows_with_threads(&mut packed, par, threads);
+                if let Some(changes) = changes {
+                    note_changes(changes, n_sort, &widths, par, |place| {
+                        let different = (packed[place] ^ packed[place - 1]) >> 32;
+                        (different as u32).leading_zeros() - (32 - total_bits)
+                    });
+                }
                 extract_perm_from_u64_packed(&packed, n_obs, start, end_excl, par)
             } else if total_bits <= 64 {
                 let mut pairs = pack_u64_keys(
@@ -1547,6 +1621,12 @@ pub(crate) fn sort_order_for_keys_impl(
                     par,
                 );
                 sort_key_row_pairs_with_threads(&mut pairs, par, threads);
+                if let Some(changes) = changes {
+                    note_changes(changes, n_sort, &widths, par, |place| {
+                        let different = pairs[place].0 ^ pairs[place - 1].0;
+                        different.leading_zeros() - (64 - total_bits)
+                    });
+                }
                 extract_perm_from_pairs(&pairs, n_obs, start, end_excl, par)
             } else {
                 let mut triples = pack_u128_keys(
@@ -1560,16 +1640,29 @@ pub(crate) fn sort_order_for_keys_impl(
                     par,
                 );
                 sort_u128_key_triples(&mut triples, par, threads);
+                if let Some(changes) = changes {
+                    note_changes(changes, n_sort, &widths, par, |place| {
+                        let (row, before) = (triples[place], triples[place - 1]);
+                        let equal = match row.0 ^ before.0 {
+                            0 => 64 + (row.1 ^ before.1).leading_zeros(),
+                            different => different.leading_zeros(),
+                        };
+                        equal - (128 - total_bits)
+                    });
+                }
                 extract_perm_from_triples(&triples, n_obs, start, end_excl, par)
             }
         };
+        let mut changes = changes;
         #[cfg(not(target_arch = "wasm32"))]
-        if use_par
-            && let Some(perm) = crate::parallel::try_run_in_pool(threads, || run_packed(true))
-        {
-            return Some(perm);
+        if use_par {
+            let changes = changes.as_deref_mut();
+            let run = || run_packed(true, changes);
+            if let Some(perm) = crate::parallel::try_run_in_pool(threads, run) {
+                return Some(perm);
+            }
         }
-        return Some(run_packed(false));
+        return Some(run_packed(false, changes.take()));
     }
 
     // Fast path 2: single `str9+` or `StrL` column -> `u64` prefix-key radix sort with exact
@@ -1578,7 +1671,7 @@ pub(crate) fn sort_order_for_keys_impl(
         let col = vars[key_indices[0]].data();
         match col {
             ColumnData::Str(s_col) => {
-                let run_str = |par: bool| -> Vec<usize> {
+                let run_str = |par: bool, changes: Option<&mut Vec<u16>>| -> Vec<usize> {
                     let mut pairs: Vec<(u64, u32)> = {
                         #[cfg(not(target_arch = "wasm32"))]
                         if par {
@@ -1614,16 +1707,39 @@ pub(crate) fn sort_order_for_keys_impl(
                     };
                     let width = usize::from(s_col.width());
                     let bytes_of = |row: usize| s_col.bytes_at(row);
-                    sort_fixed_str_pairs_rec(width, bytes_of, &mut pairs, 0, 0, par, threads);
+                    sort_key_row_pairs_with_threads(&mut pairs, par, threads);
+                    let mut changes = changes;
+                    if let Some(changes) = &mut changes {
+                        // Equal prefixes are equal texts if they end before their last byte.
+                        note_changes(changes, n_sort, &[64, 1], par, |place| {
+                            let different = pairs[place].0 ^ pairs[place - 1].0;
+                            let is_longer = pairs[place].0 & 0xFF != 0;
+                            different.leading_zeros() + u32::from(different == 0 && !is_longer)
+                        });
+                    }
+                    sort_behind_equal_prefixes(width, bytes_of, &mut pairs, 0, 0, par, threads);
+                    if let Some(changes) = changes {
+                        let text = |place: usize| bytes_of(pairs[place].1 as usize);
+                        for (place, change) in changes.iter_mut().enumerate() {
+                            *change = match *change {
+                                0 => 0,
+                                1 => u16::from(text(place) == text(place - 1)),
+                                _ => 1,
+                            };
+                        }
+                    }
                     extract_perm_from_pairs(&pairs, n_obs, start, end_excl, par)
                 };
+                let mut changes = changes;
                 #[cfg(not(target_arch = "wasm32"))]
-                if use_par
-                    && let Some(perm) = crate::parallel::try_run_in_pool(threads, || run_str(true))
-                {
-                    return Some(perm);
+                if use_par {
+                    let changes = changes.as_deref_mut();
+                    let run = || run_str(true, changes);
+                    if let Some(perm) = crate::parallel::try_run_in_pool(threads, run) {
+                        return Some(perm);
+                    }
                 }
-                return Some(run_str(false));
+                return Some(run_str(false, changes.take()));
             }
             ColumnData::StrL(values) => {
                 let run_strl = |par: bool| -> Vec<usize> {
@@ -2229,7 +2345,8 @@ pub(crate) fn group_variables_source_sorted_impl(
         };
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let use_par = threads > 1 && n >= crate::parallel::PARALLEL_GROUP_THRESHOLD;
+    let use_par = threads > 1
+        && crate::parallel::is_worth_threads(n, crate::parallel::PARALLEL_GROUP_THRESHOLD);
     #[cfg(target_arch = "wasm32")]
     let use_par = {
         let _ = threads;
@@ -3015,5 +3132,34 @@ impl L2PermPlan {
             }
         }
         dst
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sort_numbers;
+
+    #[test]
+    fn numbers_are_sorted_like_total_cmp() {
+        // The codes of `.`, `.a` and `.z` in a `double`, and NaN with either sign.
+        let codes =
+            [0, 1, 26].map(|code: u64| f64::from_bits(0x7fe0_0000_0000_0000 + (code << 40)));
+        let [dot, dot_a, dot_z] = codes;
+        let (high, low, nan) = (f64::INFINITY, f64::NEG_INFINITY, f64::NAN);
+        let ends = [
+            0.0, -0.0, 1e307, -1e307, high, low, 5e-324, -5e-324, dot_z, dot, dot_a, nan, -nan,
+        ];
+        let mixed = |i: usize| match i % 7 {
+            0 => ends[i / 7 % ends.len()],
+            k => ((i * 7919 % 1009) as f64 - 500.0) / k as f64,
+        };
+        for n in [0, 1, 2, 64, 65, 3_000] {
+            let mut values: Vec<f64> = (0..n).map(mixed).collect();
+            let mut expected = values.clone();
+            expected.sort_by(f64::total_cmp);
+            sort_numbers(&mut values);
+            let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&values), bits(&expected), "{n} numbers");
+        }
     }
 }

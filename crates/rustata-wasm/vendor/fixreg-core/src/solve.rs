@@ -12,15 +12,15 @@ use crate::timing::Instant;
 
 use rayon::prelude::*;
 
-use crate::absorber::{Absorber, FeCoefs, SolveInfo, SolveOpts, fe1_index};
+use crate::absorber::{Absorber, FeCoefs, Kind, Part, SolveInfo, SolveOpts, Split, fe1_index};
 use crate::api::Ctx;
-use crate::cg::{self, CgSystem};
+use crate::cg::{self, CgSystem, State, Trail};
 use crate::error::RfError;
 use crate::operator::{JointCells, Ops, Rhs, Scratch, SegAgg, WeightState, refresh_weights, weight_state};
 use crate::par::{self, CHUNK, Pool, sum_chunks};
 use crate::precond::dense::{self, Dense, SmallWork};
 use crate::precond::{
-    BlockPrecond, Joint, Precond,
+    BlockPrecond, Calls, Joint, Precond, Used, price_of_alone,
     approx_chol::ApproxChol,
     jacobi,
     sparse_chol::{AnalyzeResult, SparseChol},
@@ -218,6 +218,14 @@ fn small_apply_cost(st: &Structure, work: SmallWork, r: usize) -> f64 {
     }
 }
 
+/// Whether a dense factor of the small block may take its columns one by one
+/// ([`crate::precond::Calls::alone`]). Beside large blocks it does so in every iteration, which takes
+/// 1 to 2 ns per column and cell. Otherwise once or twice in a regression that takes about 25 ns per
+/// column and row.
+fn alone_is_cheap(st: &Structure) -> bool {
+    price_of_alone(st.m_small) <= if st.has_large() { 0.075 * st.ncells as f64 } else { 0.25 * st.n as f64 }
+}
+
 /// Share of a solve's PCG cost that a refresh of stale block factors is expected to save. On the
 /// 6.7M-trip taxi Poisson model (two coupled large blocks with exact factors) refreshing them
 /// before every IRLS solve cut the PCG iterations from 654 to 361.
@@ -304,7 +312,10 @@ impl SmallIters {
 }
 
 /// The dense factor of the small super-block for the current weights.
-fn small_factor(ops: &Ops, pool: &Pool) -> Result<Dense, RfError> {
+fn small_factor(ops: &Ops, shelf: &mut Shelf, pool: &Pool) -> Result<Dense, RfError> {
+    if let Some(d) = shelf.small.take() {
+        return Ok(d);
+    }
     let (st, ws) = (ops.st, ops.ws);
     let built;
     let a = match ws.small_s.as_deref() {
@@ -317,10 +328,33 @@ fn small_factor(ops: &Ops, pool: &Pool) -> Result<Dense, RfError> {
     Dense::factor(a, st.m_small, &ws.redundant[..st.m_small], pool)
 }
 
+/// What the solves with the current weights have found out about the joint factor. A solve after
+/// [`Absorber::start_over`] asks the same questions again in the same order; its answers come from
+/// here, but enter its decisions no earlier than those of a new solver.
+#[derive(Default)]
+struct JointKnown {
+    stats: JointStats,
+    /// Lower bounds of the entries and multiply-adds, found before those of `stats`.
+    least: Option<(usize, f64)>,
+    /// The finished factor, while no solve uses it.
+    factor: Option<Joint>,
+}
+
+/// Finished block factors for the current weights that no solve uses at the moment.
+#[derive(Default)]
+struct Shelf {
+    /// Whether anybody calls [`Absorber::start_over`]. Otherwise nobody would ask for them.
+    open: bool,
+    small: Option<Dense>,
+    /// Per large block.
+    large: Vec<Option<BlockPrecond>>,
+}
+
 /// Joint factor state of a solver.
 #[derive(Default)]
 struct JointState {
     stats: JointStats,
+    known: JointKnown,
     /// Over a hard budget or failed numerically: never retried.
     failed: bool,
     /// Iterations of the last solve with a stale joint factor (weights changed since its
@@ -339,13 +373,14 @@ pub fn build(
     terms: &[Term],
     weights: Option<&[f64]>,
     n: usize,
+    cfg: SolverConfig,
     pool: &Pool,
     ctx: &Ctx,
 ) -> Result<Box<dyn Absorber>, RfError> {
     if terms.iter().any(|t| !t.slopes.is_empty() || !t.intercept) {
-        return Ok(Box::new(SlopeSolver::new(terms, weights, n, SolverConfig::default(), pool, ctx)?));
+        return Ok(Box::new(SlopeSolver::new(terms, weights, n, cfg, pool, ctx)?));
     }
-    Ok(Box::new(FeSolver::new(terms, weights, n, SolverConfig::default(), pool, ctx)?))
+    Ok(Box::new(FeSolver::new(terms, weights, n, cfg, pool, ctx)?))
 }
 
 pub struct FeSolver {
@@ -379,6 +414,7 @@ pub struct FeSolver {
     /// slowly on this graph): later solves, e.g. the next IRLS weights, build it up front.
     small_upfront: bool,
     joint: JointState,
+    shelf: Shelf,
     cfg: SolverConfig,
     /// Kernel scratch reused across solves.
     scratch: Scratch,
@@ -459,6 +495,7 @@ impl FeSolver {
             last_iters: None,
             small_upfront: false,
             joint: JointState::default(),
+            shelf: Shelf { large: (0..nl).map(|_| None).collect(), ..Shelf::default() },
             cfg,
             scratch: Scratch::default(),
         })
@@ -482,6 +519,17 @@ impl FeSolver {
         }
     }
 
+    /// Back to Jacobi on the large blocks. Their factors are freed, unless they are of use for a
+    /// later solve.
+    fn put_large_away(&mut self, are_fresh: bool) {
+        for (bp, place) in self.pre.large.iter_mut().zip(&mut self.shelf.large) {
+            let bp = std::mem::replace(bp, BlockPrecond::Jacobi);
+            if self.shelf.open && are_fresh && !matches!(bp, BlockPrecond::Jacobi) {
+                *place = Some(bp);
+            }
+        }
+    }
+
     /// Whether the joint factor may still be tried.
     fn joint_allowed(&self) -> bool {
         joint_allowed(&self.cfg, &self.joint) && self.pre.joint.is_none() && self.st.has_large()
@@ -496,7 +544,7 @@ impl FeSolver {
             self.basic_fresh = true;
         }
         if !defer_small && self.pre.small.is_none() && self.st.m_small > 0 {
-            let d = small_factor(&Ops { st: &self.st, ws: &self.ws }, pool)?;
+            let d = small_factor(&Ops { st: &self.st, ws: &self.ws }, &mut self.shelf, pool)?;
             self.small_work = Some(d.work());
             self.pre.small = Some(d);
             self.small_fresh = true;
@@ -641,6 +689,200 @@ impl FeSolver {
         Ok(())
     }
 
+    /// [`Absorber::residualize`] for a part of the columns. Every decision is made as for all. The
+    /// result is that of [`Absorber::residualize_part`].
+    #[allow(clippy::too_many_arguments)]
+    fn solve(
+        &mut self,
+        z: &mut [f64],
+        part: &Part,
+        others: &[&Trail],
+        o: &SolveOpts,
+        warm: Option<&FeCoefs>,
+        pool: &Pool,
+        ctx: &Ctx,
+    ) -> Result<(SolveInfo, Option<Vec<Trail>>), RfError> {
+        let (n, m, g1) = (self.st.n, self.st.m, self.st.g1);
+        let (r, of) = (part.places.len(), part.of);
+        if z.len() != n * r {
+            return Err(RfError::InvalidInput("residualize: block size differs from n*R".into()));
+        }
+        if warm.is_some_and(|wc| wc.r != r || wc.p != m + g1) {
+            return Err(RfError::InvalidInput("residualize: warm start has a different shape".into()));
+        }
+        if r == 0 && others.is_empty() {
+            let info = SolveInfo { iterations: 1, escalated: false, coefs: o.want_coefs.then(|| FeCoefs { p: m + g1, r, data: Vec::new() }), exact: true };
+            return Ok((info, Some(Vec::new())));
+        }
+        ctx.check()?;
+        let mut t = Instant::now();
+        let mut joint_now = false;
+        if self.need_refactor || self.stale_refresh_pays(of, ctx) {
+            self.refresh_large(pool, ctx)?;
+            self.need_refactor = false;
+        } else if self.pre.joint.is_some() && !self.large_fresh {
+            // Stale joint factor (weights changed): refresh it numerically when that costs less
+            // than iterating with it (at least the window, else as many as the last stale solve).
+            let (mv, sol) = (matvec_cost(&self.st, of), joint_solve_cost(&self.joint.stats, of));
+            let stale = cg::WINDOW.max(self.joint.stale_iters.unwrap_or(0)) as f64 * (mv + sol);
+            let fresh = joint_refresh_cost(&self.joint.stats) + 2.0 * (mv + sol);
+            if ctx.verbose >= 2 {
+                ctx.log(&format!("fixreg: stale joint factor: refresh est {fresh:.4}s vs stale pcg {stale:.4}s"));
+            }
+            if fresh <= stale {
+                self.refresh_joint(pool, ctx)?;
+            }
+        }
+        // `Always`: build before the first iteration. `Auto` decides at the PCG probes, where the
+        // observed contraction projects the remaining iterations (an up-front attempt would pay
+        // the aggregation pass even on designs that converge in a few iterations).
+        if m > 0 && self.cfg.joint == JointPolicy::Always && self.joint_allowed() {
+            let ops = Ops { st: &self.st, ws: &self.ws };
+            if let Some(j) = build_joint(&ops, &self.cfg, &mut self.joint, f64::INFINITY, of, "k=0", pool, ctx)? {
+                self.pre.joint = Some(j);
+                self.large_fresh = true;
+                joint_now = true;
+            }
+        }
+        if self.pre.joint.is_none() {
+            self.refresh_small(of, ctx);
+        }
+        let defer = self.pre.joint.is_none() && self.defer_small(of);
+        if self.pre.joint.is_none() {
+            self.ensure_basic(defer, pool)?;
+        }
+        if defer && ctx.verbose >= 2 {
+            ctx.log(&format!(
+                "fixreg: small block deferred: factor est {:.4}s vs pcg iteration est {:.5}s",
+                small_build_cost(&self.st, &self.ws, self.small_work),
+                jacobi_iter_cost(&self.st, of)
+            ));
+        }
+        log_phase(ctx, &mut t, "preconditioner");
+        self.scratch.of = of;
+        let ops = Ops { st: &self.st, ws: &self.ws };
+        // Without a column there are still the decisions, which the others have to agree with.
+        let none = Rhs { rhs: Vec::new(), b1: Vec::new(), wsq: Vec::new(), wsum: Vec::new() };
+        let Rhs { rhs, b1, wsq, wsum } = if r == 0 { none } else { ops.rhs(z, r, &mut self.scratch, pool)? };
+        log_phase(ctx, &mut t, "rhs pass");
+        ctx.check()?;
+        let sw = self.ws.sw;
+        let ss0: Vec<f64> = (0..r)
+            .map(|j| {
+                let s = wsq[j] - wsum[j] * wsum[j] / sw;
+                if s > 1e-15 * wsq[j] { s } else { 0.0 }
+            })
+            .collect();
+        let b1sq = self.wsum_b1sq(&b1, r, pool);
+        let ss1: Vec<f64> = (0..r).map(|j| wsq[j] - b1sq[j]).collect();
+        let coefs_len = if o.want_coefs { (m + g1) * r } else { m * r };
+        let mut coefs_buf = par::alloc_par(coefs_len, 0.0, pool)?;
+        if let Some(wc) = warm {
+            coefs_buf[..m * r].copy_from_slice(&wc.data[..m * r]);
+        }
+        let x = &mut coefs_buf[..m * r];
+        for j in 0..r {
+            if ss0[j] == 0.0 {
+                for i in 0..m {
+                    x[i * r + j] = 0.0;
+                }
+            }
+        }
+        let mut iterations = 1;
+        let mut escalated_now = false;
+        // Closed form without reduced blocks; else set from the PCG outcome.
+        let mut exact = true;
+        let mut trails = vec![Trail::default(); r];
+        if m > 0 {
+            let can_escalate = !self.escalated && self.st.has_large() && self.pre.joint.is_none();
+            let small_fresh = self.small_fresh;
+            let mut sys = System {
+                ops: Ops { st: &self.st, ws: &self.ws },
+                pre: &mut self.pre,
+                scratch: &mut self.scratch,
+                w: r,
+                of,
+                calls: Calls::new(part, part.shared && alone_is_cheap(&self.st)),
+                can_escalate,
+                large_fresh: self.large_fresh,
+                cfg: &self.cfg,
+                joint: &mut self.joint,
+                shelf: &mut self.shelf,
+                joint_built: false,
+                small_deferred: defer,
+                small_built: false,
+                small_fresh,
+                small_known: self.small_work,
+            };
+            let out = cg::pcg(&mut sys, &rhs, x, r, &ss1, &ss0, o.tol, o.maxiter, others, pool, ctx)?;
+            iterations = out.iterations.max(1);
+            self.last_iters = Some(iterations);
+            exact = out.exact || ss0.iter().all(|&s| s == 0.0);
+            let Some(of_columns) = out.trails else {
+                // The next solve takes what this one has built. Large factors are fresh as they are.
+                self.small_fresh |= sys.small_built;
+                log_phase(ctx, &mut t, "pcg, in vain");
+                return Ok((SolveInfo { iterations, escalated: out.escalated, coefs: None, exact }, None));
+            };
+            trails = of_columns;
+            let joint_built = sys.joint_built;
+            // Building a deferred small factor restarts PCG; it is not a large-block escalation
+            // (deferral requires that there are no large blocks).
+            let escalated_large = out.escalated && !sys.small_built;
+            self.small_upfront |= sys.small_built;
+            if sys.small_built {
+                self.small_fresh = true;
+                self.small_drift = 1.0;
+                self.small_work = sys.pre.small.as_ref().map(Dense::work);
+            } else if sys.pre.joint.is_none() && sys.pre.small.is_some() {
+                // Iteration counts with the small factor, for the stale-factor decision (solves
+                // that built it at a probe also ran Jacobi iterations and are not recorded).
+                if small_fresh {
+                    self.small_iters.fresh = Some(iterations);
+                } else {
+                    self.small_iters.record_stale(iterations);
+                }
+            }
+            if joint_built {
+                joint_now = true;
+                self.large_fresh = true;
+            } else if escalated_large || !sys.can_escalate && can_escalate {
+                self.escalated = true;
+                self.large_fresh = true;
+                self.base_iters = None;
+            }
+            escalated_now = escalated_large || joint_now;
+            if ctx.verbose >= 2 {
+                ctx.log(&format!("fixreg: pcg {} iterations (escalated: {}, joint: {})", out.iterations, escalated_now, self.pre.joint.is_some()));
+            }
+            if joint_now {
+                // The joint factor replaces the block preconditioners.
+                self.put_large_away(true);
+                self.joint.stale_iters = None;
+            } else if self.pre.joint.is_some() {
+                if !self.large_fresh {
+                    self.joint.stale_iters = Some(iterations);
+                }
+            } else if self.escalated {
+                match self.base_iters {
+                    None => self.base_iters = Some(iterations),
+                    Some(base) if !self.large_fresh && iterations > 30.max(2 * base) => self.need_refactor = true,
+                    Some(_) => {}
+                }
+            }
+        }
+        log_phase(ctx, &mut t, "pcg");
+        ctx.check()?;
+        let (x_slice, alpha_slice) = coefs_buf.split_at_mut(m * r);
+        let alpha_opt = if o.want_coefs { Some(alpha_slice) } else { None };
+        if r > 0 {
+            Ops { st: &self.st, ws: &self.ws }.residualize_rows(z, r, x_slice, &b1, alpha_opt, pool);
+        }
+        log_phase(ctx, &mut t, "residualize pass");
+        let coefs = o.want_coefs.then_some(FeCoefs { p: m + g1, r, data: coefs_buf });
+        Ok((SolveInfo { iterations, escalated: escalated_now, coefs, exact }, Some(trails)))
+    }
+
     fn wsum_b1sq(&self, b1: &[f64], r: usize, pool: &Pool) -> Vec<f64> {
         let n1 = &self.ws.n1;
         sum_chunks(pool, self.st.g1, CHUNK, r, |range, acc| {
@@ -700,10 +942,14 @@ fn build_joint(ops: &Ops, cfg: &SolverConfig, js: &mut JointState, without: f64,
         // Structural work first (a cheap counting pass): an unaffordable factor is rejected
         // before the per-segment aggregates are built.
         if js.stats.work.is_none() {
-            let (seg_work, dl) = ops.joint_seg_counts(pool);
-            let small_work = if st.m_small > 0 { st.small_work } else { 0 };
-            js.stats.seg_work = Some(seg_work);
-            js.stats.work = Some(2 * dl + (st.ncells * st.nb) as u64 + small_work);
+            if js.known.stats.work.is_none() {
+                let (seg_work, dl) = ops.joint_seg_counts(pool);
+                let small_work = if st.m_small > 0 { st.small_work } else { 0 };
+                js.known.stats.seg_work = Some(seg_work);
+                js.known.stats.work = Some(2 * dl + (st.ncells * st.nb) as u64 + small_work);
+            }
+            js.stats.seg_work = js.known.stats.seg_work;
+            js.stats.work = js.known.stats.work;
         }
         times[0] = split(&mut lap);
         ctx.check()?;
@@ -714,20 +960,30 @@ fn build_joint(ops: &Ops, cfg: &SolverConfig, js: &mut JointState, without: f64,
         if !affordable(&js.stats, Stage::Assemble) {
             break 'stages "rejected (cost)";
         }
-        if agg.is_none() {
-            agg = Some(ops.joint_seg_agg(pool)?);
+        // The aggregates and the pattern, unless their sizes are known already.
+        let mut with_pattern = |js: &mut JointState, times: &mut [f64; 6]| -> Result<(), RfError> {
+            if agg.is_none() {
+                agg = Some(ops.joint_seg_agg(pool)?);
+            }
+            times[0] += split(&mut lap);
+            if pattern.is_none() {
+                let jc = ops.joint_cells(pool)?;
+                times[1] = split(&mut lap);
+                let (row_nnz, nnz, amd_nnz) = ops.joint_row_nnz(agg.as_ref().expect("set above"), &jc, pool);
+                js.known.stats.nnz = Some(nnz);
+                js.known.stats.amd_nnz = Some(amd_nnz);
+                pattern = Some((jc, row_nnz));
+            }
+            times[2] += split(&mut lap);
+            Ok(())
+        };
+        if js.stats.nnz.is_none() {
+            if js.known.stats.nnz.is_none() {
+                with_pattern(js, &mut times)?;
+            }
+            js.stats.nnz = js.known.stats.nnz;
+            js.stats.amd_nnz = js.known.stats.amd_nnz;
         }
-        let a = agg.as_ref().expect("set above");
-        times[0] += split(&mut lap);
-        if pattern.is_none() {
-            let jc = ops.joint_cells(pool)?;
-            times[1] = split(&mut lap);
-            let (row_nnz, nnz, amd_nnz) = ops.joint_row_nnz(a, &jc, pool);
-            js.stats.nnz = Some(nnz);
-            js.stats.amd_nnz = Some(amd_nnz);
-            pattern = Some((jc, row_nnz));
-        }
-        times[2] = split(&mut lap);
         if js.stats.nnz.is_some_and(|n| n > cfg.max_block_nnz) {
             js.failed = true;
             break 'stages "over the nnz budget";
@@ -735,6 +991,25 @@ fn build_joint(ops: &Ops, cfg: &SolverConfig, js: &mut JointState, without: f64,
         if !affordable(&js.stats, Stage::Assemble) {
             break 'stages "rejected (cost)";
         }
+        // The checks of the stages below, as far as an earlier solve has come.
+        let with_factor = |stats: JointStats, len_val: usize, flops: f64| JointStats { len_val: Some(len_val), flops: Some(flops), ..stats };
+        if js.known.least.is_some_and(|(len, flops)| !affordable(&with_factor(js.stats, len, flops), Stage::Factor)) {
+            break 'stages "rejected (cost)";
+        }
+        if let (Some(len), Some(flops)) = (js.known.stats.len_val, js.known.stats.flops) {
+            let stats = with_factor(js.stats, len, flops);
+            if !affordable(&stats, Stage::Factor) {
+                js.stats = stats;
+                break 'stages "rejected (cost)";
+            }
+            if let Some(joint) = js.known.factor.take() {
+                js.stats = stats;
+                built = Some(joint);
+                break 'stages "taken again";
+            }
+        }
+        with_pattern(js, &mut times)?;
+        let a = agg.as_ref().expect("set above");
         let keep = kept_coords(ops);
         let (jc, row_nnz) = pattern.as_ref().expect("set above");
         let csr = ops.assemble_joint(a, jc, row_nnz, &keep, pool)?;
@@ -748,10 +1023,8 @@ fn build_joint(ops: &Ops, cfg: &SolverConfig, js: &mut JointState, without: f64,
             small_kept,
             MAX_JOINT_LEN,
             |len_lb, flops_lb| {
-                let mut lb = stats0;
-                lb.len_val = Some(len_lb);
-                lb.flops = Some(flops_lb);
-                affordable(&lb, Stage::Factor)
+                js.known.least = Some((len_lb, flops_lb));
+                affordable(&with_factor(stats0, len_lb, flops_lb), Stage::Factor)
             },
             pool,
         );
@@ -773,8 +1046,9 @@ fn build_joint(ops: &Ops, cfg: &SolverConfig, js: &mut JointState, without: f64,
                 break 'stages "symbolic analysis failed";
             }
         };
-        js.stats.len_val = Some(f.len_val());
-        js.stats.flops = Some(f.flops());
+        js.stats = with_factor(js.stats, f.len_val(), f.flops());
+        js.known.stats.len_val = js.stats.len_val;
+        js.known.stats.flops = js.stats.flops;
         if f.len_val() > MAX_JOINT_LEN {
             js.failed = true;
             break 'stages "over the fill budget";
@@ -891,10 +1165,14 @@ struct System<'a> {
     pre: &'a mut Precond,
     scratch: &'a mut Scratch,
     w: usize,
+    /// Columns of the whole solve, which every decision is made for.
+    of: usize,
+    calls: Calls,
     can_escalate: bool,
     large_fresh: bool,
     cfg: &'a SolverConfig,
     joint: &'a mut JointState,
+    shelf: &'a mut Shelf,
     /// The joint factor was built during this solve.
     joint_built: bool,
     /// The dense small factor is deferred (every block small; see `FeSolver::defer_small`).
@@ -913,7 +1191,7 @@ impl CgSystem for System<'_> {
     }
 
     fn precond(&mut self, r: &[f64], z: &mut [f64], pool: &Pool) {
-        self.pre.apply(self.ops.st, r, z, self.w, pool);
+        self.pre.apply(self.ops.st, r, z, self.w, &self.calls, pool);
     }
 
     fn exact(&self) -> bool {
@@ -930,7 +1208,7 @@ impl CgSystem for System<'_> {
             // Build the dense small factor when the projected Jacobi iterations cost more; the
             // restart from the current iterate is then exact.
             let st = self.ops.st;
-            let (iters, build) = (p.remaining * jacobi_iter_cost(st, self.w), small_build_cost(st, self.ops.ws, self.small_known));
+            let (iters, build) = (p.remaining * jacobi_iter_cost(st, self.of), small_build_cost(st, self.ops.ws, self.small_known));
             if ctx.verbose >= 2 {
                 ctx.log(&format!(
                     "fixreg: deferred small block at k={} (rho={:.3}, remaining={:.0}): pcg est {iters:.4}s vs factor est {build:.4}s",
@@ -938,7 +1216,7 @@ impl CgSystem for System<'_> {
                 ));
             }
             if iters > build {
-                self.pre.small = Some(small_factor(&self.ops, pool)?);
+                self.pre.small = Some(small_factor(&self.ops, self.shelf, pool)?);
                 self.small_deferred = false;
                 self.small_built = true;
                 self.small_fresh = true;
@@ -957,9 +1235,9 @@ impl CgSystem for System<'_> {
             return Ok(None);
         }
         let st = self.ops.st;
-        let without = p.remaining * (matvec_cost(st, self.w) + block_precond_cost(st, self.pre, self.w));
+        let without = p.remaining * (matvec_cost(st, self.of) + block_precond_cost(st, self.pre, self.of));
         let why = format!("k={} rho={:.3} remaining={:.0}", p.k, p.rho_hat, p.remaining);
-        match build_joint(&self.ops, self.cfg, self.joint, without, self.w, &why, pool, ctx)? {
+        match build_joint(&self.ops, self.cfg, self.joint, without, self.of, &why, pool, ctx)? {
             Some(j) => {
                 self.pre.joint = Some(j);
                 self.large_fresh = true;
@@ -967,6 +1245,19 @@ impl CgSystem for System<'_> {
                 Ok(Some(true))
             }
             None => Ok(None),
+        }
+    }
+
+    fn state(&self) -> State {
+        let pre = &self.pre;
+        let joint = pre.joint.is_some();
+        let small = pre.small.as_ref().filter(|_| !joint);
+        let exact_block = pre.large.iter().any(|bp| matches!(bp, BlockPrecond::SparseChol { .. }));
+        State {
+            small: small.is_some(),
+            large: !joint && pre.large.iter().any(|bp| !matches!(bp, BlockPrecond::Jacobi)),
+            joint,
+            used: Used { sparse: joint || exact_block, ..Used::default() }.and(small.map_or(Used::default(), |d| self.calls.used(d))),
         }
     }
 
@@ -981,7 +1272,10 @@ impl CgSystem for System<'_> {
         let mut changed = false;
         for i in 0..self.pre.large.len() {
             if matches!(self.pre.large[i], BlockPrecond::Jacobi) {
-                let bp = escalate_block(&self.ops, ns + i, self.cfg, &mut cell_seg, pool, ctx)?;
+                let bp = match self.shelf.large[i].take() {
+                    Some(bp) => bp,
+                    None => escalate_block(&self.ops, ns + i, self.cfg, &mut cell_seg, pool, ctx)?,
+                };
                 changed |= !matches!(bp, BlockPrecond::Jacobi);
                 self.pre.large[i] = bp;
             }
@@ -1126,6 +1420,9 @@ impl Absorber for FeSolver {
             log_phase(ctx, &mut t, "set_weights");
         }
         self.joint.agg = None;
+        self.joint.known = JointKnown::default();
+        self.shelf.small = None;
+        self.shelf.large.iter_mut().for_each(|bp| *bp = None);
         self.basic_fresh = false;
         self.small_fresh = false;
         if self.escalated || self.pre.joint.is_some() {
@@ -1134,176 +1431,63 @@ impl Absorber for FeSolver {
         Ok(())
     }
 
-    fn residualize(
+    fn residualize(&mut self, z: &mut [f64], r: usize, o: &SolveOpts, warm: Option<&FeCoefs>, pool: &Pool, ctx: &Ctx) -> Result<SolveInfo, RfError> {
+        Ok(self.solve(z, &Part::all(r), &[], o, warm, pool, ctx)?.0)
+    }
+
+    fn kind(&self, r: usize) -> Kind {
+        if self.st.m == 0 || (!self.st.has_large() && !self.defer_small(r)) { Kind::Direct } else { Kind::Iterates }
+    }
+
+    fn split(&self, r: usize) -> Split {
+        let (all, tasks) = Ops { st: &self.st, ws: &self.ws }.split(r);
+        (all, tasks[1])
+    }
+
+    fn residualize_part(
         &mut self,
         z: &mut [f64],
-        r: usize,
+        part: &Part,
+        others: &[&Trail],
         o: &SolveOpts,
-        warm: Option<&FeCoefs>,
         pool: &Pool,
         ctx: &Ctx,
-    ) -> Result<SolveInfo, RfError> {
-        let (n, m, g1) = (self.st.n, self.st.m, self.st.g1);
-        if z.len() != n * r {
-            return Err(RfError::InvalidInput("residualize: block size differs from n*R".into()));
+    ) -> Result<(SolveInfo, Option<Vec<Trail>>), RfError> {
+        self.solve(z, part, others, o, None, pool, ctx)
+    }
+
+    fn start_over(&mut self) {
+        self.shelf.open = true;
+        if let Some(d) = self.pre.small.take().filter(|_| self.small_fresh) {
+            self.shelf.small = Some(d);
         }
-        if warm.is_some_and(|wc| wc.r != r || wc.p != m + g1) {
-            return Err(RfError::InvalidInput("residualize: warm start has a different shape".into()));
+        self.put_large_away(self.large_fresh);
+        let mut known = std::mem::take(&mut self.joint.known);
+        if let Some(joint) = self.pre.joint.take().filter(|_| self.large_fresh) {
+            known.factor = Some(joint);
         }
-        if r == 0 {
-            return Ok(SolveInfo { iterations: 1, escalated: false, coefs: o.want_coefs.then(|| FeCoefs { p: m + g1, r, data: Vec::new() }), exact: true });
-        }
-        ctx.check()?;
-        let mut t = Instant::now();
-        let mut joint_now = false;
-        if self.need_refactor || self.stale_refresh_pays(r, ctx) {
-            self.refresh_large(pool, ctx)?;
-            self.need_refactor = false;
-        } else if self.pre.joint.is_some() && !self.large_fresh {
-            // Stale joint factor (weights changed): refresh it numerically when that costs less
-            // than iterating with it (at least the window, else as many as the last stale solve).
-            let (mv, sol) = (matvec_cost(&self.st, r), joint_solve_cost(&self.joint.stats, r));
-            let stale = cg::WINDOW.max(self.joint.stale_iters.unwrap_or(0)) as f64 * (mv + sol);
-            let fresh = joint_refresh_cost(&self.joint.stats) + 2.0 * (mv + sol);
-            if ctx.verbose >= 2 {
-                ctx.log(&format!("fixreg: stale joint factor: refresh est {fresh:.4}s vs stale pcg {stale:.4}s"));
-            }
-            if fresh <= stale {
-                self.refresh_joint(pool, ctx)?;
-            }
-        }
-        // `Always`: build before the first iteration. `Auto` decides at the PCG probes, where the
-        // observed contraction projects the remaining iterations (an up-front attempt would pay
-        // the aggregation pass even on designs that converge in a few iterations).
-        if m > 0 && self.cfg.joint == JointPolicy::Always && self.joint_allowed() {
-            let ops = Ops { st: &self.st, ws: &self.ws };
-            if let Some(j) = build_joint(&ops, &self.cfg, &mut self.joint, f64::INFINITY, r, "k=0", pool, ctx)? {
-                self.pre.joint = Some(j);
-                self.large_fresh = true;
-                joint_now = true;
-            }
-        }
-        if self.pre.joint.is_none() {
-            self.refresh_small(r, ctx);
-        }
-        let defer = self.pre.joint.is_none() && self.defer_small(r);
-        if self.pre.joint.is_none() {
-            self.ensure_basic(defer, pool)?;
-        }
-        if defer && ctx.verbose >= 2 {
-            ctx.log(&format!(
-                "fixreg: small block deferred: factor est {:.4}s vs pcg iteration est {:.5}s",
-                small_build_cost(&self.st, &self.ws, self.small_work),
-                jacobi_iter_cost(&self.st, r)
-            ));
-        }
-        log_phase(ctx, &mut t, "preconditioner");
-        let ops = Ops { st: &self.st, ws: &self.ws };
-        let Rhs { rhs, b1, wsq, wsum } = ops.rhs(z, r, &mut self.scratch, pool)?;
-        log_phase(ctx, &mut t, "rhs pass");
-        ctx.check()?;
-        let sw = self.ws.sw;
-        let ss0: Vec<f64> = (0..r)
-            .map(|j| {
-                let s = wsq[j] - wsum[j] * wsum[j] / sw;
-                if s > 1e-15 * wsq[j] { s } else { 0.0 }
-            })
-            .collect();
-        let b1sq = self.wsum_b1sq(&b1, r, pool);
-        let ss1: Vec<f64> = (0..r).map(|j| wsq[j] - b1sq[j]).collect();
-        let coefs_len = if o.want_coefs { (m + g1) * r } else { m * r };
-        let mut coefs_buf = par::alloc_par(coefs_len, 0.0, pool)?;
-        if let Some(wc) = warm {
-            coefs_buf[..m * r].copy_from_slice(&wc.data[..m * r]);
-        }
-        let x = &mut coefs_buf[..m * r];
-        for j in 0..r {
-            if ss0[j] == 0.0 {
-                for i in 0..m {
-                    x[i * r + j] = 0.0;
-                }
-            }
-        }
-        let mut iterations = 1;
-        let mut escalated_now = false;
-        // Closed form without reduced blocks; else set from the PCG outcome.
-        let mut exact = true;
-        if m > 0 {
-            let can_escalate = !self.escalated && self.st.has_large() && self.pre.joint.is_none();
-            let small_fresh = self.small_fresh;
-            let mut sys = System {
-                ops: Ops { st: &self.st, ws: &self.ws },
-                pre: &mut self.pre,
-                scratch: &mut self.scratch,
-                w: r,
-                can_escalate,
-                large_fresh: self.large_fresh,
-                cfg: &self.cfg,
-                joint: &mut self.joint,
-                joint_built: false,
-                small_deferred: defer,
-                small_built: false,
-                small_fresh,
-                small_known: self.small_work,
-            };
-            let out = cg::pcg(&mut sys, &rhs, x, r, &ss1, &ss0, o.tol, o.maxiter, pool, ctx)?;
-            iterations = out.iterations.max(1);
-            self.last_iters = Some(iterations);
-            exact = out.exact || ss0.iter().all(|&s| s == 0.0);
-            let joint_built = sys.joint_built;
-            // Building a deferred small factor restarts PCG; it is not a large-block escalation
-            // (deferral requires that there are no large blocks).
-            let escalated_large = out.escalated && !sys.small_built;
-            self.small_upfront |= sys.small_built;
-            if sys.small_built {
-                self.small_fresh = true;
-                self.small_drift = 1.0;
-                self.small_work = sys.pre.small.as_ref().map(Dense::work);
-            } else if sys.pre.joint.is_none() && sys.pre.small.is_some() {
-                // Iteration counts with the small factor, for the stale-factor decision (solves
-                // that built it at a probe also ran Jacobi iterations and are not recorded).
-                if small_fresh {
-                    self.small_iters.fresh = Some(iterations);
-                } else {
-                    self.small_iters.record_stale(iterations);
-                }
-            }
-            if joint_built {
-                joint_now = true;
-                self.large_fresh = true;
-            } else if escalated_large || !sys.can_escalate && can_escalate {
-                self.escalated = true;
-                self.large_fresh = true;
-                self.base_iters = None;
-            }
-            escalated_now = escalated_large || joint_now;
-            if ctx.verbose >= 2 {
-                ctx.log(&format!("fixreg: pcg {} iterations (escalated: {}, joint: {})", out.iterations, escalated_now, self.pre.joint.is_some()));
-            }
-            if joint_now {
-                // The joint factor replaces the block preconditioners: free their factors.
-                self.pre.large.iter_mut().for_each(|bp| *bp = BlockPrecond::Jacobi);
-                self.joint.stale_iters = None;
-            } else if self.pre.joint.is_some() {
-                if !self.large_fresh {
-                    self.joint.stale_iters = Some(iterations);
-                }
-            } else if self.escalated {
-                match self.base_iters {
-                    None => self.base_iters = Some(iterations),
-                    Some(base) if !self.large_fresh && iterations > 30.max(2 * base) => self.need_refactor = true,
-                    Some(_) => {}
-                }
-            }
-        }
-        log_phase(ctx, &mut t, "pcg");
-        ctx.check()?;
-        let (x_slice, alpha_slice) = coefs_buf.split_at_mut(m * r);
-        let alpha_opt = if o.want_coefs { Some(alpha_slice) } else { None };
-        Ops { st: &self.st, ws: &self.ws }.residualize_rows(z, r, x_slice, &b1, alpha_opt, pool);
-        log_phase(ctx, &mut t, "residualize pass");
-        let coefs = o.want_coefs.then_some(FeCoefs { p: m + g1, r, data: coefs_buf });
-        Ok(SolveInfo { iterations, escalated: escalated_now, coefs, exact })
+        self.joint = JointState { known, ..JointState::default() };
+        // As in `FeSolver::new`. What only depends on the weights stays: `ws` and `pre.inv_diag`.
+        self.small_fresh = false;
+        self.small_iters = SmallIters::default();
+        self.small_work = None;
+        self.small_drift = 1.0;
+        self.escalated = false;
+        self.large_fresh = true;
+        self.base_iters = None;
+        self.need_refactor = false;
+        self.last_iters = None;
+        self.small_upfront = false;
+        self.scratch = Scratch::default();
+    }
+
+    fn bytes(&self) -> usize {
+        let small: usize = self.pre.small.iter().chain(&self.shelf.small).map(Dense::bytes).sum();
+        let large: usize = self.pre.large.iter().chain(self.shelf.large.iter().flatten()).map(BlockPrecond::bytes).sum();
+        let joint: usize = self.pre.joint.iter().chain(&self.joint.known.factor).map(Joint::bytes).sum();
+        let pattern = self.joint.pattern.as_ref().map_or(0, |(cells, nnz)| cells.bytes() + par::held(nnz));
+        let of_joint = joint + pattern + self.joint.agg.as_ref().map_or(0, SegAgg::bytes);
+        self.st.bytes() + self.ws.bytes() + par::held(&self.pre.inv_diag) + small + large + of_joint + self.scratch.bytes()
     }
 
     fn fit_rows(&self, c: &FeCoefs, col: usize, pool: &Pool) -> Vec<f64> {

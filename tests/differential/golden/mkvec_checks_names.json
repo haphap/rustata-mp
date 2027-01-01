@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "case_id": "mkvec_checks_names",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 0,
+      "variables": [],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "c.x#=5  -> 198\nc.x#=5 colnames(e:x e:1.g#2.h a:_cons) -> 198\n#c.x=5  -> 198\n#c.x=5 colnames(e:x e:1.g#2.h a:_cons) -> 198\n1.g##2.h=5  -> 198\n1.g##2.h=5 colnames(e:x e:1.g#2.h a:_cons) -> 198\n1.g#.h=5  -> 198\n1.g#.h=5 colnames(e:x e:1.g#2.h a:_cons) -> 198\nx##c.x=5  -> 198\nx##c.x=5 colnames(e:x e:1.g#2.h a:_cons) -> 198\ni.g=5  -> 198\ni.g=5 colnames(e:x e:1.g#2.h a:_cons) -> 198\ni.g#c.x=5  -> 198\ni.g#c.x=5 colnames(e:x e:1.g#2.h a:_cons) -> 198\n##=5  -> 0 ## 5\n##=5 colnames(e:x e:1.g#2.h a:_cons) -> 111\nx#=5  -> 0 x# 5\nx#=5 colnames(e:x e:1.g#2.h a:_cons) -> 111\na.=5  -> 0 a. 5\na.=5 colnames(e:x e:1.g#2.h a:_cons) -> 111\n.a=5  -> 0 .a 5\n.a=5 colnames(e:x e:1.g#2.h a:_cons) -> 111\n1.=5  -> 0 1. 5\n1.=5 colnames(e:x e:1.g#2.h a:_cons) -> 111\n/a:=5  -> 0 /a:c1 5\n/a:=5 colnames(e:x e:1.g#2.h a:_cons) -> 111\ne:=5  -> 102\ne:=5 colnames(e:x e:1.g#2.h a:_cons) -> 102\ne:x::=5  -> 0 e:x 5\ne:x::=5 colnames(e:x e:1.g#2.h a:_cons) -> 0 e:x e:1.g#2.h a:_cons 5\ne:x:y=5  -> 0 e:x 5\ne:x:y=5 colnames(e:x e:1.g#2.h a:_cons) -> 0 e:x e:1.g#2.h a:_cons 5\ne:c.x#=5  -> 198\ne:c.x#=5 colnames(e:x e:1.g#2.h a:_cons) -> 198\n",
+    "output_files": {},
+    "completed": true
+  }
+}

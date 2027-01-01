@@ -52,7 +52,8 @@ impl WithSimd for RowsByNode<'_> {
         let (px, len) = (self.px, self.rows.len());
         let (fours, rest) = self.rows.as_chunks::<4>();
         for (at, rows) in fours.iter().enumerate() {
-            let rows = rows.map(|row| &self.x[row * px..][..px]);
+            let row = |r: usize| &self.x[rows[r] * px..][..px];
+            let rows = [row(0), row(1), row(2), row(3)];
             for (out, f) in self
                 .out
                 .chunks_exact_mut(self.p)

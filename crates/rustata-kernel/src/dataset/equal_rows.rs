@@ -5,12 +5,13 @@
 //! question about unchanged cells puts the rows in groups of equal cells, which answers all
 //! further questions.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fmt;
 use std::sync::Arc;
 
-use super::{ColumnData, FxBuildHasher, PackedCol, PackedNum, StataDataset, StataNum};
+use super::derived::Derived;
+use super::{
+    ColumnData, FxBuildHasher, PackedCol, PackedNum, StataDataset, StataNum, StataVariable,
+};
 
 /// Data with fewer rows are always read through.
 const MIN_ROWS: usize = 64;
@@ -250,36 +251,37 @@ impl ColumnIndex {
 
 /// The prepared columns, by the token of their exact cells ([`super::StataVariable::cells_epoch`]).
 #[derive(Default)]
-struct Prepared {
+pub(super) struct Prepared {
     /// For each column that is not prepared: its cells and the number of questions about them.
     questions: HashMap<usize, (u64, u32)>,
     columns: Vec<(u64, Option<Arc<ColumnIndex>>)>,
 }
 
-/// The prepared columns of a dataset. A copy of the data starts without any, and they do not matter
-/// for whether two datasets are equal.
-#[derive(Default)]
-pub(super) struct PreparedColumns(RefCell<Prepared>);
-
-impl Clone for PreparedColumns {
-    fn clone(&self) -> Self {
-        Self::default()
-    }
-}
-
-impl PartialEq for PreparedColumns {
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
-}
-
-impl fmt::Debug for PreparedColumns {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PreparedColumns")
-    }
-}
+/// The prepared columns of a dataset.
+pub(super) type PreparedColumns = Derived<Prepared>;
 
 impl StataDataset {
+    /// Takes over what `other` has prepared, and which questions it was asked, about cells that are
+    /// also in these data. Between `preserve` and `restore` the data are a copy.
+    pub(crate) fn share_searches_of(&self, other: &Self) {
+        let theirs = other.prepared_columns.0.borrow();
+        let mut ours = self.prepared_columns.0.borrow_mut();
+        for (cells, index) in &theirs.columns {
+            if ours.columns.len() < MAX_COLUMNS
+                && !ours.columns.iter().any(|(of, _)| of == cells)
+                && self.variables.iter().any(|v| v.cells_epoch() == *cells)
+            {
+                ours.columns.push((*cells, index.clone()));
+            }
+        }
+        for (&column, &asked) in &theirs.questions {
+            let is_here = |v: &StataVariable| v.cells_epoch() == asked.0;
+            if self.variables.get(column).is_some_and(is_here) {
+                ours.questions.insert(column, asked);
+            }
+        }
+    }
+
     /// Variable number `column`, ready to be asked for the rows with a value. `None` for few rows,
     /// and for the first questions about a column that is not in order: preparing it takes as long
     /// as a few looks at every row.
@@ -485,6 +487,68 @@ mod tests {
         data.retain_rows(&(0..90).map(|row| row % 2 == 0).collect::<Vec<_>>())
             .unwrap();
         assert!(data.search_column(0).is_none(), "too few rows");
+    }
+
+    #[test]
+    fn copies_share_what_is_known_about_their_common_cells() {
+        let one = StataValue::Numeric(StataNum::Finite(1.0));
+        let values: Vec<f64> = (0..100).map(|i| f64::from(i % 3)).collect();
+        let mut data = dataset(StataStorageType::Double, &numbers(&values));
+        assert!(data.search_column(0).is_none());
+        // The copy goes on with the count of the questions.
+        let copy = data.clone();
+        copy.share_searches_of(&data);
+        for _ in 2..QUESTIONS_BEFORE_INDEX {
+            assert!(copy.search_column(0).is_none());
+        }
+        assert!(copy.search_column(0).is_some());
+        let other = data.clone();
+        other.share_searches_of(&copy);
+        assert_eq!(ask(&other, &one).len(), 33);
+        assert!(other.search_column(0).is_some());
+        // Nothing is known about other cells.
+        data.set_cell("x", 0, one.clone()).unwrap();
+        data.share_searches_of(&copy);
+        assert!(data.search_column(0).is_none());
+        assert_eq!(ask(&data, &one).len(), 34);
+        let mut fewer = copy.clone();
+        fewer.retain_few_rows(&(0..80).collect::<Vec<_>>()).unwrap();
+        fewer.share_searches_of(&copy);
+        assert!(fewer.search_column(0).is_none());
+        assert_eq!(ask(&fewer, &one).len(), 27);
+    }
+
+    #[test]
+    fn a_short_list_of_rows_is_kept_like_a_mask() {
+        let mut data = dataset(StataStorageType::Int, &numbers(&[7.0; 200]));
+        let mut texts = ColumnData::empty_of_type(StataStorageType::Str(4), 200);
+        for row in 0..200 {
+            texts
+                .set_value(row, StataValue::Str(format!("r{row}")))
+                .unwrap();
+        }
+        data.add_variable(StataVariable::new("text", texts))
+            .unwrap();
+        let every_third: Vec<bool> = (0..200).map(|row| row % 3 == 0).collect();
+        data.set_active_sample(Some(every_third.clone())).unwrap();
+        data.set_stored_sample("m", every_third).unwrap();
+        for rows in [&[0][..], &[199], &[3, 4, 90], &[0, 1, 2, 197, 198, 199]] {
+            let (mut listed, mut masked) = (data.clone(), data.clone());
+            listed.retain_few_rows(rows).unwrap();
+            let mask: Vec<bool> = (0..200).map(|row| rows.contains(&row)).collect();
+            masked.retain_rows(&mask).unwrap();
+            assert_eq!(listed, masked, "{rows:?}");
+            assert_eq!(listed.n_obs(), rows.len());
+            assert_eq!(listed.active_sample(), masked.active_sample());
+            assert_eq!(listed.stored_sample("m"), masked.stored_sample("m"));
+            // Now the columns belong to these data alone.
+            if rows.len() > 1 {
+                listed.retain_few_rows(&[1]).unwrap();
+                let mask: Vec<bool> = (0..rows.len()).map(|row| row == 1).collect();
+                masked.retain_rows(&mask).unwrap();
+                assert_eq!(listed, masked, "the second of {rows:?}");
+            }
+        }
     }
 
     #[test]

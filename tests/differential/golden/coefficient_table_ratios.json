@@ -1,0 +1,180 @@
+{
+  "schema_version": 1,
+  "case_id": "coefficient_table_ratios",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 36,
+      "variables": [
+        {
+          "name": "line",
+          "storage_type": {
+            "kind": "str",
+            "width": 80
+          },
+          "label": null,
+          "display_format": "%80s",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "str",
+              "value": "_t | Time ratio   Std. err.      z    P>|z|     [95% conf. interval]"
+            },
+            {
+              "kind": "str",
+              "value": "-------------+----------------------------------------------------------------"
+            },
+            {
+              "kind": "str",
+              "value": "x |   .8881035   .0349116    -3.02   0.003     .8222475    .9592341"
+            },
+            {
+              "kind": "str",
+              "value": "_cons |   10.47228   1.095373    22.45   0.000      8.53115    12.85507"
+            },
+            {
+              "kind": "str",
+              "value": "-------------+----------------------------------------------------------------"
+            },
+            {
+              "kind": "str",
+              "value": "/ln_p |   .6976718   .0767128     9.09   0.000     .5473175    .8480261"
+            },
+            {
+              "kind": "str",
+              "value": "-------------+----------------------------------------------------------------"
+            },
+            {
+              "kind": "str",
+              "value": "p |    2.00907   .1541213                       1.72861    2.335033"
+            },
+            {
+              "kind": "str",
+              "value": "1/p |   .4977428   .0381832                      .4282594    .5784995"
+            },
+            {
+              "kind": "str",
+              "value": "|   Observed   Bootstrap                         Normal-based"
+            },
+            {
+              "kind": "str",
+              "value": "_t | time ratio   std. err.      z    P>|z|     [95% conf. interval]"
+            },
+            {
+              "kind": "str",
+              "value": "-------------+----------------------------------------------------------------"
+            },
+            {
+              "kind": "str",
+              "value": "x |   .8881035   .0395183    -2.67   0.008     .8139306    .9690358"
+            },
+            {
+              "kind": "str",
+              "value": "_cons |   10.47228    1.39574    17.62   0.000     8.064795    13.59843"
+            },
+            {
+              "kind": "str",
+              "value": "-------------+----------------------------------------------------------------"
+            },
+            {
+              "kind": "str",
+              "value": "/ln_p |   .6976718   .1352004     5.16   0.000     .4326838    .9626598"
+            },
+            {
+              "kind": "str",
+              "value": "-------------+----------------------------------------------------------------"
+            },
+            {
+              "kind": "str",
+              "value": "p |    2.00907   .2716271                      1.541389    2.618652"
+            },
+            {
+              "kind": "str",
+              "value": "1/p |   .4977428    .067295                      .3818758    .6487656"
+            },
+            {
+              "kind": "str",
+              "value": "|       Mean   Std. err.     [95% conf. interval]"
+            },
+            {
+              "kind": "str",
+              "value": "-------------+------------------------------------------------"
+            },
+            {
+              "kind": "str",
+              "value": "c.zero@g |"
+            },
+            {
+              "kind": "str",
+              "value": "1  |          0  (omitted)"
+            },
+            {
+              "kind": "str",
+              "value": "2  |    1.96124   .1365569      1.691956    2.230525"
+            },
+            {
+              "kind": "str",
+              "value": "3  |   2.022989   .2391207      1.551453    2.494524"
+            },
+            {
+              "kind": "str",
+              "value": "|      Total   Std. err.     [95% conf. interval]"
+            },
+            {
+              "kind": "str",
+              "value": "-------------+------------------------------------------------"
+            },
+            {
+              "kind": "str",
+              "value": "zero |   227.3333   19.38294       189.111    265.5557"
+            },
+            {
+              "kind": "str",
+              "value": "y |    617.825   25.00963      568.5071    667.1429"
+            },
+            {
+              "kind": "str",
+              "value": "|             Linearized"
+            },
+            {
+              "kind": "str",
+              "value": "|       Mean   std. err.     [95% conf. interval]"
+            },
+            {
+              "kind": "str",
+              "value": "-------------+------------------------------------------------"
+            },
+            {
+              "kind": "str",
+              "value": "c.x@g |"
+            },
+            {
+              "kind": "str",
+              "value": "1  |          .  (sum of weights equals zero)"
+            },
+            {
+              "kind": "str",
+              "value": "2  |   1.915493    .099297      1.599486      2.2315"
+            },
+            {
+              "kind": "str",
+              "value": "3  |   2.050228   .2584688      1.227665    2.872791"
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "(file <STAGE>/shown.txt not found)\n---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n      name:  <unnamed>\n       log:  <STAGE>/shown.txt\n  log type:  text\n opened on:   1 Jan 2027, 00:05:22\n\n        Failure _d: b\n  Analysis time _t: t\n\nFitting constant-only model:\nIteration 0:  Log likelihood = -201.82622\nIteration 1:  Log likelihood = -172.07485\nIteration 2:  Log likelihood = -170.05969\nIteration 3:  Log likelihood = -170.05205\nIteration 4:  Log likelihood = -170.05205\n\nFitting full model:\nIteration 0:  Log likelihood = -170.05205  \nIteration 1:  Log likelihood = -165.17895  \nIteration 2:  Log likelihood =  -165.0748  \nIteration 3:  Log likelihood = -165.07475  \nIteration 4:  Log likelihood = -165.07475  \n\nWeibull AFT regression\n\nNo. of subjects =   200                                 Number of obs =    200\nNo. of failures =   118\nTime at risk    = 1,100\n                                                        LR chi2(1)    =   9.95\nLog likelihood = -165.07475                             Prob > chi2   = 0.0016\n\n------------------------------------------------------------------------------\n          _t | Time ratio   Std. err.      z    P>|z|     [95% conf. interval]\n-------------+----------------------------------------------------------------\n           x |   .8881035   .0349116    -3.02   0.003     .8222475    .9592341\n       _cons |   10.47228   1.095373    22.45   0.000      8.53115    12.85507\n-------------+----------------------------------------------------------------\n       /ln_p |   .6976718   .0767128     9.09   0.000     .5473175    .8480261\n-------------+----------------------------------------------------------------\n           p |    2.00907   .1541213                       1.72861    2.335033\n         1/p |   .4977428   .0381832                      .4282594    .5784995\n------------------------------------------------------------------------------\nNote: _cons estimates baseline time.\n\nWeibull AFT regression\n\nNo. of subjects =   200                                 Number of obs =    200\nNo. of failures =   118\nTime at risk    = 1,100\n                                                        LR chi2(1)    =   9.95\nLog likelihood = -165.07475                             Prob > chi2   = 0.0016\n(running streg on estimation sample)\n\nBootstrap replications (5): ..... done\n\nWeibull AFT regression\n\nNo. of subjects =   200                                 Number of obs =    200\nNo. of failures =   118\nTime at risk    = 1,100\n                                                        Wald chi2(1)  =   7.11\nLog likelihood = -165.07475                             Prob > chi2   = 0.0077\n\n------------------------------------------------------------------------------\n             |   Observed   Bootstrap                         Normal-based\n          _t | time ratio   std. err.      z    P>|z|     [95% conf. interval]\n-------------+----------------------------------------------------------------\n           x |   .8881035   .0395183    -2.67   0.008     .8139306    .9690358\n       _cons |   10.47228    1.39574    17.62   0.000     8.064795    13.59843\n-------------+----------------------------------------------------------------\n       /ln_p |   .6976718   .1352004     5.16   0.000     .4326838    .9626598\n-------------+----------------------------------------------------------------\n           p |    2.00907   .2716271                      1.541389    2.618652\n         1/p |   .4977428    .067295                      .3818758    .6487656\n------------------------------------------------------------------------------\nNote: _cons estimates baseline time.\n\nMean estimation                            Number of obs = 200\n\n--------------------------------------------------------------\n             |       Mean   Std. err.     [95% conf. interval]\n-------------+------------------------------------------------\n    c.zero@g |\n          1  |          0  (omitted)\n          2  |    1.96124   .1365569      1.691956    2.230525\n          3  |   2.022989   .2391207      1.551453    2.494524\n--------------------------------------------------------------\n\nTotal estimation                           Number of obs = 200\n\n--------------------------------------------------------------\n             |      Total   Std. err.     [95% conf. interval]\n-------------+------------------------------------------------\n        zero |   227.3333   19.38294       189.111    265.5557\n           y |    617.825   25.00963      568.5071    667.1429\n--------------------------------------------------------------\n\nSampling weights: some\n             VCE: linearized\n      Subpop. df: off\n     Single unit: missing\n        Strata 1: <one>\n Sampling unit 1: psu\n           FPC 1: <zero>\n(running mean on estimation sample)\n\nSurvey: Mean estimation\n\nNumber of strata = 1                     Number of obs   = 200\nNumber of PSUs   = 4                     Population size = 286\n                                         Design df       =   3\n\n--------------------------------------------------------------\n             |             Linearized\n             |       Mean   std. err.     [95% conf. interval]\n-------------+------------------------------------------------\n       c.x@g |\n          1  |          .  (sum of weights equals zero)\n          2  |   1.915493    .099297      1.599486      2.2315\n          3  |   2.050228   .2584688      1.227665    2.872791\n--------------------------------------------------------------\n      name:  <unnamed>\n       log:  <STAGE>/shown.txt\n  log type:  text\n closed on:   1 Jan 2027, 00:05:24\n--------------------------------------------------------------------------------\n(94 observations deleted)\n",
+    "output_files": {},
+    "completed": true
+  }
+}

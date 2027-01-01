@@ -38,9 +38,52 @@ impl<'a> Table<'a> {
         }
     }
 
+    /// The columns `columns` of rows of `row` entries, one after the other.
+    #[must_use]
+    pub fn columns(data: &'a [f64], row: usize, columns: Range<usize>) -> Self {
+        Self {
+            data: data.get(columns.start..).unwrap_or_default(),
+            cols: columns.len(),
+            row,
+            col: 1,
+        }
+    }
+
+    /// `row` again and again.
+    #[must_use]
+    pub const fn repeated(row: &'a [f64]) -> Self {
+        Self {
+            data: row,
+            cols: row.len(),
+            row: 0,
+            col: 1,
+        }
+    }
+
     #[must_use]
     pub fn cols(&self) -> usize {
         self.cols
+    }
+
+    /// Some of the columns.
+    #[must_use]
+    pub fn part(&self, columns: Range<usize>) -> Self {
+        Self {
+            data: self
+                .data
+                .get(columns.start * self.col..)
+                .unwrap_or_default(),
+            cols: columns.len(),
+            ..*self
+        }
+    }
+
+    /// Row `r` of a table whose rows are in one piece, so of any but [`Self::transposed`].
+    #[inline(always)]
+    #[must_use]
+    pub fn row(&self, r: usize) -> &'a [f64] {
+        debug_assert_eq!(self.col, 1);
+        &self.data[r * self.row..][..self.cols]
     }
 
     /// Row `r`, copied to `buffer` if it is not in one piece.
@@ -108,6 +151,9 @@ pub struct RowRange<'a> {
     pub a: Range<usize>,
     pub out: &'a mut [f64],
     pub stride: usize,
+    /// Whether a cell adds up `x_ra (f_r y_rc)` instead of `(f_r x_ra) y_rc`: for the transpose of a
+    /// product.
+    pub is_turned: bool,
 }
 
 impl RowRange<'_> {
@@ -186,6 +232,12 @@ impl WithSimd for RowRange<'_> {
             }
             let factors = &mut factors[..rows * tiled];
             (self.f)(start, &mut own[..rows]);
+            if self.is_turned {
+                for (row, f) in block.chunks_exact_mut(width).zip(&mut own[..rows]) {
+                    let f = simd.splat_f64s(std::mem::replace(f, 1.0));
+                    row.iter_mut().for_each(|v| *v = simd.mul_f64s(f, *v));
+                }
+            }
             for ((k, row), f) in factors.chunks_exact_mut(tiled).enumerate().zip(own) {
                 let row = &mut row[..self.a.len()];
                 let from = &x.data[(start + k) * x.row + self.a.start * x.col..];

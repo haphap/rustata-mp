@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "case_id": "infix_dictionary_comments_end_specifications",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 0,
+      "variables": [],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "infix using c, clear -> 614 0 0 0\ninfix using c, clear -> 198 0 0 0\ninfix using c, clear -> 0 5 1 1\n  id float %9.0g|1|10|2|30|3\ninfix using c, clear -> 0 5 2 1\n  id byte %8.0g|1|1|2|3|3\n  x byte %8.0g|.|.|.|.|.\ninfix using c, clear -> 198 0 0 0\ninfix using c, clear -> 614 0 0 0\ninfix using c, clear -> 614 0 0 0\ninfix using c, clear -> 0 3 1 1\n  id byte %8.0g|1|3|.\ninfix using c, clear -> 0 5 1 1\n  id byte %8.0g|1|1|2|3|3\n",
+    "output_files": {},
+    "completed": true
+  }
+}

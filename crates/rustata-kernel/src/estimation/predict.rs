@@ -9,15 +9,15 @@ use crate::commands::{
     parse_options, split_options,
 };
 use crate::dataset::{
-    ColumnData, PackedCol, StataNum, StataStorageType, StataValue, StataVariable,
+    ColumnData, FxBuildHasher, PackedCol, StataNum, StataStorageType, StataValue, StataVariable,
 };
 use crate::estimation::factor::{DesignRows, UnseenLevelPolicy};
 use crate::estimation::ml_common::abbrev;
 use crate::estimation::ols_direct::terms_by_variance;
 use crate::estimation::result::{
-    AbsorbedFeRows, AregSampleSignature, PredictionLink, UNSCALED_INVERSE,
+    AbsorbedFeRows, AregSampleSignature, EstimationResult, PredictionLink, UNSCALED_INVERSE,
 };
-use crate::estimation::xb_rows::XbRows;
+use crate::estimation::xb_rows::{OffsetRows, XbRows};
 use crate::runtime::ado_loader::{OptionToken, has_ado_on_path, split_option_tokens};
 use crate::runtime::expr::{eval_expr, parse_expr};
 use crate::session::{MatrixCell, SessionError, StataMissing, StataSession};
@@ -83,14 +83,18 @@ fn predict_from_eb(
     let mut want_stdp = false;
     let mut chosen = false;
     let (mut has_offset, mut has_label) = (true, true);
-    for opt in parse_options(&opts_raw)? {
+    let (mut offsets, mut labels) = (0, 0);
+    for opt in split_option_tokens(&opts_raw) {
         if opt.arg.is_some() {
             return Err(SessionError::syntax(format!(
                 "option {} takes no argument on predict",
                 opt.name
             )));
         }
-        match opt.name.to_ascii_lowercase().as_str() {
+        match opt.name.as_str() {
+            name if name.contains(char::is_uppercase) => {
+                return Err(SessionError::option_not_allowed(name));
+            }
             name if name == "xb" || abbrev(name, "index", 2) => {
                 if chosen {
                     return Err(SessionError::syntax(
@@ -100,9 +104,10 @@ fn predict_from_eb(
                 assumed = false;
                 chosen = true;
             }
-            name if abbrev(name, "nooffset", 5) => has_offset = false,
-            name if abbrev(name, "offset", 3) => {}
-            name if inner && abbrev(name, "nolabel", 5) => has_label = false,
+            name if abbrev(name, "nooffset", 5) => (has_offset, offsets) = (false, offsets + 1),
+            name if abbrev(name, "offset", 3) => offsets += 1,
+            name if abbrev(name, "nolabel", 5) => (has_label, labels) = (false, labels + 1),
+            name if abbrev(name, "label", 3) => labels += 1,
             "stdp" => {
                 if chosen {
                     return Err(SessionError::syntax(
@@ -126,9 +131,17 @@ fn predict_from_eb(
             }
         }
     }
+    if offsets.max(labels) > 1 {
+        let text = "only one of offset and nooffset, and one of label and nolabel, is allowed";
+        return Err(SessionError::syntax(text));
+    }
     let e = session.e_returns();
     let program = e.get_macro("predict").filter(|_| !inner);
     let program = program.unwrap_or_default();
+    if labels > 0 && !program.is_empty() {
+        let what = format!("predict, label or nolabel by {program}");
+        return Err(SessionError::not_implemented(what));
+    }
     let own_cmd = match program {
         "factor_p" => Some("factor"),
         "gmm_p" => Some("gmm"),
@@ -251,8 +264,17 @@ fn predict_from_eb(
     let texts = (macros.iter()).filter_map(|name| session.e_returns().get_macro(name));
     let mut texts = texts.map(str::trim).filter(|text| !text.is_empty());
     let offset = texts.next().filter(|_| has_offset);
-    let offset = offset.map(parse_expr).transpose()?;
     // A variable that is gone is an error, also for `stdp` and where `if` leaves no row.
+    let bare = |text| str::strip_prefix(text, "ln(").and_then(|rest| rest.strip_suffix(')'));
+    let variable = offset.map(|text| bare(text).unwrap_or(text).trim());
+    if let Some(name) = variable.filter(|name| is_valid_stata_varname(name))
+        && session.dataset().n_obs() == 0
+        && session.dataset().variable(name).is_none()
+    {
+        let text = format!("variable {name} not found");
+        return Err(SessionError::runtime(111, text));
+    }
+    let offset = offset.map(parse_expr).transpose()?;
     if let Some(offset) = offset.as_ref().filter(|_| session.dataset().n_obs() > 0) {
         eval_expr(offset, session, Some(0))?;
     }
@@ -322,6 +344,32 @@ pub fn exec_inner_predict(session: &mut StataSession, rest: &str) -> Result<(), 
     predict_from_eb(session, rest, true)
 }
 
+/// An option that `_pred_se` takes once: one of the program (`OPtion`, `noOPtion`, `OP(string)`),
+/// or one of its own.
+struct OwnOption {
+    name: String,
+    /// The length of the shortest form.
+    shortest: usize,
+    /// It starts with a small `no`.
+    has_no: bool,
+    has_arg: bool,
+    is_own: bool,
+}
+
+impl OwnOption {
+    /// `noFOO` also takes `foo`, and `FOO` of a program also takes `nofoo`.
+    fn takes(&self, typed: &str, has_arg: bool) -> bool {
+        let (name, least) = (self.name.as_str(), self.shortest);
+        let other = match typed.strip_prefix("no") {
+            _ if has_arg => false,
+            _ if self.has_no => abbrev(typed, &name[2..], least - 2),
+            Some(typed) => self.is_own && abbrev(typed, name, least),
+            None => false,
+        };
+        self.has_arg == has_arg && (abbrev(typed, name, least) || other)
+    }
+}
+
 /// `_pred_se "OWN OPtions" [type] newvar [if] [in] [, options]`, the first step of the `predict`
 /// command of many programs. `xb` and `stdp` make the variable, with 1 in `s(done)`. Otherwise
 /// `s()` hands back what was typed. An own option has its shortest form in capitals.
@@ -335,15 +383,47 @@ pub fn exec_pred_se(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     let Some((own, typed)) = quoted else {
         return Err(SessionError::syntax("list of options not in quotes"));
     };
-    let own: Vec<(String, usize, bool)> = (split_option_tokens(own).into_iter())
-        .map(|OptionToken { name, arg, .. }| {
-            let small = if name.starts_with("no") { 2 } else { 0 };
-            let is_small = |c: char| !c.is_uppercase();
-            let capitals = name[small..].find(is_small).filter(|n| *n > 0);
-            let shortest = capitals.map_or(name.len(), |n| small + n);
-            (name.to_ascii_lowercase(), shortest, arg.is_some())
-        })
-        .collect();
+    let mut own = split_option_tokens(own);
+    if own.iter().any(|option| option.name == "no") {
+        return Err(SessionError::runtime(197, "invalid syntax"));
+    }
+    // Capitals, then small letters, and before them perhaps a `no`. No option fits another name.
+    own.retain(|OptionToken { name, arg, .. }| {
+        let negated = name
+            .strip_prefix("no")
+            .filter(|rest| rest.starts_with(char::is_uppercase));
+        let letters = negated
+            .unwrap_or(name)
+            .trim_start_matches(char::is_uppercase);
+        !(letters.contains(char::is_uppercase) || negated.is_some() && arg.is_some())
+    });
+    let own = own.into_iter().map(|OptionToken { name, arg, .. }| {
+        let small = if name.starts_with("no") { 2 } else { 0 };
+        let is_small = |c: char| !c.is_uppercase();
+        let capitals = name[small..].find(is_small).filter(|n| *n > 0);
+        OwnOption {
+            shortest: capitals.map_or(name.len(), |n| small + n),
+            has_no: small > 0,
+            has_arg: arg.is_some(),
+            is_own: true,
+            name: name.to_ascii_lowercase(),
+        }
+    });
+    let linear = [
+        ("xb", 2),
+        ("index", 2),
+        ("stdp", 4),
+        ("nolabel", 5),
+        ("nooffset", 5),
+    ];
+    let mut open: Vec<OwnOption> = own.collect();
+    open.extend(linear.map(|(name, shortest)| OwnOption {
+        shortest,
+        has_no: name.starts_with("no"),
+        has_arg: false,
+        is_own: false,
+        name: name.to_string(),
+    }));
     let (main, options) = split_options(typed);
     if super::sample::extract_weight_clause(main)?.1.is_some() {
         return Err(SessionError::runtime(101, "weights not allowed"));
@@ -369,17 +449,18 @@ pub fn exec_pred_se(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
     let (mut own_option, mut is_linear) = (None, false);
     for OptionToken { name, arg, .. } in split_option_tokens(options) {
-        let is_own = |(full, shortest, has_arg): &(String, usize, bool)| {
-            *has_arg == arg.is_some() && abbrev(&name, full, *shortest)
-        };
-        let linear = [("xb", 2), ("index", 2), ("stdp", 4), ("nolabel", 5)];
-        let mut linear = linear.iter().filter(|_| arg.is_none());
-        if own.iter().any(is_own) {
-            own_option.get_or_insert(name);
-        } else if linear.any(|(full, least)| abbrev(&name, full, *least)) {
-            is_linear = true;
-        } else if arg.is_some() || !abbrev(&name, "nooffset", 5) && !abbrev(&name, "offset", 3) {
+        // What is typed takes the first option that fits and that is still open.
+        let Some(at) = open.iter().position(|own| own.takes(&name, arg.is_some())) else {
             return Err(SessionError::option_not_allowed(&name));
+        };
+        let taken = open.remove(at);
+        let is_offset = abbrev(&name, "nooffset", 5) || abbrev(&name, "offset", 3);
+        let is_label = abbrev(&name, "nolabel", 5) || abbrev(&name, "label", 3);
+        if !taken.is_own {
+            is_linear |= !is_offset;
+        } else if !is_offset && !is_label {
+            // The others go with `xb` and `stdp`, also as own options.
+            own_option.get_or_insert(name);
         }
     }
     let mut results = vec![("done", if is_linear { "1" } else { "0" })];
@@ -403,7 +484,8 @@ pub fn exec_pred_se(session: &mut StataSession, rest: &str) -> Result<(), Sessio
 /// commands that are built in here come with their own `predict`.
 pub(crate) fn program_of_predict(session: &StataSession) -> Option<String> {
     let name = session.e_returns().get_macro("predict")?.trim();
-    let model = session.active_estimation();
+    // `bootstrap` keeps the results of a user's command as a model.
+    let model = (session.active_estimation()).filter(|model| session.program(&model.cmd).is_none());
     let own = model.and_then(|model| model.macros.get("predict"));
     let is_other = own.is_none_or(|own| own != name);
     (is_other && (session.program(name).is_some() || has_ado_on_path(session, name)))
@@ -437,11 +519,13 @@ fn error_variance(est: &crate::estimation::result::EstimationResult) -> (f64, f6
     }
 }
 
+/// Up to this number of values that are not zero in a row one element of `V x` after the other is
+/// faster.
+const FEW: usize = 10;
+
 /// Compute the quadratic form `q = x' V x` for a `k`-vector `x` and a `k × k` covariance matrix
 /// whose columns follow each other in `v_columns` (`None` if dimensions mismatch or non-finite).
 fn quad_form_value(x: &[f64], v_columns: &[f64]) -> Option<f64> {
-    /// Up to this number of values in `x` one element of `V x` after the other is faster.
-    const FEW: usize = 10;
     let k = x.len();
     if v_columns.len() != k * k {
         return None;
@@ -457,8 +541,7 @@ fn quad_form_value(x: &[f64], v_columns: &[f64]) -> Option<f64> {
     }
     // All elements take a column together; each one adds its products in the same order.
     let mut vx = vec![0.0f64; k];
-    // `dispatch` only selects the instruction set.
-    faer::traits::pulp::Arch::new().dispatch(
+    rustata_mata::wide::wide(
         #[inline(always)]
         || {
             for (&xb, column) in x.iter().zip(v_columns.chunks_exact(k)) {
@@ -486,6 +569,110 @@ fn quad_form_of(
     };
     let q = used.clone().fold(0.0f64, |q, a| q + x[a] * element(a));
     q.is_finite().then_some(q)
+}
+
+/// The rows of a design for a loop that needs quadratic forms with them.
+struct FormRows<'a> {
+    est: &'a EstimationResult,
+    session: &'a StataSession,
+    /// What reads only the columns that are not zero. `None` for designs that have to be evaluated.
+    blocks: Option<XbRows<'a>>,
+    rows: Option<DesignRows<'a>>,
+    is_started: bool,
+    are_far_apart: bool,
+    x: FormRow,
+}
+
+/// A row of a design.
+struct FormRow {
+    all: Vec<f64>,
+    /// The columns that are not zero, with their values, in order.
+    found: Vec<(usize, f64)>,
+    /// Whether the coefficients are finite, so that the other columns add nothing to `x' b`.
+    are_finite: bool,
+}
+
+impl<'a> FormRows<'a> {
+    /// `rows` are those that the loop reads, `None` for most rows of the data.
+    fn new(est: &'a EstimationResult, session: &'a StataSession, rows: Option<&[usize]>) -> Self {
+        Self {
+            est,
+            session,
+            blocks: None,
+            rows: None,
+            is_started: false,
+            are_far_apart: rows.is_some_and(are_far_apart),
+            x: FormRow {
+                all: Vec::new(),
+                found: Vec::new(),
+                are_finite: est.b.iter().all(|b| b.is_finite()),
+            },
+        }
+    }
+
+    /// `None` when the row evaluates to missing.
+    fn get(&mut self, row: usize) -> Result<Option<&FormRow>, SessionError> {
+        let (design, x) = (&self.est.design, &mut self.x);
+        if !self.is_started {
+            self.is_started = true;
+            let data = self.session.dataset();
+            let blocks =
+                (!self.are_far_apart).then(|| XbRows::new(design, data, &self.est.b, true));
+            self.blocks = blocks.filter(XbRows::is_in_blocks);
+            if self.blocks.is_none() {
+                self.rows = Some(design.rows(data));
+            }
+            x.all = vec![0.0; design.columns.len()];
+        }
+        if let Some(blocks) = &mut self.blocks {
+            for (column, _) in &x.found {
+                x.all[*column] = 0.0;
+            }
+            if !blocks.nonzeros(row, &mut x.found)? {
+                return Ok(None);
+            }
+            for (column, value) in &x.found {
+                x.all[*column] = *value;
+            }
+            return Ok(Some(x));
+        }
+        let rows = self.rows.as_mut().expect("one of the two readers");
+        let Some(all) = rows.get(row)? else {
+            return Ok(None);
+        };
+        x.all.copy_from_slice(all);
+        x.found.clear();
+        let nonzeros = all.iter().copied().enumerate().filter(|(_, x)| *x != 0.0);
+        x.found.extend(nonzeros);
+        Ok(Some(x))
+    }
+}
+
+impl FormRow {
+    /// [`quad_form_value`].
+    fn quad_form(&self, v_columns: &[f64]) -> Option<f64> {
+        let k = self.all.len();
+        if v_columns.len() != k * k {
+            return None;
+        }
+        if k > FEW && self.found.len() > FEW.max(k / 8) {
+            return quad_form_value(&self.all, v_columns);
+        }
+        let element = |a: usize| {
+            let products = self.found.iter().map(|&(b, x)| v_columns[b * k + a] * x);
+            products.fold(0.0f64, |sum, product| sum + product)
+        };
+        let q = (self.found.iter()).fold(0.0f64, |q, &(a, x)| q + x * element(a));
+        q.is_finite().then_some(q)
+    }
+
+    /// `x' b`.
+    fn xb(&self, b: &[f64]) -> f64 {
+        if self.are_finite && b.len() == self.all.len() {
+            return self.found.iter().map(|&(c, x)| x * b[c]).sum();
+        }
+        self.all.iter().zip(b).map(|(x, b)| x * b).sum()
+    }
 }
 
 /// Returns `None` if `q = x' V x` is negative or non-finite (matching black-box Stata 19.5
@@ -1181,8 +1368,12 @@ fn predict_by_model(
     // The pattern statistics of `logit` go through the whole sample of the fit.
     let rows_read = few_rows.as_deref().filter(|_| !is_logit_pattern_stat);
     let mut xb_rows = IndexRows::new(&est, session, rows_read);
-    let offset = OffsetRows::new(&est, session, nooffset);
-    let ppml_offset = OffsetRows::new(&est, session, false);
+    let mut design_rows = FormRows::new(&est, session, rows_read);
+    let ppml_offset = OffsetRows::new(&est, "offset", session.dataset());
+    let offset = match nooffset {
+        true => OffsetRows::NONE,
+        false => OffsetRows::new(&est, "offset", session.dataset()),
+    };
 
     // Stata `logit_p` computes covariate-pattern (grouped) Pearson residuals, leverage (`hat`),
     // and standardized Pearson residuals (`rstandard`) over `e(sample)` (rejecting resampling
@@ -1227,10 +1418,14 @@ fn predict_by_model(
             None
         };
 
-        let mut row_keys: Vec<Option<Vec<u64>>> = vec![None; n_obs];
-        // `(m_j, y_j, p_j, xVx_j)` per distinct covariate pattern.
-        let mut groups: HashMap<Vec<u64>, (f64, f64, f64, f64)> = HashMap::new();
-        for (row, key_slot) in row_keys.iter_mut().enumerate() {
+        // `(m_j, y_j, p_j, xVx_j)` per distinct covariate pattern, and the pattern of each row.
+        let mut groups: Vec<(f64, f64, f64, f64)> = Vec::new();
+        let mut row_groups: Vec<Option<usize>> = vec![None; n_obs];
+        // A pattern is known by its columns that are not zero, with their values, and the offset.
+        let mut known: HashMap<Vec<u64>, usize, FxBuildHasher> = HashMap::default();
+        let mut key = Vec::new();
+        let has_offset = !nooffset && est.macros.contains_key("offset");
+        for (row, row_group) in row_groups.iter_mut().enumerate() {
             if !esample_mask
                 .as_deref()
                 .and_then(|m| m.get(row).copied())
@@ -1247,10 +1442,7 @@ fn predict_by_model(
             else {
                 continue;
             };
-            let Some(mut x_row) =
-                est.design
-                    .evaluate_row(session.dataset(), row, UnseenLevelPolicy::Zero)?
-            else {
+            let Some(x_row) = design_rows.get(row)? else {
                 continue;
             };
             let off_val = if nooffset {
@@ -1274,46 +1466,37 @@ fn predict_by_model(
             } else {
                 1.0
             };
-            for (c, xj) in est.design.columns.iter().zip(x_row.iter_mut()) {
-                if c.is_omitted {
-                    *xj = 0.0;
-                }
+            key.clear();
+            for (column, value) in &x_row.found {
+                key.extend([*column as u64, value.to_bits()]);
             }
-            let mut key: Vec<u64> = est
-                .design
-                .columns
-                .iter()
-                .zip(x_row.iter())
-                .filter_map(|(c, &v)| {
-                    if c.is_omitted {
-                        None
-                    } else {
-                        let norm = if v == 0.0 { 0.0 } else { v };
-                        Some(norm.to_bits())
-                    }
-                })
-                .collect();
-            if !nooffset && est.macros.contains_key("offset") {
+            if has_offset {
                 let norm_off = if off_val == 0.0 { 0.0 } else { off_val };
                 key.push(norm_off.to_bits());
             }
-            let q_val = if matches!(stat, PredictStat::Hat | PredictStat::Rstandard) {
-                quad_form_value(&x_row, &v_columns).unwrap_or(f64::NAN)
-            } else {
-                0.0
+            let group = match known.get(&key) {
+                Some(group) => *group,
+                None => {
+                    let q_val = if matches!(stat, PredictStat::Hat | PredictStat::Rstandard) {
+                        x_row.quad_form(&v_columns).unwrap_or(f64::NAN)
+                    } else {
+                        0.0
+                    };
+                    known.insert(key.clone(), groups.len());
+                    groups.push((0.0, 0.0, p, q_val));
+                    groups.len() - 1
+                }
             };
             let yb = if yv == 0.0 { 0.0 } else { 1.0 };
-            let entry = groups.entry(key.clone()).or_insert((0.0, 0.0, p, q_val));
-            entry.0 += w;
-            entry.1 += w * yb;
-            *key_slot = Some(key);
+            groups[group].0 += w;
+            groups[group].1 += w * yb;
+            *row_group = Some(group);
         }
 
         let mut per_row = vec![None; n_obs];
-        for (row, key_opt) in row_keys.into_iter().enumerate() {
-            if let Some(key) = key_opt
-                && let Some(&(m_j, y_j, p_j, q_j)) = groups.get(&key)
-            {
+        for (row, group) in row_groups.into_iter().enumerate() {
+            if let Some(group) = group {
+                let (m_j, y_j, p_j, q_j) = groups[group];
                 let v_j = m_j * p_j * (1.0 - p_j);
                 match stat {
                     PredictStat::Residuals => {
@@ -1470,7 +1653,6 @@ fn predict_by_model(
             false => Ok(left),
         }
     };
-    let mut design_rows: Option<DesignRows<'_>> = None;
     let mut value_of = |row: usize| -> Result<Option<f64>, SessionError> {
         if !mask[row]
             || (restrict_to_esample
@@ -1517,13 +1699,10 @@ fn predict_by_model(
                     // Black-box Stata 19.5: `stdp = sqrt(x_i' e(V) x_i)` over the active
                     // design columns (omitted/unseen columns contribute 0; perfect-prediction
                     // excluded rows on `logit`/`probit` evaluate to missing, matching `xb`).
-                    match design_rows
-                        .get_or_insert_with(|| est.design.rows(session.dataset()))
-                        .get(row)?
-                    {
-                        Some(x_row) => quad_form_sqrt(x_row, &v_columns),
-                        None => None,
-                    }
+                    (design_rows.get(row)?)
+                        .and_then(|x_row| x_row.quad_form(&v_columns))
+                        .filter(|q| *q >= 0.0)
+                        .map(f64::sqrt)
                 }
                 PredictStat::FixedEffectsD => read_d(),
                 PredictStat::Eta | PredictStat::Xbd => {
@@ -1570,13 +1749,10 @@ fn predict_by_model(
                     // Black-box Stata 19.5: `stdp = sqrt(x_i' e(V) x_i)` over the active
                     // design columns (omitted/unseen columns contribute 0; perfect-prediction
                     // excluded rows on `logit`/`probit` evaluate to missing, matching `xb`).
-                    match design_rows
-                        .get_or_insert_with(|| est.design.rows(session.dataset()))
-                        .get(row)?
-                    {
-                        Some(x_row) => quad_form_sqrt(x_row, &v_columns),
-                        None => None,
-                    }
+                    (design_rows.get(row)?)
+                        .and_then(|x_row| x_row.quad_form(&v_columns))
+                        .filter(|q| *q >= 0.0)
+                        .map(f64::sqrt)
                 }
                 PredictStat::FixedEffectsD => evaluate_absorbed_fe_sum(&est, &effects, row)?,
                 PredictStat::Xbd | PredictStat::Eta => {
@@ -1667,16 +1843,12 @@ fn predict_by_model(
                     if let Some(grouped) = &logit_grouped_values {
                         grouped[row]
                     } else {
-                        match design_rows
-                            .get_or_insert_with(|| est.design.rows(session.dataset()))
-                            .get(row)?
-                        {
+                        match design_rows.get(row)? {
                             Some(x_row) => {
                                 if ols_s2.is_finite() && ols_s2 > 0.0 {
-                                    quad_form_value(x_row, &v_columns)
-                                        .map(|q| (q / ols_s2).max(0.0))
+                                    x_row.quad_form(&v_columns).map(|q| (q / ols_s2).max(0.0))
                                 } else if let Some(inv) = &unscaled_inverse {
-                                    quad_form_value(x_row, inv).map(|q| q.max(0.0))
+                                    x_row.quad_form(inv).map(|q| q.max(0.0))
                                 } else {
                                     None
                                 }
@@ -1686,10 +1858,8 @@ fn predict_by_model(
                     }
                 }
                 PredictStat::Stdr | PredictStat::Stdf => {
-                    let x_row = design_rows
-                        .get_or_insert_with(|| est.design.rows(session.dataset()))
-                        .get(row)?;
-                    let q = x_row.and_then(|x_row| quad_form_value(x_row, &v_columns));
+                    let x_row = design_rows.get(row)?;
+                    let q = x_row.and_then(|x_row| x_row.quad_form(&v_columns));
                     let sign = if stat == PredictStat::Stdr { -1.0 } else { 1.0 };
                     q.map(|q| match ols_s2 > 0.0 {
                         true => ols_s2.sqrt() * (1.0 + sign * (q / ols_s2)).sqrt(),
@@ -1710,17 +1880,10 @@ fn predict_by_model(
                         let rss = ols_rss;
                         let y = outcome(row);
                         let off = offset.get(row)?;
-                        match (
-                            y,
-                            design_rows
-                                .get_or_insert_with(|| est.design.rows(session.dataset()))
-                                .get(row)?,
-                            off,
-                        ) {
+                        match (y, design_rows.get(row)?, off) {
                             (Some(yv), Some(x_row), Some(off_v)) => {
-                                let xb: f64 = x_row.iter().zip(&est.b).map(|(x, b)| x * b).sum();
-                                let e_i = yv - (xb + off_v);
-                                match quad_form_value(x_row, &v_columns) {
+                                let e_i = yv - (x_row.xb(&est.b) + off_v);
+                                match x_row.quad_form(&v_columns) {
                                     // Black-box Stata 19.5: after an exact fit these are below 1e-300,
                                     // and missing for a residual of zero. One of no more than the
                                     // rounding of the outcome counts as zero.
@@ -1750,16 +1913,17 @@ fn predict_by_model(
                                             let mut rss_del = rss - (e_i * e_i) / one_minus_h;
                                             if stat == PredictStat::Dfbeta && rss_del <= 1e-4 * rss
                                             {
-                                                rss_del =
-                                                    rss_without(row, x_row, e_i, h_i, rss_del)?;
+                                                rss_del = rss_without(
+                                                    row, &x_row.all, e_i, h_i, rss_del,
+                                                )?;
                                             }
                                             let s_del = (rss_del / (df_r - 1.0)).sqrt();
                                             match rss_del <= 0.0 {
                                                 true if stat == PredictStat::Rstudent => Some(0.0),
-                                                true => influence(x_row, e_i, h_i, f64::NAN),
+                                                true => influence(&x_row.all, e_i, h_i, f64::NAN),
                                                 false => {
                                                     let rt = e_i / (s_del * one_minus_h.sqrt());
-                                                    influence(x_row, e_i, h_i, rt)
+                                                    influence(&x_row.all, e_i, h_i, rt)
                                                 }
                                             }
                                         } else {
@@ -1786,17 +1950,10 @@ fn predict_by_model(
                     } else {
                         let y = outcome(row);
                         let off = offset.get(row)?;
-                        match (
-                            y,
-                            design_rows
-                                .get_or_insert_with(|| est.design.rows(session.dataset()))
-                                .get(row)?,
-                            off,
-                        ) {
+                        match (y, design_rows.get(row)?, off) {
                             (Some(yv), Some(x_row), Some(off_v)) => {
-                                let xb: f64 = x_row.iter().zip(&est.b).map(|(x, b)| x * b).sum();
-                                let e_i = yv - (xb + off_v);
-                                match quad_form_value(x_row, &v_columns) {
+                                let e_i = yv - (x_row.xb(&est.b) + off_v);
+                                match x_row.quad_form(&v_columns) {
                                     Some(q) => {
                                         let h_i = (q / s2).max(0.0);
                                         let one_minus_h = 1.0 - h_i;
@@ -2031,46 +2188,6 @@ fn validate_offset_present(
     Ok(())
 }
 
-/// `e(offset)` for a loop over rows.
-struct OffsetRows<'a> {
-    /// The name of the variable, its data if it exists, and whether the offset is its logarithm.
-    variable: Option<(&'a str, Option<&'a ColumnData>, bool)>,
-}
-
-impl<'a> OffsetRows<'a> {
-    fn new(
-        est: &'a crate::estimation::result::EstimationResult,
-        session: &'a StataSession,
-        nooffset: bool,
-    ) -> Self {
-        let spec = parse_offset_spec(est).filter(|_| !nooffset);
-        let variable = spec.map(|(name, take_ln)| {
-            let data = session.dataset().variable(name).map(StataVariable::data);
-            (name, data, take_ln)
-        });
-        Self { variable }
-    }
-
-    /// The offset of a row: 0 without `e(offset)`, `None` if it is missing.
-    #[inline]
-    fn get(&self, row: usize) -> Result<Option<f64>, SessionError> {
-        let Some((name, data, take_ln)) = self.variable else {
-            return Ok(Some(0.0));
-        };
-        let Some(data) = data else {
-            return Err(SessionError::runtime(
-                111,
-                format!("variable {name} not found"),
-            ));
-        };
-        Ok(match data.get_num(row) {
-            Some(StataNum::Finite(v)) if take_ln => (v > 0.0).then(|| v.ln()),
-            Some(StataNum::Finite(v)) => Some(v),
-            _ => None,
-        })
-    }
-}
-
 /// `predict [type] newvar|stub* [if] [in], score` after `probit` / `logit`: the equation-level
 /// score `d lnL / d xb` (one equation, so `stub*` names `stub1`). Observations with a missing
 /// covariate or offset get `.`. Black-box Stata 19.5: the score includes `e(offset)`, is evaluated
@@ -2097,7 +2214,7 @@ fn predict_binary_score(
     }
     let n_obs = session.dataset().n_obs();
     let mut xb_rows = XbRows::new(&est.design, session.dataset(), &est.b, false);
-    let offset = OffsetRows::new(est, session, false);
+    let offset = OffsetRows::new(est, "offset", session.dataset());
     let depvar = session.dataset().variable(&est.depvar);
     let depvar = depvar.expect("validated depvar").data();
     let effects = absorbed_fe_rows(est, session);
@@ -2138,6 +2255,16 @@ fn predict_binary_score(
     Ok(())
 }
 
+/// Whether reading a block of the variables around each of these `rows` costs more than one row after
+/// the other.
+fn are_far_apart(rows: &[usize]) -> bool {
+    // As many rows cost as much one by one as a block.
+    const ROWS_LIKE_A_BLOCK: usize = 4;
+    const BLOCK: usize = 512;
+    let blocks = rows.chunk_by(|a, b| a / BLOCK == b / BLOCK).count();
+    rows.len() < ROWS_LIKE_A_BLOCK * blocks
+}
+
 /// `x_i' b` for a loop over the rows of `predict`.
 enum IndexRows<'a> {
     Blocks(Box<XbRows<'a>>),
@@ -2155,15 +2282,9 @@ impl<'a> IndexRows<'a> {
         session: &'a StataSession,
         rows: Option<&[usize]>,
     ) -> Self {
-        // As many rows cost as much one by one as a block of the variables.
-        const ROWS_LIKE_A_BLOCK: usize = 4;
-        const BLOCK: usize = 512;
-        let blocks = rows.map(|rows| rows.chunk_by(|a, b| a / BLOCK == b / BLOCK).count());
-        match (rows, blocks) {
-            (Some(rows), Some(blocks)) if rows.len() < ROWS_LIKE_A_BLOCK * blocks => {
-                Self::Single(est, session)
-            }
-            _ => Self::Blocks(Box::new(XbRows::new(
+        match rows.is_some_and(are_far_apart) {
+            true => Self::Single(est, session),
+            false => Self::Blocks(Box::new(XbRows::new(
                 &est.design,
                 session.dataset(),
                 &est.b,
@@ -2403,4 +2524,56 @@ pub(crate) fn predict_head_and_mask(
     let (head, if_expr, in_range) = extract_if_in(main_raw)?;
     let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
     Ok((head, mask))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quadratic_forms_of_a_loop_have_the_bits_of_single_rows() {
+        let mut session = StataSession::new(std::env::temp_dir());
+        let data = "set obs 1300\nset seed 3\ngen double x = rnormal()\ngen float z = 1/(_n-400)\n\
+                    gen byte g = mod(_n, 5)\ngen int h = mod(_n, 40)\ngen long w = _n\ngen long k = mod(_n, 13)\n\
+                    gen y = x + z + g/3 + rnormal()\ngen byte d = y > 0\ngen byte p = g == 4\n\
+                    replace d = 1 if p\nreplace x = .b in 700\nreplace h = . in 1290\ngen t = _n\ntsset t\n";
+        session.run_script(data).unwrap();
+        for (command, in_blocks) in [
+            ("regress y x z w", true),
+            ("regress y x i.h, noconstant", true),
+            ("regress y c.(x z w)##c.(x z w) c.w#c.x#c.z i.g i.k", true),
+            ("regress y x z i.h#c.w i.g", true),
+            ("logit d x p i.h", true),
+            ("areg y x i.g, absorb(h)", true),
+            ("regress y L.x x i.g", false),
+        ] {
+            session.run_script(command).unwrap();
+            let est = session.active_estimation().unwrap().clone();
+            let size = est.b.len();
+            let v = crate::estimation::ml_common::transpose(&est.v, size, size);
+            let few = [3, 700, 1290];
+            for rows in [None, Some(&few[..])] {
+                let mut read = FormRows::new(&est, &session, rows);
+                // Every row, then some again in another order.
+                for row in (0..1300).chain([0, 1299, 700, 511, 512, 3]) {
+                    let zero = UnseenLevelPolicy::Zero;
+                    let x = est.design.evaluate_row(session.dataset(), row, zero);
+                    let x = x.unwrap();
+                    let found = read.get(row).unwrap();
+                    assert_eq!(found.is_some(), x.is_some(), "{command} {row}");
+                    let (Some(found), Some(x)) = (found, x) else {
+                        continue;
+                    };
+                    assert_eq!(found.all, x);
+                    let bits = |value: Option<f64>| value.map(f64::to_bits);
+                    let expected = quad_form_value(&x, &v);
+                    assert_eq!(bits(found.quad_form(&v)), bits(expected), "{command} {row}");
+                    let xb: f64 = x.iter().zip(&est.b).map(|(x, b)| x * b).sum();
+                    assert_eq!(found.xb(&est.b), xb, "{command} {row}");
+                    assert_eq!(found.quad_form(&v[1..]), None);
+                }
+                assert_eq!(read.blocks.is_some(), in_blocks && rows.is_none());
+            }
+        }
+    }
 }

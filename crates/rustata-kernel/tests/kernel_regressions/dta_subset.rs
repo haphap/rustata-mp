@@ -76,6 +76,81 @@ fn a_subset_is_what_is_left_after_dropping_the_rest() {
     }
 }
 
+/// `f.dta` in the formats of Stata 12 and 11, which have no `strL`.
+const MAKE_OLD: &str = "drop t\nsaveold f12, version(12)\nsaveold f11, version(11)";
+
+#[test]
+fn a_subset_of_an_old_file_is_what_is_left_after_dropping_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = StataSession::new(dir.path());
+    assert_eq!(run(&mut session, &format!("{MAKE}{MAKE_OLD}")), 0);
+    for (subset, then) in [
+        ("x s", "keep x s"),
+        ("in 7/11", "keep in 7/11"),
+        ("if ye == 2001 & !mi(x)", "keep if ye == 2001 & !mi(x)"),
+        (
+            "x id if id > 18 in 10/57",
+            "keep x id\nkeep in 10/57\nkeep if id > 18",
+        ),
+        ("income if 0", "keep income\nkeep if 0"),
+    ] {
+        for file in ["f12", "f11"] {
+            let script = format!(
+                "use {subset} using {file}, clear\nassert c(changed) == 0\n\
+                 save a, replace emptyok\nuse {file}, clear\n{then}\nsave b, replace emptyok"
+            );
+            assert_eq!(run(&mut session, &script), 0, "{subset}");
+            let (a, b) = (dir.path().join("a.dta"), dir.path().join("b.dta"));
+            assert_eq!(
+                fs::read(a).unwrap(),
+                fs::read(b).unwrap(),
+                "{subset} {file}"
+            );
+        }
+    }
+}
+
+/// `describe using` needs none of the observations of a file, of which there can be gigabytes.
+#[test]
+fn damaged_values_of_an_old_file_show_only_when_they_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = StataSession::new(dir.path());
+    assert_eq!(run(&mut session, &format!("{MAKE}{MAKE_OLD}")), 0);
+    let x_of = |data: usize, row: usize, width: usize| data + (row - 1) * width + X;
+    let too_small = (-1.7e308_f64).to_le_bytes();
+    patch(&dir.path().join("f.dta"), 40, X, &too_small);
+    for file in ["f12.dta", "f11.dta"] {
+        let path = dir.path().join(file);
+        let mut bytes = fs::read(&path).unwrap();
+        // The first observation has the `id` 1 and the `year` 2000.
+        let first = [1, 0, 0, 0, 0xD0, 7];
+        let data = bytes.windows(6).position(|w| w == first).unwrap();
+        let at = x_of(data, 40, ROW - 8);
+        bytes[at..at + 8].copy_from_slice(&too_small);
+        fs::write(path, bytes).unwrap();
+    }
+    for file in ["f", "f12", "f11"] {
+        let mut rc = |command: &str| run(&mut session, command);
+        assert_eq!(rc(&format!("use {file}, clear")), 610);
+        assert_eq!(rc(&format!("use x in 40 using {file}, clear")), 610);
+        assert_eq!(
+            rc(&format!("use id s using {file}, clear\nassert _N == 60")),
+            0
+        );
+        assert_eq!(
+            rc(&format!(
+                "use in 41/50 using {file}, clear\nassert _N == 10"
+            )),
+            0
+        );
+        let describe = format!("describe using {file}, varlist\nassert r(N) == 60");
+        assert_eq!(rc(&describe), 0, "{file}");
+        let results = "assert strpos(\"`r(varlist)'\", \"id year x s\") == 1\n\
+                       assert \"`r(sortlist)'\" == \"id year\" & r(width) >= 21 & r(k) >= 5";
+        assert_eq!(rc(results), 0, "{file}");
+    }
+}
+
 /// Black-box Stata 19.5: `use` does not check values it does not keep, and they do not widen a
 /// variable. Decoding them again would bring back the time and memory of the whole file.
 #[test]

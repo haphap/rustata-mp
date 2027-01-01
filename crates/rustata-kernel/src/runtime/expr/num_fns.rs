@@ -367,7 +367,7 @@ impl RandomFn {
             _ => 1,
         };
         for out in out.chunks_mut(at_once) {
-            let Ok(()) = random::fill(name, known, out, rng);
+            rng.fill_variates(name, known, out);
         }
         for x in out {
             *x = pack_f64(*x);

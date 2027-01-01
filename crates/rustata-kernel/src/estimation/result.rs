@@ -7,13 +7,19 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use statrs::distribution::{Continuous, ContinuousCDF, Normal};
 
+use crate::commands::result_tables::show;
 use crate::dataset::{
     ColumnData, FixedStrColumn, FxBuildHasher, StataDataset, StataNum, StataValue,
 };
+use crate::estimation::coefficient_table::{self, Bases, Style, fit_lines};
 use crate::estimation::factor::FittedDesignSpec;
 use crate::runtime::ado_support::{find_notes, fit_notes};
-use crate::runtime::expr::{BoundEvalCtx, BoundNumExpr, eval_expr, parse_expr};
 use crate::session::{MatrixCell, SessionError, StataMatrix, StataScalar, StataSession};
+
+mod group_effects;
+mod sample_signature;
+
+pub use group_effects::GroupEffects;
 
 /// Prediction link function attached to an estimation result for `predict`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,7 +260,7 @@ impl FeKeyAtom {
     }
 
     /// [`Self::from_stata_value`] of the cell in `row`, without a copy of the value.
-    fn from_cell(col: &ColumnData, row: usize) -> Option<Self> {
+    pub(crate) fn from_cell(col: &ColumnData, row: usize) -> Option<Self> {
         match col {
             ColumnData::Str(col) => Some(Self::Str(str_cell_text(col, row)?.into_owned())),
             ColumnData::StrL(_) => Self::from_stata_value(&col.get(row)?),
@@ -287,8 +293,7 @@ pub struct AbsorbedFeEstimate {
     /// Optional dataset variable name if saved via `savefe` / `absorb(fe1=firm)`.
     pub saved_var: Option<String>,
     /// Estimated fixed effect (or slope) per observed group key.
-    #[serde(with = "crate::session::json_form::number_map")]
-    pub group_values: BTreeMap<FeGroupKey, f64>,
+    pub group_values: GroupEffects,
 }
 
 impl AbsorbedFeEstimate {
@@ -341,7 +346,10 @@ pub(crate) struct AbsorbedFeRows<'a> {
 enum GroupLookup<'a> {
     /// By the bits of the number.
     Number(&'a ColumnData, HashMap<u64, f64, FxBuildHasher>),
-    Text(&'a FixedStrColumn, HashMap<&'a str, f64, FxBuildHasher>),
+    Text(
+        &'a FixedStrColumn,
+        HashMap<Cow<'a, str>, f64, FxBuildHasher>,
+    ),
     /// Several group variables, a slope, a `strL` variable, or one that is gone.
     ByKey,
 }
@@ -357,41 +365,11 @@ impl<'a> AbsorbedFeRows<'a> {
             ([name], None) => dataset.variable(name).map(|var| var.data()),
             _ => None,
         };
-        let atoms = effect
-            .group_values
-            .iter()
-            .filter_map(
-                |(FeGroupKey::Tuple(atoms), &value)| match atoms.as_slice() {
-                    [atom] => Some((atom, value)),
-                    _ => None,
-                },
-            );
+        let effects = &effect.group_values;
         let groups = match column {
             None | Some(ColumnData::StrL(_)) => GroupLookup::ByKey,
-            Some(ColumnData::Str(col)) => GroupLookup::Text(
-                col,
-                atoms
-                    .filter_map(|(atom, value)| match atom {
-                        FeKeyAtom::Str(text) => Some((text.as_str(), value)),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            Some(col) => GroupLookup::Number(
-                col,
-                atoms
-                    .filter_map(|(atom, value)| {
-                        let number = match atom {
-                            FeKeyAtom::Int(int) => *int as f64,
-                            FeKeyAtom::FloatBits(bits) => f64::from_bits(*bits),
-                            FeKeyAtom::Str(_) => return None,
-                        };
-                        // Only keys that a cell can have.
-                        (FeKeyAtom::from_number(number).as_ref() == Some(atom))
-                            .then(|| (number_bits(number), value))
-                    })
-                    .collect(),
-            ),
+            Some(ColumnData::Str(col)) => GroupLookup::Text(col, effects.by_text()),
+            Some(col) => GroupLookup::Number(col, effects.by_number()),
         };
         Self {
             effect,
@@ -425,125 +403,6 @@ pub struct AregSampleSignature {
     pub weight_expr: Option<String>,
     pub hash_sum: u64,
     pub hash_xor: u64,
-}
-
-impl AregSampleSignature {
-    /// Compute the commutative multiset signature over `rows`. Returns `Ok(None)` if any
-    /// required variable is missing or yields a non-finite / missing value on any row in `rows`.
-    pub fn compute(
-        session: &StataSession,
-        depvar: &str,
-        design: &FittedDesignSpec,
-        absorb_var: &str,
-        weight_expr: Option<&str>,
-        rows: &[usize],
-    ) -> Result<Option<Self>, SessionError> {
-        let ds = session.dataset();
-        let Some(dep_col) = ds.variable(depvar) else {
-            return Ok(None);
-        };
-        if !dep_col.storage_type().is_numeric() {
-            return Ok(None);
-        }
-        let Some(abs_col) = ds.variable(absorb_var) else {
-            return Ok(None);
-        };
-        let weight_ast = match weight_expr {
-            Some(expr) => match parse_expr(expr) {
-                Ok(ast) => Some(ast),
-                Err(_) => return Ok(None),
-            },
-            None => None,
-        };
-
-        // As in the sample: the compiled weight expression, or `eval_expr` for what has none.
-        let weight = weight_ast.map(|ast| {
-            let bound = BoundNumExpr::compile(&ast, session, None, false)
-                .map(|bound| (bound, BoundEvalCtx::from_session(session)));
-            (ast, bound)
-        });
-
-        let mut hash_sum = 0u64;
-        let mut hash_xor = 0u64;
-        let mut design_rows = design.rows(ds);
-        for &row in rows {
-            let Some(StataNum::Finite(y)) = dep_col.data().get_num(row) else {
-                return Ok(None);
-            };
-            if !y.is_finite() {
-                return Ok(None);
-            }
-            let Ok(Some(x_vals)) = design_rows.get(row) else {
-                return Ok(None);
-            };
-            let Some(abs_atom) = FeKeyAtom::from_cell(abs_col.data(), row) else {
-                return Ok(None);
-            };
-            let w_bits = if let Some((ast, bound)) = &weight {
-                let value = match bound {
-                    Some((bound, ctx)) => Ok(bound.eval_pure(ctx, row)),
-                    None => eval_expr(ast, session, Some(row)).and_then(|v| v.as_num()),
-                };
-                match value {
-                    Ok(StataNum::Finite(w)) if w.is_finite() => {
-                        let norm = if w == 0.0 { 0.0 } else { w };
-                        norm.to_bits()
-                    }
-                    _ => return Ok(None),
-                }
-            } else {
-                0u64
-            };
-
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
-            let mix = |state: &mut u64, v: u64| {
-                *state ^= v;
-                *state = state.wrapping_mul(0x0100_0000_01b3u64);
-            };
-            let y_norm = if y == 0.0 { 0.0 } else { y };
-            mix(&mut h, y_norm.to_bits());
-            for (col, &xv) in design.columns.iter().zip(x_vals.iter()) {
-                if !col.is_omitted {
-                    let xn = if xv == 0.0 { 0.0 } else { xv };
-                    mix(&mut h, xn.to_bits());
-                }
-            }
-            match &abs_atom {
-                FeKeyAtom::Int(i) => {
-                    mix(&mut h, 1);
-                    mix(&mut h, *i as u64);
-                }
-                FeKeyAtom::FloatBits(b) => {
-                    mix(&mut h, 2);
-                    mix(&mut h, *b);
-                }
-                FeKeyAtom::Str(s) => {
-                    mix(&mut h, 3);
-                    for &byte in s.as_bytes() {
-                        mix(&mut h, u64::from(byte));
-                    }
-                }
-            }
-            mix(&mut h, w_bits);
-            // Final SplitMix64 avalanche so additive/xor combinations are well-distributed.
-            h ^= h >> 30;
-            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            h ^= h >> 27;
-            h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-            h ^= h >> 31;
-
-            hash_sum = hash_sum.wrapping_add(h);
-            hash_xor ^= h;
-        }
-
-        Ok(Some(Self {
-            n_esample: rows.len(),
-            absorb_var: absorb_var.to_string(),
-            weight_expr: weight_expr.map(str::to_string),
-            hash_sum,
-            hash_xor,
-        }))
-    }
 }
 
 /// Where `extra_matrices` keeps `(X'WX)^{-1}` of an exact `regress`, `areg` or `xtreg, fe` fit, whose
@@ -743,6 +602,7 @@ impl EstimationResult {
             let notes = fit_notes(session, &[]);
             (notes, session.e_returns().is_from_file)
         });
+        super::product_factor::settled()?;
         // `subpop(if e(sample))` is about the results that these replace.
         let unused = if self.design.columns.iter().any(|c| c.is_omitted) {
             super::margins::unused_in_survey(session, &self.macros)
@@ -927,23 +787,12 @@ impl EstimationResult {
             is_replay_publish,
         );
 
-        if session.output_enabled() {
-            let lines = self.format_table_with_eform(level, display.eform);
-            // The header is everything before the first blank line.
-            let split = lines.iter().position(String::is_empty).unwrap_or(0);
-            let (header, table) = lines.split_at(split);
-            if !display.noheader {
-                for line in header {
-                    session.write_output_line(line);
-                }
-            }
-            if !display.notable {
-                for line in table {
-                    session.write_output_line(line);
-                }
-            }
-        }
         session.set_active_estimation(Some(self));
+        let fit = session.active_estimation();
+        let lines = fit.map(|fit| fit.shown(session, &fit.cmd, level, display));
+        for line in lines.unwrap_or_default() {
+            session.write_output_line(&line);
+        }
         session.set_last_rc(0);
         Ok(())
     }
@@ -1025,20 +874,8 @@ impl EstimationResult {
         }
         let level =
             live.post_table_r_results_for_cmd(session, table_cmd, level, display, true, false);
-        if session.output_enabled() {
-            let lines = live.format_table_with_eform(level, display.eform);
-            let split = lines.iter().position(String::is_empty).unwrap_or(0);
-            let (header, table) = lines.split_at(split);
-            if !display.noheader {
-                for line in header {
-                    session.write_output_line(line);
-                }
-            }
-            if !display.notable {
-                for line in table {
-                    session.write_output_line(line);
-                }
-            }
+        for line in live.shown(session, table_cmd, level, display) {
+            session.write_output_line(&line);
         }
         session.set_last_rc(0);
         Ok(())
@@ -1205,167 +1042,125 @@ impl EstimationResult {
         level
     }
 
-    /// Format a clean Stata-style regression table with header statistics, standard errors,
-    /// `t`/`z` statistics, two-sided p-values, and 95% confidence intervals.
-    #[must_use]
-    pub fn format_table(&self) -> Vec<String> {
-        self.format_table_at_level(DEFAULT_CONFIDENCE_LEVEL)
-    }
-
-    /// [`Self::format_table`] with `level`% confidence intervals.
-    #[must_use]
-    pub fn format_table_at_level(&self, level: f64) -> Vec<String> {
-        self.format_table_with_eform(level, false)
-    }
-
-    /// [`Self::format_table_at_level`] with optional exponentiated form for non-auxiliary
-    /// equations (`stripe.0 != "/"`), matching Stata `or`/`irr`/`eform` display tables.
-    #[must_use]
-    pub fn format_table_with_eform(&self, level: f64, eform: bool) -> Vec<String> {
+    /// The lines on screen: the header and the table, whose numbers are those of `r(table)`.
+    fn shown(
+        &self,
+        session: &StataSession,
+        cmd: &str,
+        level: f64,
+        display: DisplayOptions,
+    ) -> Vec<String> {
         let mut lines = Vec::new();
-        let n_obs = self.scalar_f64("N").unwrap_or(0.0);
-        let df_m = self.scalar_f64("df_m");
-        let df_r = self.scalar_f64("df_r");
-        let f_stat = self.scalar_f64("F");
-        let r2 = self.scalar_f64("r2");
-        let r2_a = self.scalar_f64("r2_a");
-        let rmse = self.scalar_f64("rmse");
+        if !session.output_enabled() {
+            return lines;
+        }
+        if !display.noheader {
+            lines = self.header_lines();
+        }
+        if !display.notable && !coefficient_table::is_shown_later(&self.cmd) {
+            let stored = TABLE_COMMANDS.contains(&cmd);
+            let stored = session.r_returns().get_matrix("table").filter(|_| stored);
+            let table = match stored {
+                Some(table) => std::borrow::Cow::Borrowed(table),
+                None => std::borrow::Cow::Owned(self.displayed_table(cmd, level, display.eform)),
+            };
+            let style = Style::default();
+            lines.push(String::new());
+            lines.extend(fit_lines(session, self, &table, level, style));
+        }
+        lines
+    }
 
-        lines.push(format!(
-            "{:<44} Number of obs   = {:>10.0}",
-            self.title, n_obs
-        ));
-        if let (Some(dm), Some(dr), Some(f)) = (df_m, df_r, f_stat) {
-            lines.push(format!(
-                "{:<44} F({:>3.0}, {:>6.0})   = {:>10.2}",
-                "", dm, dr, f
-            ));
+    /// The printed table without its header.
+    pub(super) fn table_lines(&self, session: &StataSession, level: f64) -> Vec<String> {
+        let table = self.displayed_table(&self.cmd, level, false);
+        fit_lines(session, self, &table, level, Style::default())
+    }
+
+    /// The title, the number of observations and how well the model fits.
+    pub(super) fn header_lines(&self) -> Vec<String> {
+        let scalar = |name: &str| self.scalar_f64(name);
+        let n_obs = scalar("N").unwrap_or(0.0);
+        let model = self.macros.get("model").map(String::as_str);
+        if let ("xtreg", Some(model @ ("fe" | "re" | "be"))) = (self.cmd.as_str(), model) {
+            return self.panel_header(model);
         }
-        if let Some(r2_val) = r2 {
-            lines.push(format!("{:<44} R-squared       = {:>10.4}", "", r2_val));
+        let mut lines = vec![format!(
+            "{:<44} Number of obs   = {n_obs:>10.0}",
+            self.title
+        )];
+        if let (Some(dm), Some(dr), Some(f)) = (scalar("df_m"), scalar("df_r"), scalar("F")) {
+            let test = format!("F({dm:>3.0}, {dr:>6.0})");
+            lines.push(format!("{:<44} {test}   = {f:>10.2}", ""));
         }
-        if let Some(r2a_val) = r2_a {
-            lines.push(format!("{:<44} Adj R-squared   = {:>10.4}", "", r2a_val));
+        for (name, value) in [("R-squared", "r2"), ("Adj R-squared", "r2_a")] {
+            lines.extend(scalar(value).map(|x| format!("{:<44} {name:<15} = {x:>10.4}", "")));
         }
-        if let Some(rmse_val) = rmse {
-            lines.push(format!("{:<44} Root MSE        = {:>10.5}", "", rmse_val));
+        let rmse = scalar("rmse").map(|x| show(x, "%10.5g"));
+        lines.extend(rmse.map(|x| format!("{:<44} Root MSE        = {x:>10}", "")));
+        lines
+    }
+
+    /// The header of `xtreg, fe`, `re` and `be`. The test is about `e(df_b)` coefficients:
+    /// `e(df_m)` of `fe` counts the panels, too.
+    fn panel_header(&self, model: &str) -> Vec<String> {
+        let value = |name: &str| self.scalar_f64(name).unwrap_or(f64::NAN);
+        let row = |left: String, name: String, x: f64, format: &str| {
+            format!("{left:<48}{name:<18}= {:>10}", show(x, format))
+        };
+        let count = |left: String, name: &str, scalar: &str| {
+            row(left, name.to_string(), value(scalar), "%10.0fc")
+        };
+        let variable = self.macros.get("ivar").map_or("", String::as_str);
+        let mut lines = vec![
+            count(self.title.clone(), "Number of obs", "N"),
+            count(
+                format!("Group variable: {variable}"),
+                "Number of groups",
+                "N_g",
+            ),
+            String::new(),
+            format!("{:<48}Obs per group:", "R-squared:"),
+        ];
+        let shares = [
+            ("Within", "w", "min"),
+            ("Between", "b", "avg"),
+            ("Overall", "o", "max"),
+        ];
+        for (name, share, size) in shares {
+            let share = show(value(&format!("r2_{share}")), "%6.4f");
+            let format = if size == "avg" { "%10.1fc" } else { "%10.0fc" };
+            let size_of = show(value(&format!("g_{size}")), format);
+            let left = format!("     {name:<7} = {share}");
+            lines.push(format!("{left:<62}{size} = {size_of:>10}"));
         }
         lines.push(String::new());
-
-        let stat_hdr = if self.use_t_dist { "t" } else { "z" };
-        let p_hdr = if self.use_t_dist { "P>|t|" } else { "P>|z|" };
-        let coef_hdr = if !eform {
-            "Coefficient"
-        } else if matches!(self.cmd.as_str(), "logit" | "logistic" | "ologit") {
-            "Odds ratio"
-        } else if matches!(self.cmd.as_str(), "poisson" | "nbreg" | "zinb" | "zip") {
-            "IRR"
-        } else if self.cmd == "stcox" {
-            "Haz. ratio"
-        } else {
-            "exp(b)"
-        };
-        let vce_banner = self.macros.get("vcetype").map(String::as_str).unwrap_or("");
-        let rule = "-".repeat(78);
-        lines.push(rule.clone());
-        if !vce_banner.is_empty() {
-            lines.push(format!("{:>13} | {:>24}", "", vce_banner));
-        }
-        lines.push(format!(
-            "{:>13} | {:>11} {:>11} {:>7} {:>6}   {:>21}",
-            truncate_label(&self.depvar, 13),
-            coef_hdr,
-            "Std. err.",
-            stat_hdr,
-            p_hdr,
-            format!("[{}% conf. interval]", fmt_level(level))
-        ));
-        lines.push(format!("{}+{}", "-".repeat(14), "-".repeat(63)));
-
-        let k = self.stripes.len();
-        let crit = self.critical_value(level, df_r).unwrap_or(f64::NAN);
-        for i in 0..k {
-            let eq = self.stripes[i].0.as_str();
-            // A plain parameter of `gmm` or `nl` is an equation with nothing but a constant.
-            let alone = || self.stripes.iter().filter(|other| other.0 == eq).count() == 1;
-            let own = matches!(self.cmd.as_str(), "gmm" | "nl");
-            let parameter =
-                (own && self.stripes[i].1 == "_cons" && alone()).then(|| format!("/{eq}"));
-            let term = parameter.as_ref().unwrap_or(&self.stripes[i].1);
-            let zero_inflated = matches!(self.cmd.as_str(), "zinb" | "zip");
-            let not_a_rate = zero_inflated && matches!(eq, "inflate" | "lnalpha")
-                || self.cmd == "xtologit" && eq != self.depvar;
-            let col_eform = eform && eq != "/" && !not_a_rate;
-            let col_spec = self.design.columns.get(i);
-            let coef = self.b.get(i).copied().unwrap_or(f64::NAN);
-            let var = self.v.get(i * k + i).copied().unwrap_or(f64::NAN);
-            let se = if var > 0.0 && var.is_finite() {
-                var.sqrt()
-            } else {
-                0.0
-            };
-            let is_omitted = col_spec.is_some_and(|c| c.is_omitted);
-            if is_omitted {
-                let tag = if col_spec.is_some_and(|c| c.is_base) {
-                    "(base)"
-                } else if col_spec.is_some_and(|c| c.is_empty) {
-                    "(empty)"
-                } else {
-                    "(omitted)"
-                };
-                lines.push(format!(
-                    "{:>13} | {:>11}  {tag}",
-                    truncate_label(term, 13),
-                    if col_eform { "1" } else { "0" }
-                ));
-            } else if se > 0.0 {
-                let is_cut_aux = matches!(self.cmd.as_str(), "ologit" | "oprobit")
-                    && self.stripes[i].0 == "/"
-                    && self.stripes[i].1.starts_with("cut");
-                let stat = coef / se;
-                let pval = self.two_sided_pvalue(stat, df_r);
-                let lo = coef - crit * se;
-                let hi = coef + crit * se;
-                let (d_coef, d_se, d_lo, d_hi) = if col_eform {
-                    let eb = coef.exp();
-                    (eb, eb * se, lo.exp(), hi.exp())
-                } else {
-                    (coef, se, lo, hi)
-                };
-                if is_cut_aux {
-                    lines.push(format!(
-                        "{:>13} | {:>11.6} {:>11.6} {:>7} {:>6}   {:>10.6} {:>10.6}",
-                        truncate_label(term, 13),
-                        d_coef,
-                        d_se,
-                        "",
-                        "",
-                        d_lo,
-                        d_hi
-                    ));
-                } else {
-                    lines.push(format!(
-                        "{:>13} | {:>11.6} {:>11.6} {:>7.2} {:>6.3}   {:>10.6} {:>10.6}",
-                        truncate_label(term, 13),
-                        d_coef,
-                        d_se,
-                        stat,
-                        pval,
-                        d_lo,
-                        d_hi
-                    ));
-                }
-            } else {
-                let d_coef = if col_eform { coef.exp() } else { coef };
-                lines.push(format!(
-                    "{:>13} | {:>11.6} {:>11}",
-                    truncate_label(term, 13),
-                    d_coef,
-                    "."
-                ));
+        let [f, df_r] = [value("F"), value("df_r")];
+        let (test, x, p) = match model {
+            // The bootstrap has no residual degrees of freedom.
+            "fe" | "be" if df_r.is_nan() => {
+                let test = ["Wald chi2", "Wald chi"][usize::from(model == "be")];
+                let k = value(if model == "fe" { "df_b" } else { "df_m" });
+                (format!("{test}({k:.0})"), value("chi2"), "Prob > chi2")
             }
-        }
-        lines.push(rule);
+            "re" => (
+                format!("Wald chi2({:.0})", value("df_m")),
+                value("chi2"),
+                "Prob > chi2",
+            ),
+            "fe" => (format!("F({:.0}, {df_r:.0})", value("df_b")), f, "Prob > F"),
+            _ => (format!("F({:.0},{df_r:.0})", value("df_m")), f, "Prob > F"),
+        };
+        let note = match model {
+            "re" => "corr(u_i, X) = 0 (assumed)".to_string(),
+            "fe" => format!("corr(u_i, Xb) = {}", show(value("corr"), "%6.4f")),
+            _ => format!(
+                "sd(u_i + avg(e_i.)) = {}",
+                show(value("rmse"), "%9.0g").trim()
+            ),
+        };
+        lines.push(row(String::new(), test, x, "%10.2f"));
+        lines.push(row(note, p.to_string(), value("p"), "%10.4f"));
         lines
     }
 
@@ -1505,7 +1300,7 @@ impl EstimationResult {
     /// ancillary scale parameters have no test (`.b` in the statistic and p-value rows) and
     /// variances a log-scale interval, then one column for every function of the ancillary
     /// parameters that the display adds (see [`Self::derived_params`]).
-    fn displayed_table(&self, cmd: &str, level: f64, eform: bool) -> StataMatrix {
+    pub(super) fn displayed_table(&self, cmd: &str, level: f64, eform: bool) -> StataMatrix {
         const NO_TEST: MatrixCell = MatrixCell::Missing(crate::session::StataMissing::B);
         let mut table = self.coefficient_table_with_eform(level, eform);
         let k = self.stripes.len();
@@ -2005,6 +1800,7 @@ struct CmdlineEtableHints {
     notable: bool,
     /// `coeflegend` or `selegend`.
     legend: bool,
+    bases: Bases,
 }
 
 fn parse_cmdline_etable_hints(cmd_name: &str, cmdline: Option<&str>) -> CmdlineEtableHints {
@@ -2039,6 +1835,12 @@ fn parse_cmdline_etable_hints(cmd_name: &str, cmdline: Option<&str>) -> CmdlineE
                 hints.vsquish = true;
             } else if is_legend_option(&lower) && opt.arg.is_none() {
                 hints.legend = true;
+            } else if lower.len() >= 4 && "baselevels".starts_with(&lower) {
+                if hints.bases == Bases::None {
+                    hints.bases = Bases::Factors;
+                }
+            } else if lower.len() >= 7 && "allbaselevels".starts_with(&lower) {
+                hints.bases = Bases::All;
             } else if (lower == "nocoef"
                 || (lower.len() >= 5 && "notable".starts_with(&lower))
                 || (matches!(cmd_name, "mixed" | "xtmixed")
@@ -2081,6 +1883,16 @@ fn parse_cmdline_etable_hints(cmd_name: &str, cmdline: Option<&str>) -> CmdlineE
         hints.eform = false;
     }
     hints
+}
+
+/// The base levels that the options of a command line ask for.
+pub(super) fn cmdline_bases(cmdline: &str) -> Bases {
+    parse_cmdline_etable_hints("", Some(cmdline)).bases
+}
+
+/// The title that `eform()` names for the first column.
+pub(super) fn cmdline_eform_title(cmdline: &str) -> Option<String> {
+    parse_cmdline_etable_hints("", Some(cmdline)).eform_title
 }
 
 /// Two-sided tail probability `P(|T| >= |stat|)`: Student-t on `df` degrees of freedom, or the
@@ -2203,7 +2015,7 @@ pub fn is_level_option(lower: &str) -> bool {
 }
 
 /// `95`, `90`, `99.5`: the level as Stata prints it in an interval header.
-fn fmt_level(level: f64) -> String {
+pub(super) fn fmt_level(level: f64) -> String {
     if level.fract() == 0.0 {
         format!("{level:.0}")
     } else {
@@ -2221,14 +2033,6 @@ fn stata_scalar_posting_order(cmd: &str) -> &'static [&'static str] {
         ],
         "mean" => &["df_r", "N_over", "N", "version", "k_eq", "rank"],
         _ => &[],
-    }
-}
-
-fn truncate_label(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        s.chars().take(max_len).collect()
     }
 }
 
@@ -2444,7 +2248,7 @@ gen strL blob = \"firm \" + string(id)
                     group_vars: group_vars.clone(),
                     slope_var,
                     saved_var: None,
-                    group_values: group_values.clone(),
+                    group_values: group_values.clone().into(),
                 };
                 let rows = AbsorbedFeRows::new(&effect, ds);
                 for row in 0..=ds.n_obs() {

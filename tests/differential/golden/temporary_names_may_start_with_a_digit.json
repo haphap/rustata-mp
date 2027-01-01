@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "case_id": "temporary_names_may_start_with_a_digit",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 0,
+      "variables": [],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "tempvar 1 -> 0 1100\ntempvar 2 1 -> 0 1100\ntempvar x 01 -> 0 1110\ntempvar 1a -> 0 1101\ntempvar x-1 -> 198 1100\ntempvar 1.5 -> 198 1100\ntempvar 1é -> 0 1100\ntempvar 1234567890123456789012345678901 -> 0 1100\ntempvar 12345678901234567890123456789012 -> 198 1100\ntempname 1 -> 0 1100\ntempname 2 1 -> 0 1100\ntempname x 01 -> 0 1110\ntempname 1a -> 0 1101\ntempname x-1 -> 198 1100\ntempname 1.5 -> 198 1100\ntempname 1é -> 0 1100\ntempname 1234567890123456789012345678901 -> 0 1100\ntempname 12345678901234567890123456789012 -> 198 1100\ntempfile 1 -> 0 1100\ntempfile 2 1 -> 0 1100\ntempfile x 01 -> 0 1110\ntempfile 1a -> 0 1101\ntempfile x-1 -> 198 1100\ntempfile 1.5 -> 198 1100\ntempfile 1é -> 0 1100\ntempfile 1234567890123456789012345678901 -> 0 1100\ntempfile 12345678901234567890123456789012 -> 198 1100\n\n    Variable |        Obs        Mean    Std. dev.       Min        Max\n-------------+---------------------------------------------------------\n    __000001 |          3           6           0          6          6\n",
+    "output_files": {},
+    "completed": true
+  }
+}

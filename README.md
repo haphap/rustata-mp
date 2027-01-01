@@ -445,9 +445,13 @@ The desktop app sends usage reports: which Rustata commands ran, whether they wo
 
 The best contribution is a short do-file that works in Stata and fails in Rustata. You don't need to know Rust. [Open an issue](https://github.com/AIEconomist/rustata/issues/new) with it. [Report a gap](CONTRIBUTING.md#report-a-gap) says what to include.
 
-We don't take pull requests from outside the project. Fixes are written here and checked against Stata before they go in. [CONTRIBUTING.md](CONTRIBUTING.md#fix-a-gap) shows how that works, also if you want to change your own copy.
+Pull requests are welcome when they close an issue you've claimed. Typos, small changes to the docs and tests that show a gap don't need a claim. Start with the issues labeled [`help wanted`](https://github.com/AIEconomist/rustata/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22help%20wanted%22%20no%3Aassignee). You don't need Stata or Linux to send a fix, and coding agents are fine. [CONTRIBUTING.md](CONTRIBUTING.md#whats-in-scope-right-now) says what's in scope and how it works.
 
 Please report security problems [by email](SECURITY.md).
+
+## Ecosystem
+
+Tools that run Rustata, such as Jupyter and Quarto kernels or editor extensions, live in their own repositories, and we list them here. There are none on the list yet. To add yours, [open an issue](https://github.com/AIEconomist/rustata/issues/new) with a link to it.
 
 ## Build from source
 
@@ -503,6 +507,7 @@ The macOS and Windows installers are built on those systems by the [release work
 | [ui](ui) | The workbench interface, shared by the browser and desktop versions |
 | [tests/differential/golden](tests/differential/golden) | Saved Stata results used by the offline tests |
 | [docs/adr](docs/adr) | Design decisions and the reasons for them |
+| [.agents/skills](.agents/skills) | Instructions for coding agents that fix or review something here |
 
 [GLOSSARY.md](GLOSSARY.md) defines the project's terms. Maintainers' release and benchmark checks are in [docs/agents/validation-tiers.md](docs/agents/validation-tiers.md).
 

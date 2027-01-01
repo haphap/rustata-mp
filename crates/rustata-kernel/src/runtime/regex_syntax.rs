@@ -762,16 +762,19 @@ impl Translator {
     }
 }
 
-/// `text` with the first match of a pattern of ICU, or `all` of them, replaced by `template`.
-/// Unlike in the `regex` crate, an empty match counts right behind another match, too.
-pub fn replace(
-    re: &regex::Regex,
-    text: &str,
-    template: &str,
-    all: bool,
-) -> Result<String, SessionError> {
-    let pieces: Vec<(String, Option<usize>)> = if template.contains(['$', '\\']) {
-        let codes: Vec<u32> = template.chars().map(u32::from).collect();
+/// The text that takes the place of a match of a pattern of ICU.
+#[derive(Debug, Clone)]
+pub enum Template {
+    /// Texts, and the group that comes behind each of them.
+    Pieces(Vec<(String, Option<usize>)>),
+    /// The result is empty, unless nothing matches.
+    Nothing,
+}
+
+/// Reads `text`, which takes the place of a match of `re`.
+pub fn template(re: &regex::Regex, text: &str) -> Result<Template, SessionError> {
+    let pieces: Vec<(String, Option<usize>)> = if text.contains(['$', '\\']) {
+        let codes: Vec<u32> = text.chars().map(u32::from).collect();
         let named = |name: &str| re.capture_names().position(|other| other == Some(name));
         let pieces = icu_replacement(&codes, re.captures_len() - 1, named);
         let pieces = pieces.map_err(|err| SessionError::not_implemented(err.to_string()))?;
@@ -784,8 +787,7 @@ pub fn replace(
                 let message = "replacement text: a group that is repeated 0 times is not supported";
                 return Err(SessionError::not_implemented(message));
             }
-            let is_kept = !re.is_match(text);
-            return Ok(if is_kept { text } else { "" }.to_string());
+            return Ok(Template::Nothing);
         };
         let to_text = |codes: Vec<u32>| codes.into_iter().filter_map(char::from_u32).collect();
         let pieces = pieces.into_iter();
@@ -793,10 +795,40 @@ pub fn replace(
             .map(|(codes, group)| (to_text(codes), group))
             .collect()
     } else {
-        vec![(template.to_string(), None)]
+        vec![(text.to_string(), None)]
+    };
+    Ok(Template::Pieces(pieces))
+}
+
+/// `text` with the first match of a pattern of ICU, or `all` of them, replaced by `template`.
+pub fn replace(
+    re: &regex::Regex,
+    text: &str,
+    template: &str,
+    all: bool,
+) -> Result<String, SessionError> {
+    let template = self::template(re, template)?;
+    let mut out = Vec::with_capacity(text.len());
+    replace_by(re, text, &template, all, &mut out);
+    Ok(String::from_utf8(out).unwrap_or_default())
+}
+
+/// As [`replace`], appended to `out`. Unlike in the `regex` crate, an empty match counts right
+/// behind another match, too.
+pub fn replace_by(
+    re: &regex::Regex,
+    text: &str,
+    template: &Template,
+    all: bool,
+    out: &mut Vec<u8>,
+) {
+    let Template::Pieces(pieces) = template else {
+        if !re.is_match(text) {
+            out.extend_from_slice(text.as_bytes());
+        }
+        return;
     };
     let has_groups = pieces.len() > 1;
-    let mut out = String::with_capacity(text.len());
     let (mut copied, mut from) = (0, 0);
     while from <= text.len() {
         let groups = has_groups.then(|| re.captures_at(text, from)).flatten();
@@ -805,11 +837,11 @@ pub fn replace(
             None => re.find_at(text, from).filter(|_| !has_groups),
         };
         let Some(found) = found else { break };
-        out.push_str(&text[copied..found.start()]);
-        for (piece, group) in &pieces {
-            out.push_str(piece);
+        out.extend_from_slice(&text.as_bytes()[copied..found.start()]);
+        for (piece, group) in pieces {
+            out.extend_from_slice(piece.as_bytes());
             let group = group.and_then(|group| groups.as_ref()?.get(group));
-            out.push_str(group.map_or("", |group| group.as_str()));
+            out.extend_from_slice(group.map_or("", |group| group.as_str()).as_bytes());
         }
         copied = found.end();
         if !all {
@@ -820,8 +852,7 @@ pub fn replace(
             from += text[copied..].chars().next().map_or(1, char::len_utf8);
         }
     }
-    out.push_str(&text[copied..]);
-    Ok(out)
+    out.extend_from_slice(&text.as_bytes()[copied..]);
 }
 
 /// The members of a named class of Boost.

@@ -24,6 +24,20 @@ pub(super) struct BlockRun<'r, 'a> {
 }
 
 impl FlatOp {
+    /// From this number of wanted rows on it is faster to compute this for a whole block.
+    fn whole_from(self) -> usize {
+        use UnaryMathFn::{Abs, Ceil, Exp, Floor, Int, InvLogit, Ln, Log10, Sign, Sqrt, Trunc};
+        match self {
+            // With vector instructions, or about as fast as rows are found.
+            Self::UnaryMath(
+                Abs | Ceil | Exp | Floor | Int | InvLogit | Ln | Log10 | Sign | Sqrt | Trunc,
+            )
+            | Self::Div => FLAT_BLOCK_LEN * 5 / 8,
+            _ if self.is_cheap(false) => FLAT_BLOCK_LEN / 4,
+            _ => usize::MAX,
+        }
+    }
+
     /// Whether a block computes this for a few rows too many faster than it picks rows.
     fn is_cheap(self, by_groups: bool) -> bool {
         match self {
@@ -49,6 +63,22 @@ impl FlatBoundProg {
     /// Whether [`Self::exec_steps`] can take blocks of this program.
     pub(super) fn takes_blocks(&self) -> bool {
         self.max_stack <= 8 && self.nesting <= MAX_NESTING
+    }
+
+    /// See [`BoundNumExpr::whole_from`].
+    pub(super) fn whole_from(&self) -> usize {
+        if self.takes_blocks() {
+            let whole_from = |op: &FlatOp| match *op {
+                // To look for the row of one lag takes as long as a good part of a block.
+                FlatOp::Ts(slot) if self.ts_refs[slot as usize].takes_blocks() => {
+                    FLAT_BLOCK_LEN / 8
+                }
+                op => op.whole_from(),
+            };
+            (self.ops.iter().map(whole_from).max()).unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        }
     }
 
     /// `steps` for the rows of `chunk` for which `wanted` holds of `keys`. The values stand at
@@ -404,5 +434,69 @@ mod tests {
             format!("cond(n == {i}, {i}, {inner})")
         });
         assert!(!check(&session, &groups, &deep));
+    }
+
+    #[test]
+    fn places_in_groups_in_blocks_give_the_bits_of_single_rows() {
+        let session = session();
+        // Groups of 9 rows, of 128 and 82 rows, of one row each, and all rows.
+        for by in [&["g"][..], &["b"], &["n", "k"], &[]] {
+            let by: Vec<_> = by.iter().map(ToString::to_string).collect();
+            let groups = ByGroupContext::from_contiguous_keys(&session, &by).expect("groups");
+            for source in [
+                "_n",
+                "_N",
+                "_n == 1",
+                "_n == _N",
+                "_N - _n",
+                "x[_n-1]",
+                "x[_n+1]",
+                "k[_n-3] * 2",
+                "x - x[_n-1]",
+                "x[_n+70] + n[_n-70]",
+                "x[_n-209]",
+                "x[_n+210]",
+                "x[_n-2000000000]",
+                "x[_n+2000000000]",
+                "x[1]",
+                "x / x[1]",
+                "x[_N]",
+                "x[k]",
+                "b[n / 2]",
+                "x[_N - _n + 1]",
+            ] {
+                check(&session, &groups, source);
+            }
+            for source in ["sum(x)", "sum(x * k) / _n", "sum(k) - sum(b)"] {
+                check_sums(&session, &groups, source);
+            }
+        }
+    }
+
+    /// Running sums in blocks, which may start and end within a group, and row by row.
+    fn check_sums(session: &StataSession, groups: &ByGroupContext, source: &str) {
+        let expr = parse_expr(source).expect(source);
+        let bound = BoundNumExpr::compile_with_running_sum(&expr, session, None, false);
+        let (bound, slots) = bound.expect(source);
+        let ctx = BoundEvalCtx {
+            by_ctx: Some(groups),
+            ..BoundEvalCtx::from_session(session)
+        };
+        let prep = bound.prepare_cols(&ctx);
+        for len in [64, 50, 1] {
+            let mut states = vec![RunningSumState::default(); slots];
+            let mut single = states.clone();
+            for start in (0..ctx.n_obs).step_by(len) {
+                let mut out = vec![7.0; len.min(ctx.n_obs - start)];
+                bound.eval_block_packed_with_sums(&prep, &ctx, Some(&mut states), start, &mut out);
+                for (row, value) in (start..).zip(out) {
+                    let mut alone = [7.0];
+                    let rows = [row];
+                    let sums = Some(&mut single[..]);
+                    bound.eval_rows_packed_with_sums(&prep, &ctx, sums, &rows, &mut alone);
+                    assert_eq!(value.to_bits(), alone[0].to_bits(), "{source}, row {row}");
+                }
+            }
+        }
     }
 }

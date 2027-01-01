@@ -1,0 +1,509 @@
+{
+  "schema_version": 1,
+  "case_id": "graph_plot_colors",
+  "reference_engine": "stata-se",
+  "run": {
+    "checkpoints": [
+      {
+        "observed_rc": 0,
+        "scalars": {
+          "scalar(c0)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FFD200@  s#800080@  s#000000@ "
+          },
+          "scalar(c1)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FFD200@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c10)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF0000@  s#000000@0.00  s#000000@ "
+          },
+          "scalar(c100)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#008000@0.50  s#008000@0.50  f#D41159@  s#D41159@  s#000000@ "
+          },
+          "scalar(c101)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#0000FF@0.50  s#FF0000@0.50  s#000000@ "
+          },
+          "scalar(c102)": {
+            "kind": "string",
+            "value": "198"
+          },
+          "scalar(c103)": {
+            "kind": "string",
+            "value": "198"
+          },
+          "scalar(c104)": {
+            "kind": "string",
+            "value": "198"
+          },
+          "scalar(c105)": {
+            "kind": "string",
+            "value": "198"
+          },
+          "scalar(c106)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#198D19@0.50  s#008000@  f#D8296A@  s#D41159@  s#198D19@0.50  s#D8296A@ "
+          },
+          "scalar(c107)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#198D19@0.20  s#008000@  f#D8296A@  s#D41159@  s#198D19@0.20  s#D8296A@ "
+          },
+          "scalar(c108)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#000000@0.00  f#D8296A@  s#D41159@  s#191919@0.00  s#D8296A@ "
+          },
+          "scalar(c109)": {
+            "kind": "string",
+            "value": "198"
+          },
+          "scalar(c11)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#000000@ "
+          },
+          "scalar(c110)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#FF1919@  s#FF0000@  f#D8296A@  s#D41159@  s#FF1919@  s#D8296A@ "
+          },
+          "scalar(c111)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#FF0000@  s#D41159@ "
+          },
+          "scalar(c112)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#FF0000@  s#D41159@ "
+          },
+          "scalar(c113)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#FF0000@  s#FF0000@  f#D41159@  s#D41159@ "
+          },
+          "scalar(c114)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#AA0000@  s#FF0000@  s#AA0000@ "
+          },
+          "scalar(c115)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#FF9999@  s#FF0000@  s#FF9999@ "
+          },
+          "scalar(c116)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#FF0000@  s#FF0000@  f#D41159@  s#D41159@ "
+          },
+          "scalar(c117)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#3191FF@  s#FF0000@  f#D8296A@ "
+          },
+          "scalar(c118)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#1919FF@  s#FF0000@0.50  f#D8296A@ "
+          },
+          "scalar(c119)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#3191FF@  s#1A85FF@  f#D8296A@  s#D41159@  s#3191FF@  s#D8296A@ "
+          },
+          "scalar(c12)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  f#0000FF@  s#0000FF@  s#000000@ "
+          },
+          "scalar(c120)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#FF1919@  s#FF0000@  f#D8296A@  s#D41159@  f#3191FF@  s#1A85FF@  s#FF1919@  s#D8296A@  s#3191FF@ "
+          },
+          "scalar(c13)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#0000FF@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c14)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF0000@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c15)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF0000@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c16)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF0000@  s#FF0000@  s#000000@  f#F0F0F0@ "
+          },
+          "scalar(c17)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#0000FF@  s#FF0000@  f#008000@  s#008000@  s#000000@ "
+          },
+          "scalar(c18)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@0.50  s#FF8000@  f#1A85FF@  s#1A85FF@  s#000000@ "
+          },
+          "scalar(c19)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF3333@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c2)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF0000@  s#0000FF@  s#000000@ "
+          },
+          "scalar(c20)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF0000@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c21)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#0000FF@  s#000000@ "
+          },
+          "scalar(c22)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#0000FF@  s#000000@ "
+          },
+          "scalar(c23)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c24)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#1A85FF@  s#000000@ "
+          },
+          "scalar(c25)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#0000FF@  f#FF0000@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c26)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  f#1A85FF@  s#1A85FF@  s#000000@ "
+          },
+          "scalar(c27)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  f#FF0000@  s#000000@ "
+          },
+          "scalar(c28)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF3333@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c29)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#3333FF@0.50  s#FF0000@0.50  s#000000@ "
+          },
+          "scalar(c3)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c30)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#3333FF@  s#FF0000@0.50  s#000000@ "
+          },
+          "scalar(c31)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF0000@0.50  s#0000FF@0.50  s#000000@ "
+          },
+          "scalar(c32)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#8080FF@0.50  s#000000@ "
+          },
+          "scalar(c33)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#489DFF@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c34)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#3333FF@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c35)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF3333@  s#1A85FF@  s#000000@ "
+          },
+          "scalar(c36)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#3333FF@  s#0000FF@  s#000000@ "
+          },
+          "scalar(c37)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FFDB33@  s#000000@ "
+          },
+          "scalar(c38)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c39)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#BAC8D4@  s#1A476F@  s#000000@ "
+          },
+          "scalar(c4)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c40)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#AA0000@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c41)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF3333@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c42)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF3333@0.20  s#FF0000@0.20  s#000000@ "
+          },
+          "scalar(c43)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF3333@  s#0000FF@  s#000000@ "
+          },
+          "scalar(c44)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FFCCCC@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c45)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c46)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c47)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#0000FF@  s#000000@ "
+          },
+          "scalar(c48)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c49)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF3333@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c5)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#0000FF@  s#000000@ "
+          },
+          "scalar(c50)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#0000FF@  f#FF0000@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c51)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c52)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c53)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#0000FF@  f#FF0000@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c54)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c55)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c56)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c57)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF0000@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c58)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#0000FF@  s#008000@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c59)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#E0E0E0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c6)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c60)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c61)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c62)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF1919@  s#0000FF@  s#000000@ "
+          },
+          "scalar(c63)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF0000@  s#FF0000@  s#0000FF@  s#008000@  s#000000@ "
+          },
+          "scalar(c64)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF1919@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c65)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF1919@  s#0000FF@  s#000000@ "
+          },
+          "scalar(c66)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF0000@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c67)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#3191FF@  s#5FAAFF@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c68)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#3191FF@  s#5FAAFF@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c69)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c7)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF0000@  s#000000@ "
+          },
+          "scalar(c70)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#0000FF@  s#000000@ "
+          },
+          "scalar(c71)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF0000@0.50  s#FF0000@0.50  f#0000FF@  s#0000FF@  s#000000@ "
+          },
+          "scalar(c72)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#1A85FF@  s#1A85FF@  f#FF0000@  s#0000FF@  s#000000@ "
+          },
+          "scalar(c73)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF8080@  s#FF0000@  f#EA88AC@  s#D41159@  s#000000@ "
+          },
+          "scalar(c74)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#000000@  s#000000@  f#D41159@  s#D41159@ "
+          },
+          "scalar(c75)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#1A85FF@  s#1A85FF@  f#FF0000@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c76)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF0000@  s#FF0000@  f#D41159@  s#D41159@  s#000000@ "
+          },
+          "scalar(c77)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#FF8080@0.50  s#0000FF@0.50  f#D41159@  s#D41159@  s#000000@ "
+          },
+          "scalar(c78)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#0000FF@  f#FF0000@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c79)": {
+            "kind": "string",
+            "value": "198"
+          },
+          "scalar(c8)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#1A85FF@  s#1A85FF@  f#0000FF@  s#0000FF@  s#000000@ "
+          },
+          "scalar(c80)": {
+            "kind": "string",
+            "value": "198"
+          },
+          "scalar(c81)": {
+            "kind": "string",
+            "value": "100"
+          },
+          "scalar(c82)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#000000@  s#000000@  f#D41159@  s#D41159@  f#FF0000@  s#FF0000@ "
+          },
+          "scalar(c83)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#000000@  s#000000@  f#D41159@  s#D41159@  f#FF0000@  s#FF0000@ "
+          },
+          "scalar(c84)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#000000@  s#000000@  f#D41159@  s#D41159@  f#FF0000@  s#0000FF@ "
+          },
+          "scalar(c85)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#000000@  s#000000@  f#FF0000@0.50  s#FF0000@0.50 "
+          },
+          "scalar(c86)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#8DC2FF@  s#1A85FF@  f#EA88AC@  s#D41159@  f#0000FF@  s#0000FF@  s#000000@ "
+          },
+          "scalar(c87)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  f#EA88AC@  s#D41159@  f#1A85FF@  s#1A85FF@  s#000000@ "
+          },
+          "scalar(c88)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#1A85FF@  f#EA88AC@  s#D41159@  f#1A85FF@  s#000000@ "
+          },
+          "scalar(c89)": {
+            "kind": "string",
+            "value": "198"
+          },
+          "scalar(c9)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  s#FF0000@  s#000000@ "
+          },
+          "scalar(c90)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#FF1919@  s#FF0000@  f#1919FF@  s#0000FF@  s#FF1919@  s#1919FF@ "
+          },
+          "scalar(c91)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#FF1919@  s#FF0000@  s#FF1919@ "
+          },
+          "scalar(c92)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#FF8080@  s#FF0000@  s#FF8080@ "
+          },
+          "scalar(c93)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#FF1919@  s#FF0000@  s#FF1919@ "
+          },
+          "scalar(c94)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#FF1919@  s#FF0000@  f#D8296A@  s#D41159@  f#19C58C@  s#00BF7F@  s#FF1919@  s#D8296A@  s#19C58C@ "
+          },
+          "scalar(c95)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  f#3191FF@  s#1A85FF@  f#FF1919@  s#FF0000@  s#3191FF@  s#FF1919@ "
+          },
+          "scalar(c96)": {
+            "kind": "string",
+            "value": "100"
+          },
+          "scalar(c97)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#000000@  f#FF0000@  s#FF0000@ "
+          },
+          "scalar(c98)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#000000@  f#FF0000@  s#FF0000@ "
+          },
+          "scalar(c99)": {
+            "kind": "string",
+            "value": "0 f#FFFFFF@  s#FFFFFF@  s#F0F0F0@  f#0000FF@0.50  s#000000@0.00  f#D41159@  s#D41159@  s#000000@ "
+          }
+        },
+        "matrices": {},
+        "sample": null,
+        "dataset": null,
+        "stdout": "Number of observations (_N) was 0, now 12.\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c0, \"`mark' \") == 0 scalar c0 = c0 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c1, \"`mark' \") == 0 scalar c1 = c1 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c2, \"`mark' \") == 0 scalar c2 = c2 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c3, \"`mark' \") == 0 scalar c3 = c3 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c4, \"`mark' \") == 0 scalar c4 = c4 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c5, \"`mark' \") == 0 scalar c5 = c5 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c6, \"`mark' \") == 0 scalar c6 = c6 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c7, \"`mark' \") == 0 scalar c7 = c7 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c8, \"`mark' \") == 0 scalar c8 = c8 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c9, \"`mark' \") == 0 scalar c9 = c9 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c10, \"`mark' \") == 0 scalar c10 = c10 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c11, \"`mark' \") == 0 scalar c11 = c11 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c12, \"`mark' \") == 0 scalar c12 = c12 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c13, \"`mark' \") == 0 scalar c13 = c13 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c14, \"`mark' \") == 0 scalar c14 = c14 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c15, \"`mark' \") == 0 scalar c15 = c15 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c16, \"`mark' \") == 0 scalar c16 = c16 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c17, \"`mark' \") == 0 scalar c17 = c17 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c18, \"`mark' \") == 0 scalar c18 = c18 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c19, \"`mark' \") == 0 scalar c19 = c19 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c20, \"`mark' \") == 0 scalar c20 = c20 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c21, \"`mark' \") == 0 scalar c21 = c21 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c22, \"`mark' \") == 0 scalar c22 = c22 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c23, \"`mark' \") == 0 scalar c23 = c23 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c24, \"`mark' \") == 0 scalar c24 = c24 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c25, \"`mark' \") == 0 scalar c25 = c25 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c26, \"`mark' \") == 0 scalar c26 = c26 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c27, \"`mark' \") == 0 scalar c27 = c27 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c28, \"`mark' \") == 0 scalar c28 = c28 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c29, \"`mark' \") == 0 scalar c29 = c29 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c30, \"`mark' \") == 0 scalar c30 = c30 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c31, \"`mark' \") == 0 scalar c31 = c31 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c32, \"`mark' \") == 0 scalar c32 = c32 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c33, \"`mark' \") == 0 scalar c33 = c33 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c34, \"`mark' \") == 0 scalar c34 = c34 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c35, \"`mark' \") == 0 scalar c35 = c35 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c36, \"`mark' \") == 0 scalar c36 = c36 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c37, \"`mark' \") == 0 scalar c37 = c37 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c38, \"`mark' \") == 0 scalar c38 = c38 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c39, \"`mark' \") == 0 scalar c39 = c39 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c40, \"`mark' \") == 0 scalar c40 = c40 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c41, \"`mark' \") == 0 scalar c41 = c41 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c42, \"`mark' \") == 0 scalar c42 = c42 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c43, \"`mark' \") == 0 scalar c43 = c43 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c44, \"`mark' \") == 0 scalar c44 = c44 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c45, \"`mark' \") == 0 scalar c45 = c45 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c46, \"`mark' \") == 0 scalar c46 = c46 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c47, \"`mark' \") == 0 scalar c47 = c47 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c48, \"`mark' \") == 0 scalar c48 = c48 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c49, \"`mark' \") == 0 scalar c49 = c49 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c50, \"`mark' \") == 0 scalar c50 = c50 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c51, \"`mark' \") == 0 scalar c51 = c51 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c52, \"`mark' \") == 0 scalar c52 = c52 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c53, \"`mark' \") == 0 scalar c53 = c53 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c54, \"`mark' \") == 0 scalar c54 = c54 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c55, \"`mark' \") == 0 scalar c55 = c55 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c56, \"`mark' \") == 0 scalar c56 = c56 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c57, \"`mark' \") == 0 scalar c57 = c57 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c58, \"`mark' \") == 0 scalar c58 = c58 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c59, \"`mark' \") == 0 scalar c59 = c59 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c60, \"`mark' \") == 0 scalar c60 = c60 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c61, \"`mark' \") == 0 scalar c61 = c61 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c62, \"`mark' \") == 0 scalar c62 = c62 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c63, \"`mark' \") == 0 scalar c63 = c63 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c64, \"`mark' \") == 0 scalar c64 = c64 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c65, \"`mark' \") == 0 scalar c65 = c65 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c66, \"`mark' \") == 0 scalar c66 = c66 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c67, \"`mark' \") == 0 scalar c67 = c67 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c68, \"`mark' \") == 0 scalar c68 = c68 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c69, \"`mark' \") == 0 scalar c69 = c69 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c70, \"`mark' \") == 0 scalar c70 = c70 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c71, \"`mark' \") == 0 scalar c71 = c71 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c72, \"`mark' \") == 0 scalar c72 = c72 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c73, \"`mark' \") == 0 scalar c73 = c73 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c74, \"`mark' \") == 0 scalar c74 = c74 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c75, \"`mark' \") == 0 scalar c75 = c75 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c76, \"`mark' \") == 0 scalar c76 = c76 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c77, \"`mark' \") == 0 scalar c77 = c77 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c78, \"`mark' \") == 0 scalar c78 = c78 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c79, \"`mark' \") == 0 scalar c79 = c79 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c80, \"`mark' \") == 0 scalar c80 = c80 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c81, \"`mark' \") == 0 scalar c81 = c81 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c82, \"`mark' \") == 0 scalar c82 = c82 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c83, \"`mark' \") == 0 scalar c83 = c83 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c84, \"`mark' \") == 0 scalar c84 = c84 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c85, \"`mark' \") == 0 scalar c85 = c85 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c86, \"`mark' \") == 0 scalar c86 = c86 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c87, \"`mark' \") == 0 scalar c87 = c87 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c88, \"`mark' \") == 0 scalar c88 = c88 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c89, \"`mark' \") == 0 scalar c89 = c89 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c90, \"`mark' \") == 0 scalar c90 = c90 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c91, \"`mark' \") == 0 scalar c91 = c91 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c92, \"`mark' \") == 0 scalar c92 = c92 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c93, \"`mark' \") == 0 scalar c93 = c93 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c94, \"`mark' \") == 0 scalar c94 = c94 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c95, \"`mark' \") == 0 scalar c95 = c95 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c96, \"`mark' \") == 0 scalar c96 = c96 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c97, \"`mark' \") == 0 scalar c97 = c97 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c98, \"`mark' \") == 0 scalar c98 = c98 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c99, \"`mark' \") == 0 scalar c99 = c99 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c100, \"`mark' \") == 0 scalar c100 = c100 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c101, \"`mark' \") == 0 scalar c101 = c101 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c102, \"`mark' \") == 0 scalar c102 = c102 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c103, \"`mark' \") == 0 scalar c103 = c103 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c104, \"`mark' \") == 0 scalar c104 = c104 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c105, \"`mark' \") == 0 scalar c105 = c105 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c106, \"`mark' \") == 0 scalar c106 = c106 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c107, \"`mark' \") == 0 scalar c107 = c107 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c108, \"`mark' \") == 0 scalar c108 = c108 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c109, \"`mark' \") == 0 scalar c109 = c109 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c110, \"`mark' \") == 0 scalar c110 = c110 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c111, \"`mark' \") == 0 scalar c111 = c111 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c112, \"`mark' \") == 0 scalar c112 = c112 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c113, \"`mark' \") == 0 scalar c113 = c113 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c114, \"`mark' \") == 0 scalar c114 = c114 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c115, \"`mark' \") == 0 scalar c115 = c115 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c116, \"`mark' \") == 0 scalar c116 = c116 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c117, \"`mark' \") == 0 scalar c117 = c117 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c118, \"`mark' \") == 0 scalar c118 = c118 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c119, \"`mark' \") == 0 scalar c119 = c119 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n.   quietly graph export g.svg, replace\n.   file open svg using g.svg, read text\n.   file read svg line\n.   while r(eof) == 0 {\n  2.     if regexm(`\"`macval(line)'\"', \"<(circle|rect|line|path|use) \") {\n  3.       foreach k in fill stroke {\n  4.         if regexm(`\"`macval(line)'\"', \"`k':(#[0-9A-F]+)(;`k'-opacity:([0-9.]+))?\") {\n  5.           local mark = substr(\"`k'\", 1, 1) + regexs(1) + \"@\" + regexs(3)\n  6.           if !1 | strpos(c120, \"`mark' \") == 0 scalar c120 = c120 + \" `mark' \"\n  7.         }\n  8.       }\n  9.     }\n 10.     file read svg line\n 11.   }\n.   file close svg\n. }\n",
+        "output_files": {},
+        "completed": true
+      }
+    ],
+    "eof_rc": 0,
+    "eof_completed": true,
+    "eof_diagnostic": null,
+    "execution_trace": [],
+    "confinement": null
+  }
+}

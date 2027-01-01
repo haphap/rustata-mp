@@ -13,7 +13,6 @@
 //! for `daily()` (it is a Stata expression-language alias only).
 
 use super::*;
-use std::borrow::Cow;
 
 /// Earliest valid Stata daily date (`01jan0100`).
 const MIN_STATA_DATE: i64 = -679_350;
@@ -250,11 +249,49 @@ enum ClockField {
     Skip,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A part of a date string, and where it starts and ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DateTok<'a> {
-    Digits(&'a str, usize, usize),
-    /// In lowercase.
-    Word(Cow<'a, str>, usize, usize),
+    Digits(&'a [u8], usize, usize),
+    /// In lowercase, uppercase or both.
+    Word(&'a [u8], usize, usize),
+}
+
+/// A mask of `date()`, `clock()` or `Clock()`, taken apart once for all the texts it reads.
+#[derive(Debug, Clone)]
+pub struct DateMask {
+    fields: Vec<ClockField>,
+    has_century: bool,
+}
+
+impl DateMask {
+    /// `None` for a mask that no text fits.
+    #[must_use]
+    pub fn new(mask: &[u8]) -> Option<Self> {
+        let fields = parse_clock_mask(before_nul(mask))?;
+        let has_century = |f: &ClockField| matches!(f, ClockField::Year(Some(_)));
+        Some(Self {
+            has_century: fields.iter().any(has_century),
+            fields,
+        })
+    }
+
+    /// `date(s, mask, topyear)` in Mata and in Stata expressions (`None` = missing).
+    #[must_use]
+    pub fn date(&self, s: &[u8], topyear: Option<f64>) -> Option<i64> {
+        self.read(s, topyear, DateClockKind::Daily)
+    }
+
+    /// `clock(s, mask, topyear)` in Mata and in Stata expressions (`None` = missing).
+    #[must_use]
+    pub fn clock(&self, s: &[u8], topyear: Option<f64>) -> Option<i64> {
+        self.read(s, topyear, DateClockKind::ClockTc)
+    }
+
+    fn read(&self, s: &[u8], topyear: Option<f64>, kind: DateClockKind) -> Option<i64> {
+        let topyear = decode_topyear(topyear.map(MataReal::new)).ok()?;
+        parse_date_or_clock_elem(s, self, topyear, kind).map(|time| time as i64)
+    }
 }
 
 fn parse_clock_mask(mask: &[u8]) -> Option<Vec<ClockField>> {
@@ -308,48 +345,56 @@ fn parse_clock_mask(mask: &[u8]) -> Option<Vec<ClockField>> {
     Some(fields)
 }
 
-/// Splits a date string into numbers and words. Only the first am/pm marker is one: letters after
-/// it (`pmx`) start a new word, and a second `p.m.` is the two words `p` and `m`.
-fn tokenize_date_clock(s: &[u8]) -> Vec<DateTok<'_>> {
-    // Only runs of ASCII characters are asked for.
-    let text = |start: usize, end: usize| std::str::from_utf8(&s[start..end]).unwrap_or_default();
-    let mut out = Vec::new();
-    let mut i = 0;
-    let mut marker_seen = false;
-    while i < s.len() {
-        let b = s[i];
-        if b.is_ascii_digit() {
-            let start = i;
-            while i < s.len() && s[i].is_ascii_digit() {
-                i += 1;
-            }
-            out.push(DateTok::Digits(text(start, i), start, i));
-        } else if !marker_seen && let Some(len) = ampm_marker_len(&s[i..]) {
-            marker_seen = true;
-            let word = if b.eq_ignore_ascii_case(&b'a') {
-                "am"
-            } else {
-                "pm"
-            };
-            out.push(DateTok::Word(word.into(), i, i + len));
-            i += len;
-        } else if b.is_ascii_alphabetic() {
-            let start = i;
-            while i < s.len() && s[i].is_ascii_alphabetic() {
-                i += 1;
-            }
-            let word = text(start, i);
-            let word = if word.bytes().any(|b| b.is_ascii_uppercase()) {
-                word.to_ascii_lowercase().into()
-            } else {
-                word.into()
-            };
-            out.push(DateTok::Word(word, start, i));
-        } else {
-            i += 1;
+/// The numbers and words of a date string. Only the first am/pm marker is one: letters after it
+/// (`pmx`) start a new word, and a second `p.m.` is the two words `p` and `m`.
+struct DateToks<'a> {
+    s: &'a [u8],
+    at: usize,
+    marker_seen: bool,
+}
+
+impl<'a> DateToks<'a> {
+    const fn new(s: &'a [u8]) -> Self {
+        Self {
+            s,
+            at: 0,
+            marker_seen: false,
         }
     }
-    out
+}
+
+impl<'a> Iterator for DateToks<'a> {
+    type Item = DateTok<'a>;
+
+    fn next(&mut self) -> Option<DateTok<'a>> {
+        let s = self.s;
+        let run_end = |start: usize, belongs: fn(&u8) -> bool| {
+            start + s[start..].iter().take_while(|b| belongs(b)).count()
+        };
+        let start = self.at
+            + s.get(self.at..)?
+                .iter()
+                .position(u8::is_ascii_alphanumeric)?;
+        let b = s[start];
+        if b.is_ascii_digit() {
+            self.at = run_end(start, u8::is_ascii_digit);
+            return Some(DateTok::Digits(&s[start..self.at], start, self.at));
+        }
+        if !self.marker_seen
+            && let Some(len) = ampm_marker_len(&s[start..])
+        {
+            self.marker_seen = true;
+            self.at = start + len;
+            let word: &[u8] = if b.eq_ignore_ascii_case(&b'a') {
+                b"am"
+            } else {
+                b"pm"
+            };
+            return Some(DateTok::Word(word, start, self.at));
+        }
+        self.at = run_end(start, u8::is_ascii_alphabetic);
+        Some(DateTok::Word(&s[start..self.at], start, self.at))
+    }
 }
 
 /// Length of the `am`, `pm`, `a.m.` or `p.m.` that starts `s`; the dotted form needs both dots.
@@ -365,14 +410,21 @@ fn ampm_marker_len(s: &[u8]) -> Option<usize> {
     matches!(s.get(1)?, b'm' | b'M').then_some(2)
 }
 
-fn month_from_word(word: &str) -> Option<i64> {
+fn month_from_word(word: &[u8]) -> Option<i64> {
     if word.len() < 3 {
         return None;
     }
-    MONTHS
-        .iter()
-        .position(|name| name.starts_with(word))
-        .map(|idx| idx as i64 + 1)
+    let starts = |name: &&str| {
+        let start = name.as_bytes().get(..word.len());
+        start.is_some_and(|start| start.eq_ignore_ascii_case(word))
+    };
+    MONTHS.iter().position(starts).map(|idx| idx as i64 + 1)
+}
+
+/// The number that a few digits stand for.
+fn small_number(digits: &[u8]) -> i64 {
+    let digits = digits.iter().map(|digit| i64::from(digit - b'0'));
+    digits.fold(0, |number, digit| number * 10 + digit)
 }
 
 fn natural_field_width(field: ClockField, topyear: Option<i64>) -> usize {
@@ -384,11 +436,11 @@ fn natural_field_width(field: ClockField, topyear: Option<i64>) -> usize {
     }
 }
 
-fn resolve_year_digits(piece: &str, century: Option<i64>, topyear: Option<i64>) -> Option<i64> {
+fn resolve_year_digits(piece: &[u8], century: Option<i64>, topyear: Option<i64>) -> Option<i64> {
     if piece.len() < 2 || piece.len() > 4 {
         return None;
     }
-    let value: i64 = piece.parse().ok()?;
+    let value = small_number(piece);
     let y = if piece.len() == 2 {
         match (century, topyear) {
             (Some(c), _) => c * 100 + value,
@@ -401,37 +453,48 @@ fn resolve_year_digits(piece: &str, century: Option<i64>, topyear: Option<i64>) 
     (100..=9999).contains(&y).then_some(y)
 }
 
-/// The next value of a date (`toks` is in reverse order). The first am/pm marker met on the way to
-/// it is recorded in `ampm` (`Some(true)`: pm), not returned.
-fn pop_value<'a>(toks: &mut Vec<DateTok<'a>>, ampm: &mut Option<bool>) -> Option<DateTok<'a>> {
-    while let Some(tok) = toks.pop() {
-        match &tok {
-            DateTok::Word(word, _, _) if ampm.is_none() && (word == "am" || word == "pm") => {
-                *ampm = Some(word == "pm");
+/// The values of a date string.
+struct DateValues<'a> {
+    toks: DateToks<'a>,
+    /// What was read and not used: the next value.
+    back: Option<DateTok<'a>>,
+    /// The first am/pm marker met so far (`Some(true)`: pm). It is no value.
+    ampm: Option<bool>,
+}
+
+impl<'a> DateValues<'a> {
+    fn next(&mut self) -> Option<DateTok<'a>> {
+        loop {
+            let tok = self.back.take().or_else(|| self.toks.next())?;
+            match tok {
+                DateTok::Word(word, _, _)
+                    if self.ampm.is_none()
+                        && (word.eq_ignore_ascii_case(b"am")
+                            || word.eq_ignore_ascii_case(b"pm")) =>
+                {
+                    self.ampm = Some(word.eq_ignore_ascii_case(b"pm"));
+                }
+                _ => return Some(tok),
             }
-            _ => return Some(tok),
         }
     }
-    None
 }
 
 fn parse_date_or_clock_elem(
     s: &[u8],
-    mask: &[u8],
+    mask: &DateMask,
     topyear: Option<i64>,
     kind: DateClockKind,
 ) -> Option<f64> {
-    let (s, mask) = (before_nul(s), before_nul(mask));
-    let fields = parse_clock_mask(mask)?;
-    let has_century = fields
-        .iter()
-        .any(|f| matches!(f, ClockField::Year(Some(_))));
-    if has_century && topyear.is_some() {
+    if mask.has_century && topyear.is_some() {
         return None;
     }
-    let mut ampm: Option<bool> = None;
-    let mut toks = tokenize_date_clock(s);
-    toks.reverse();
+    let (s, fields) = (before_nul(s), &mask.fields);
+    let mut values = DateValues {
+        toks: DateToks::new(s),
+        back: None,
+        ampm: None,
+    };
 
     let (mut day, mut month, mut year) = (None, None, None);
     let (mut hour, mut minute, mut second, mut millis) = (0i64, 0i64, 0i64, 0i64);
@@ -439,19 +502,19 @@ fn parse_date_or_clock_elem(
         if matches!(field, ClockField::Skip) {
             if idx + 1 == fields.len() {
                 // A final `#` discards the rest of the string unread, am/pm included.
-                toks.clear();
+                values.back = None;
+                values.toks.at = s.len();
             } else {
-                let _ = pop_value(&mut toks, &mut ampm);
+                let _ = values.next();
             }
             continue;
         }
-        let tok = pop_value(&mut toks, &mut ampm)?;
-        match tok {
+        match values.next()? {
             DateTok::Word(word, _, _) => {
                 if field != ClockField::Month {
                     return None;
                 }
-                month = Some(month_from_word(&word)?);
+                month = Some(month_from_word(word)?);
             }
             DateTok::Digits(digits, start, end) => {
                 let width = natural_field_width(field, topyear);
@@ -463,7 +526,7 @@ fn parse_date_or_clock_elem(
                 // A longer run is cut: the rest is the next value of the string.
                 let piece = if digits.len() > longest_whole {
                     let (head, tail) = digits.split_at(width);
-                    toks.push(DateTok::Digits(tail, start + width, end));
+                    values.back = Some(DateTok::Digits(tail, start + width, end));
                     head
                 } else {
                     digits
@@ -473,13 +536,13 @@ fn parse_date_or_clock_elem(
                         if piece.len() > 2 {
                             return None;
                         }
-                        day = Some(piece.parse::<i64>().ok()?);
+                        day = Some(small_number(piece));
                     }
                     ClockField::Month => {
                         if piece.len() > 2 {
                             return None;
                         }
-                        month = Some(piece.parse::<i64>().ok()?);
+                        month = Some(small_number(piece));
                     }
                     ClockField::Year(century) => {
                         year = Some(resolve_year_digits(piece, century, topyear)?);
@@ -488,34 +551,32 @@ fn parse_date_or_clock_elem(
                         if piece.len() > 2 {
                             return None;
                         }
-                        hour = piece.parse::<i64>().ok()?;
+                        hour = small_number(piece);
                     }
                     ClockField::Minute => {
                         if piece.len() > 2 {
                             return None;
                         }
-                        minute = piece.parse::<i64>().ok()?;
+                        minute = small_number(piece);
                     }
                     ClockField::Second => {
                         if piece.len() > 2 {
                             return None;
                         }
-                        second = piece.parse::<i64>().ok()?;
+                        second = small_number(piece);
                         // A dot right after the run of digits makes the next number a fraction,
                         // also when the run was cut: `1230.` is 12.300 s. It takes three digits,
                         // the others are the next value.
                         if s.get(end) == Some(&b'.') {
-                            match pop_value(&mut toks, &mut ampm) {
+                            match values.next() {
                                 Some(DateTok::Digits(frac, fstart, fend)) => {
                                     let (frac, rest) = frac.split_at(frac.len().min(3));
                                     if !rest.is_empty() {
-                                        toks.push(DateTok::Digits(rest, fstart + 3, fend));
+                                        values.back = Some(DateTok::Digits(rest, fstart + 3, fend));
                                     }
-                                    millis = frac.parse::<i64>().ok()?
-                                        * 10i64.pow(3 - frac.len() as u32);
+                                    millis = small_number(frac) * 10i64.pow(3 - frac.len() as u32);
                                 }
-                                Some(word) => toks.push(word),
-                                None => {}
+                                other => values.back = other,
                             }
                         }
                     }
@@ -525,11 +586,11 @@ fn parse_date_or_clock_elem(
         }
     }
 
-    if pop_value(&mut toks, &mut ampm).is_some() {
+    if values.next().is_some() {
         return None;
     }
 
-    match ampm {
+    match values.ampm {
         Some(false) => {
             if hour == 12 {
                 hour = 0;
@@ -584,8 +645,7 @@ impl MataReal {
     /// `date(s, mask, topyear)` in Mata and in Stata expressions (`None` = missing).
     #[must_use]
     pub fn parse_date(s: &[u8], mask: &[u8], topyear: Option<f64>) -> Option<i64> {
-        let topyear = decode_topyear(topyear.map(Self::new)).ok()?;
-        parse_date_or_clock_elem(s, mask, topyear, DateClockKind::Daily).map(|days| days as i64)
+        DateMask::new(mask)?.date(s, topyear)
     }
 
     /// Day and millisecond of the day of a `%tC` value; a leap second is the milliseconds from
@@ -599,8 +659,7 @@ impl MataReal {
     /// `clock(s, mask, topyear)` in Mata and in Stata expressions (`None` = missing).
     #[must_use]
     pub fn parse_clock(s: &[u8], mask: &[u8], topyear: Option<f64>) -> Option<i64> {
-        let topyear = decode_topyear(topyear.map(Self::new)).ok()?;
-        parse_date_or_clock_elem(s, mask, topyear, DateClockKind::ClockTc).map(|ms| ms as i64)
+        DateMask::new(mask)?.clock(s, topyear)
     }
 }
 
@@ -618,6 +677,8 @@ fn b_date_or_clock(c: &mut Call<'_>, kind: DateClockKind) -> MataResult<MataValu
         return Ok(rv(Matrix::empty(shape.0, shape.1)?));
     }
     let mut out = crate::value::alloc_elements(shape.0, shape.1)?;
+    // The last mask, taken apart.
+    let mut known: Option<(&[u8], Option<DateMask>)> = None;
     for i in 0..shape.0 {
         for j in 0..shape.1 {
             let ty_val = topyear.as_ref().map(|ty| *bcast(ty, i, j));
@@ -625,7 +686,11 @@ fn b_date_or_clock(c: &mut Call<'_>, kind: DateClockKind) -> MataResult<MataValu
                 Ok(ty_opt) => {
                     let sv = bcast(&s, i, j).as_bytes();
                     let mv = bcast(&mask, i, j).as_bytes();
-                    parse_date_or_clock_elem(sv, mv, ty_opt, kind)
+                    if known.as_ref().is_none_or(|(bytes, _)| *bytes != mv) {
+                        known = Some((mv, DateMask::new(mv)));
+                    }
+                    let mask = known.as_ref().and_then(|(_, mask)| mask.as_ref());
+                    mask.and_then(|mask| parse_date_or_clock_elem(sv, mask, ty_opt, kind))
                         .map_or(MataReal::MISSING, MataReal::new)
                 }
                 Err(()) => MataReal::MISSING,
@@ -746,7 +811,7 @@ fn parse_periodic_elem(
     // Tokenize into digits and words; allow a single ASCII letter separator between the two
     // fields when attached to at least one neighbor (e.g., `2020m3`, `2020q3`, `2020 Q2`,
     // `4q2020`), while rejecting space-isolated letters (`2020 m 3`) and leading letters (`Q4 2020`).
-    let raw_toks = tokenize_date_clock(s);
+    let raw_toks: Vec<DateTok<'_>> = DateToks::new(s).collect();
     if raw_toks.is_empty() {
         return None;
     }
@@ -790,7 +855,7 @@ fn parse_periodic_elem(
                 if digits.len() > 2 {
                     return None;
                 }
-                let p: i64 = digits.parse().ok()?;
+                let p = small_number(digits);
                 if !(1..=kind.per_year()).contains(&p) {
                     return None;
                 }
@@ -1091,7 +1156,8 @@ impl MataReal {
         let topyear = decode_topyear(topyear).ok()?;
         let kind = match name {
             "Clock" => {
-                return parse_date_or_clock_elem(text, mask, topyear, DateClockKind::ClockTC);
+                let mask = DateMask::new(mask)?;
+                return parse_date_or_clock_elem(text, &mask, topyear, DateClockKind::ClockTC);
             }
             "weekly" => PeriodicKind::Weekly,
             "halfyearly" => PeriodicKind::HalfYearly,

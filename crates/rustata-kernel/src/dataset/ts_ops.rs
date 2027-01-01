@@ -30,12 +30,16 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use super::derived::Derived;
 use crate::dataset::{
-    CHAR_TARGET_DTA, ColumnData, StataDataset, StataNum, StataStorageType, StataValue,
-    StataVariable,
+    CHAR_TARGET_DTA, ColumnData, PackedDouble, StataDataset, StataNum, StataStorageType,
+    StataValue, StataVariable,
 };
 use crate::session::{SessionError, StataMissing, StataSession};
+
+mod blocks;
 
 /// Module path embedded in this module's `_rc = 199` diagnostics.
 pub const STUB_MODULE: &str = "dataset::ts_ops";
@@ -699,32 +703,117 @@ pub fn eval_ts_chain(
 
 /// Full column of `reference` values over every observation.
 pub fn ts_column(dataset: &StataDataset, reference: &TsVarRef) -> Result<ColumnData, SessionError> {
+    shared_ts_column(dataset, reference).map(Arc::unwrap_or_clone)
+}
+
+/// All that the values of a lagged column depend on. The cells are given by their tokens
+/// ([`StataVariable::cells_epoch`]).
+#[derive(PartialEq)]
+pub(super) struct LagSource {
+    chain: TsChain,
+    variable: u64,
+    time: u64,
+    panel: Option<u64>,
+    delta: u64,
+}
+
+/// The lagged columns that the last commands asked for, the latest one at the end. One that was asked
+/// for only once is not there itself.
+pub(super) type LaggedColumns = Derived<Vec<(LagSource, Option<Arc<ColumnData>>)>>;
+
+/// Shorter columns are computed again each time.
+const MIN_KEPT_ROWS: usize = 1024;
+/// The number of lagged columns that are kept at one time, and how much memory they may take.
+const MAX_KEPT_COLUMNS: usize = 8;
+const MAX_KEPT_BYTES: usize = 1 << 28;
+
+/// [`ts_column`], which a loop over groups asks for in every round (`regress y L.x if id == 7`): from
+/// the second time on the data keep the column until its cells change.
+fn shared_ts_column(
+    dataset: &StataDataset,
+    reference: &TsVarRef,
+) -> Result<Arc<ColumnData>, SessionError> {
     let var_idx = resolve_ts_base_var_index(dataset, &reference.var)?;
     let layout = resolve_layout(dataset)?;
-    let source_type = dataset.variables()[var_idx].storage_type();
-    let storage = match source_type {
-        StataStorageType::Long | StataStorageType::Double => StataStorageType::Double,
-        _ => StataStorageType::Float,
+    let compute = || {
+        Arc::new(compute_ts_column(
+            dataset,
+            &layout,
+            var_idx,
+            &reference.chain,
+        ))
     };
+    if dataset.n_obs() < MIN_KEPT_ROWS {
+        return Ok(compute());
+    }
+    let cells_of = |column: usize| dataset.variables()[column].cells_epoch();
+    let source = LagSource {
+        chain: reference.chain.clone(),
+        variable: cells_of(var_idx),
+        time: cells_of(layout.time_idx),
+        panel: layout.panel_idx.map(cells_of),
+        delta: layout.delta.to_bits(),
+    };
+    let mut kept = dataset.lagged_columns.0.borrow_mut();
+    let known = kept.iter().position(|(of, _)| *of == source);
+    let (is_new, found) = match known {
+        Some(at) => (false, kept.remove(at).1),
+        None => (true, None),
+    };
+    let column = found.unwrap_or_else(compute);
+    // Nobody asks for cells again that are gone.
+    let is_current = |of: &LagSource| {
+        let has = |cells: u64| dataset.variables().iter().any(|v| v.cells_epoch() == cells);
+        has(of.variable) && has(of.time) && of.panel.is_none_or(has)
+    };
+    kept.retain(|(of, _)| is_current(of));
+    kept.push((source, (!is_new).then(|| Arc::clone(&column))));
+    let bytes = |kept: &[(LagSource, Option<Arc<ColumnData>>)]| -> usize {
+        let columns = kept.iter().filter_map(|(_, column)| column.as_ref());
+        columns.map(|column| column.bytes()).sum()
+    };
+    while kept.len() > MAX_KEPT_COLUMNS || bytes(&kept) > MAX_KEPT_BYTES {
+        kept.remove(0);
+    }
+    Ok(column)
+}
+
+fn compute_ts_column(
+    dataset: &StataDataset,
+    layout: &TsLayout,
+    var_idx: usize,
+    chain: &TsChain,
+) -> ColumnData {
     let n = dataset.n_obs();
-    let mut col = ColumnData::empty_of_type(storage, n);
-    let mut subtractions = 0usize;
-    let values = chain_column(
-        dataset,
-        &layout,
-        var_idx,
-        &reference.chain,
-        &mut subtractions,
+    let is_double = matches!(
+        dataset.variables()[var_idx].storage_type(),
+        StataStorageType::Long | StataStorageType::Double
     );
-    let layers = reference.chain.diff as usize + reference.chain.seasonal.len();
+    let term = BoundTsRef::new(*layout, var_idx, chain);
+    if term.takes_blocks() {
+        let mut values = vec![0.0; n];
+        term.reader(n, |idx| dataset.variables()[idx].data())
+            .fill(0, &mut values);
+        let values = values.into_iter().map(PackedDouble::from_raw);
+        return if is_double {
+            ColumnData::Double(values.collect())
+        } else {
+            ColumnData::Float(values.map(PackedDouble::to_packed_float).collect())
+        };
+    }
+    let mut subtractions = 0usize;
+    let values = chain_column(dataset, layout, var_idx, chain, &mut subtractions);
+    let layers = chain.diff as usize + chain.seasonal.len();
     debug_assert!(
         subtractions <= n * layers,
         "{subtractions} > {n} * {layers}"
     );
-    for (row, v) in values.into_iter().enumerate() {
-        col.set_value(row, StataValue::Numeric(v))?;
+    let values = values.into_iter();
+    if is_double {
+        ColumnData::Double(values.map(StataNum::to_packed_double).collect())
+    } else {
+        ColumnData::Float(values.map(StataNum::to_packed_float).collect())
     }
-    Ok(col)
 }
 
 /// Half-open row ranges of the panels (runs of equal panel values; the data are sorted by
@@ -908,10 +997,10 @@ pub fn materialize_ts_columns(
             TS_SCOPE_DEPTH.with(|d| d.get() > 0),
             "materialize_ts_columns must be called inside with_ts_columns (leaked {canonical})"
         );
-        let col = ts_column(session.dataset(), &reference)?;
+        let col = shared_ts_column(session.dataset(), &reference)?;
         session
             .dataset_mut()
-            .add_variable(StataVariable::new(canonical, col))?;
+            .add_variable_unchecked_valid(StataVariable::with_arc(canonical, col))?;
     }
     Ok(())
 }
@@ -1568,6 +1657,45 @@ collapse (mean) L(1/2).(y x)\nunab all : _all\nassert \"`all'\" == \"Ly L2y Lx L
         (0..session.dataset().n_obs())
             .map(|r| col.get_num(r).and_then(StataNum::finite))
             .collect()
+    }
+
+    #[test]
+    fn a_lagged_column_is_kept_from_the_second_request_on() {
+        let mut session = session_with(
+            "set obs 1200\ngen t = _n\ntsset t\ngen double x = mod(_n * 17, 41)\ngen y = x + 1",
+        );
+        let ask = |session: &StataSession, term: &str| {
+            let reference = parse_ts_varname(term).expect("time-series term");
+            shared_ts_column(session.dataset(), &reference).expect("ts column")
+        };
+        let first = ask(&session, "L.x");
+        let second = ask(&session, "L.x");
+        assert!(!Arc::ptr_eq(&first, &second), "one request keeps nothing");
+        assert!(Arc::ptr_eq(&second, &ask(&session, "L.x")));
+        assert!(*first == *second);
+        // Other variables do not matter, the cells and the time do.
+        session
+            .run_script("replace y = 0 in 5\ngen z = 1")
+            .expect("changes");
+        assert!(Arc::ptr_eq(&second, &ask(&session, "L.x")));
+        for change in [
+            "replace x = 5 in 7",
+            "replace t = 5000 in 1200\nsort t",
+            "replace t = 2 * t\ntsset t, delta(2)",
+        ] {
+            let before = ask(&session, "L.x");
+            session.run_script(change).expect(change);
+            let after = ask(&session, "L.x");
+            assert!(!Arc::ptr_eq(&before, &after), "{change}");
+            let fresh = ask(&session.clone(), "L.x");
+            assert!(*after == *fresh, "{change}");
+        }
+        // Not more than a few are kept.
+        for lag in (1..=20).chain(1..=20) {
+            ask(&session, &format!("L{lag}.x"));
+        }
+        let kept = session.dataset().lagged_columns.0.borrow().len();
+        assert_eq!(kept, MAX_KEPT_COLUMNS);
     }
 
     #[test]

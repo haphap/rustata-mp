@@ -918,6 +918,51 @@ scalar k8 = m8
     run(&scalar_case("ties_mata", 9, &script));
 }
 
+/// More than 10,000 whole numbers in one column are not sorted if the largest is less than two numbers
+/// per row above the smallest.
+#[test]
+fn mata_uniqrows_sorts_like_stata() {
+    let matrices = [
+        "mod((1::10000), 7)",
+        "mod((1::10001), 7)",
+        "J(10001, 1, 3)",
+        "J(9999, 1, -5) \\ 0 \\ 19996",
+        "J(9999, 1, -5) \\ 0 \\ 19997",
+        "J(9999, 1, 1e9) \\ 1e9 + 1 \\ 1e9 + 20001",
+        "J(9999, 1, 1e9) \\ 1e9 + 1 \\ 1e9 + 20002",
+        "J(15000, 1, .) \\ .b \\ mod((1::4999), 7)",
+        "J(15000, 1, .) \\ .b \\ mod((1::4998), 7) \\ .5",
+        "J(15000, 1, .)",
+        "mod((1::15000), 7) :/ 2",
+        "J(15000, 1, 0) :* -1 \\ 4",
+        "(mod((1::15000), 7), mod((1::15000), 2))",
+        "J(15000, 0, .)",
+        "J(5, 0, .)",
+        "J(5, 0, \"\")",
+        "strofreal(mod((1::15000), 7))",
+        "J(9999, 1, .) \\ 0 \\ 20001",
+        "J(9999, 1, .) \\ 0 \\ 20002",
+        "2^40 :+ mod((1::10001), 7)",
+        "mod((1::10001), 7), 1",
+        "mod((1::10000), 7), 1",
+        "J(5, 0, .), 1",
+        "J(5, 0, \"\"), 1",
+    ];
+    let mut script = String::from("clear\nset sortseed 777\n");
+    for (i, matrix) in matrices.iter().enumerate() {
+        let _ = write!(
+            script,
+            "mata: st_numscalar(\"m\", rows(uniqrows({matrix})))\nscalar rows{i} = m\n{}",
+            state(&format!("state{i}"))
+        );
+    }
+    run(&scalar_case(
+        "ties_mata_uniqrows",
+        2 * matrices.len(),
+        &script,
+    ));
+}
+
 /// `: sortedby` after commands that may leave the rows in order. A later `by` and lags go by that
 /// list, not by the data.
 #[test]

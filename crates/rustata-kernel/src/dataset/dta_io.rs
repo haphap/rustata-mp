@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,7 +23,8 @@ use dta::stata::stata_float::StataFloat;
 use dta::stata::stata_int::StataInt;
 use dta::stata::stata_long::StataLong;
 
-use crate::dataset::dta_stream::{self, DtaVarKind};
+use crate::dataset::dta_stream::records::{Description, FileText, Records};
+use crate::dataset::dta_stream::{self, DtaVarKind, LongTexts, RowLayout};
 use crate::dataset::types::{
     ColumnData, FixedStrColumn, MAX_FIXED_STR_WIDTH, MAX_STATA_DOUBLE, MIN_STATA_FLOAT, PackedByte,
     PackedCol, PackedDouble, PackedFloat, PackedInt, PackedLong, StataStorageType, StrLValue,
@@ -78,9 +79,9 @@ pub(crate) struct DtaSubset {
     pub(crate) test_vars: Option<HashSet<String>>,
 }
 
-/// Chooses, once the variables of a format 117–119 file are known, what is read of it. Older
-/// formats are read whole and the selector is not asked, so its owner still has to drop what it
-/// does not want.
+/// Chooses, once the variables of a file are known, what is read of it. Files of the formats before
+/// 113 (Stata 8) are read whole and the selector is not asked, so its owner still has to drop what
+/// it does not want.
 ///
 /// Values that are not kept are not checked: as in Stata 19.5, a damaged value in an unread
 /// variable or observation goes unnoticed, and one that needs a wider storage type than the file
@@ -170,7 +171,7 @@ impl DtaSource {
             if crate::session::kept_files::are_checked() {
                 checked::compare(&dataset, &self.input, path, threads);
             }
-            // A file of an old format, which comes with all its variables and observations.
+            // A file of a very old format, which comes with all its variables and observations.
             if let Some(select) = select {
                 let mut head = [0; BINARY_HEADER_LEN];
                 if is_sound_old_head(self.input.head(&mut head)) {
@@ -347,9 +348,9 @@ pub(crate) fn open_dta_file(path: &Path) -> Result<fs::File, SessionError> {
 }
 
 /// Stream-decode a `.dta` file from any `Read + Seek` source (`fs::File`, `Cursor<&[u8]>`, etc.).
-/// XML formats (V117–V119) stream directly without reading the full file into memory; legacy
-/// binary formats (V102–V115) delegate to `dta 0.6`. Up to `threads` workers decode V117+ columns.
-/// Those that `kept` has are not decoded.
+/// The formats V113–V115 and V117–V119 stream directly without reading the full file into memory,
+/// with up to `threads` workers that decode columns; those that `kept` has are not decoded. The
+/// binary formats V102–V108 delegate to `dta 0.6`.
 pub(crate) fn read_dta_from_reader<R: Read + Seek>(
     mut reader: R,
     path: &Path,
@@ -370,23 +371,30 @@ pub(crate) fn read_dta_from_reader<R: Read + Seek>(
             rc: 610,
         })?;
 
-    if file_len >= 11 {
-        let mut magic = [0u8; 11];
-        reader
-            .read_exact(&mut magic)
-            .map_err(|e| SessionError::IoError {
-                message: format!("failed to read {}: {e}", path.display()),
-                rc: 610,
-            })?;
-        if &magic == b"<stata_dta>" {
-            return dta_stream::read_dta_v117_plus(reader, file_len, path, threads, select, kept);
-        }
-        reader
-            .seek(SeekFrom::Start(0))
-            .map_err(|e| SessionError::IoError {
-                message: format!("failed to seek {}: {e}", path.display()),
-                rc: 610,
-            })?;
+    let mut magic = [0u8; 11];
+    let magic = &mut magic[..usize::try_from(file_len).unwrap_or(11).min(11)];
+    reader
+        .read_exact(magic)
+        .map_err(|e| SessionError::IoError {
+            message: format!("failed to read {}: {e}", path.display()),
+            rc: 610,
+        })?;
+    if magic == b"<stata_dta>" {
+        return dta_stream::read_dta_v117_plus(reader, file_len, path, threads, select, kept);
+    }
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| SessionError::IoError {
+            message: format!("failed to seek {}: {e}", path.display()),
+            rc: 610,
+        })?;
+    if matches!(magic.first(), Some(110 | 111 | 113 | 114 | 115)) {
+        let file = OldFile {
+            reader: BufReader::new(reader),
+            unread: file_len,
+            path,
+        };
+        return read_dta_binary_v110_v115(file, threads, select, kept);
     }
 
     let mut raw_bytes = Vec::new();
@@ -396,7 +404,12 @@ pub(crate) fn read_dta_from_reader<R: Read + Seek>(
             message: format!("failed to read {}: {e}", path.display()),
             rc: 610,
         })?;
-    read_dta_legacy_from_bytes(&raw_bytes, path, select)
+    if let Some(select) = select
+        && is_sound_old_head(&raw_bytes)
+    {
+        select.head_is_sound();
+    }
+    read_dta_via_dta_crate(&raw_bytes, path)
 }
 
 /// Decode `.dta` bytes already read from `path` (used for diagnostics only), exactly as
@@ -412,46 +425,12 @@ pub(crate) fn read_dta_bytes_with_threads(
     select: Option<&mut dyn DtaSelector>,
     kept: Option<&mut KeptRead>,
 ) -> Result<StataDataset, SessionError> {
-    if raw_bytes.starts_with(b"<stata_dta>") {
-        return dta_stream::read_dta_v117_plus(
-            Cursor::new(raw_bytes),
-            raw_bytes.len() as u64,
-            path,
-            threads,
-            select,
-            kept,
-        );
-    }
-    read_dta_legacy_from_bytes(raw_bytes, path, select)
+    read_dta_from_reader(Cursor::new(raw_bytes), path, threads, select, kept)
 }
 
 /// The release, the byte order, the file type: always 1, which no text has there.
 fn is_sound_old_head(bytes: &[u8]) -> bool {
     matches!(bytes, [102..=115, _, 1, ..]) && bytes.len() >= BINARY_HEADER_LEN
-}
-
-fn read_dta_legacy_from_bytes(
-    bytes: &[u8],
-    path: &Path,
-    select: Option<&mut dyn DtaSelector>,
-) -> Result<StataDataset, SessionError> {
-    if let Some(select) = select
-        && is_sound_old_head(bytes)
-    {
-        select.head_is_sound();
-    }
-    // Pure-Rust binary reader for Stata formats 110, 111, 113, 114, and 115:
-    // - Supports V110 extended string type codes `0x80..=0xFF` (`str1..str128`, emitted by
-    //   Stata 7 SE and R `foreign::write.dta`, where `dta 0.6` rejects codes above `0xCF`).
-    // - Preserves raw in-memory bytes in dataset/variable/value labels, characteristics, and
-    //   valid-UTF-8 `str#` cells without CP1252-to-UTF-8 double-encoding (matching live Stata 19.5
-    //   `use`); for V115 only, individual invalid-UTF-8 `str#` cells are widened via Windows-1252
-    //   for compatibility with `kernel_core::dataset_core` (tracked).
-    let version = bytes.first().copied();
-    if matches!(version, Some(110 | 111 | 113 | 114 | 115)) {
-        return read_dta_binary_v110_v115(bytes, path);
-    }
-    read_dta_via_dta_crate(bytes, path)
 }
 
 fn read_dta_via_dta_crate(bytes: &[u8], path: &Path) -> Result<StataDataset, SessionError> {
@@ -680,6 +659,39 @@ fn read_dta_via_dta_crate(bytes: &[u8], path: &Path) -> Result<StataDataset, Ses
     Ok(dataset)
 }
 
+fn old_file_error(path: &Path, message: &str) -> SessionError {
+    SessionError::IoError {
+        message: format!("{}: {message}", path.display()),
+        rc: 610,
+    }
+}
+
+/// A file of a format before 117, which is read from the front to the end.
+struct OldFile<'a, R> {
+    reader: BufReader<R>,
+    /// How many bytes are left.
+    unread: u64,
+    path: &'a Path,
+}
+
+impl<R: Read + Seek> OldFile<'_, R> {
+    /// The next `n` bytes, which are the `what` of the file.
+    fn take(&mut self, n: usize, what: &str) -> Result<Vec<u8>, SessionError> {
+        let left = self.unread.checked_sub(n as u64);
+        self.unread =
+            left.ok_or_else(|| old_file_error(self.path, &format!("truncated {what}")))?;
+        let mut bytes = vec![0; n];
+        let read = self.reader.read_exact(&mut bytes);
+        read.map_err(|e| old_file_error(self.path, &format!("failed reading {what}: {e}")))?;
+        Ok(bytes)
+    }
+
+    fn position(&mut self) -> Result<u64, SessionError> {
+        let position = self.reader.stream_position();
+        position.map_err(|e| old_file_error(self.path, &format!("seek failed: {e}")))
+    }
+}
+
 /// Pure-Rust binary reader for Stata `.dta` formats 110, 111, 113, 114, and 115.
 ///
 /// Matches live Stata 19.5 `use`:
@@ -692,9 +704,18 @@ fn read_dta_via_dta_crate(bytes: &[u8], path: &Path) -> Result<StataDataset, Ses
 ///   (`byte` `101..=126` -> `int`, `int` `32741..=32766` -> `long`, `long` `2147483621..=2147483646`
 ///   -> `double`), plus `-128`/`-32768`/`-2147483648` and sub-min float promotions.
 /// - V113/V114/V115 preserve all 27 missing codes (`.`..`.z`).
+/// - V110 accepts the extended string type codes above `0xCF`, which `dta 0.6` rejects.
 /// - Raw non-UTF-8 bytes in `str#` data, dataset/variable/value labels, and characteristics are
-///   preserved verbatim without CP1252-to-UTF-8 transcoding.
-fn read_dta_binary_v110_v115(bytes: &[u8], path: &Path) -> Result<StataDataset, SessionError> {
+///   preserved verbatim without CP1252-to-UTF-8 transcoding; for V115 only, the `str#` cells among
+///   those that are read and the value labels are widened via Windows-1252 (tracked).
+///
+/// Of V113/V114/V115 only what `select` chooses is read, and not the columns that `kept` has.
+fn read_dta_binary_v110_v115<R: Read + Seek>(
+    mut file: OldFile<'_, R>,
+    threads: usize,
+    mut select: Option<&mut dyn DtaSelector>,
+    mut kept: Option<&mut KeptRead>,
+) -> Result<StataDataset, SessionError> {
     enum BinCol {
         Byte(PackedCol<PackedByte>),
         ByteToInt(PackedCol<PackedInt>),
@@ -708,17 +729,18 @@ fn read_dta_binary_v110_v115(bytes: &[u8], path: &Path) -> Result<StataDataset, 
         Str(FixedStrColumn),
     }
 
-    let err = |msg: &str| SessionError::IoError {
-        message: format!("{}: {msg}", path.display()),
-        rc: 610,
-    };
+    let path = file.path;
+    let err = |msg: &str| old_file_error(path, msg);
     fn nul_clipped(slot: &[u8]) -> &[u8] {
         let end = slot.iter().position(|&b| b == 0).unwrap_or(slot.len());
         &slot[..end]
     }
 
-    if bytes.len() < BINARY_HEADER_LEN {
-        return Err(err("truncated binary .dta header"));
+    let bytes = file.take(BINARY_HEADER_LEN, "binary .dta header")?;
+    if is_sound_old_head(&bytes)
+        && let Some(select) = select.as_deref_mut()
+    {
+        select.head_is_sound();
     }
     let release = bytes[0];
     let le = match bytes[1] {
@@ -759,26 +781,12 @@ fn read_dta_binary_v110_v115(bytes: &[u8], path: &Path) -> Result<StataDataset, 
     let n_vars = usize::from(read_u16(&bytes[4..6]));
     let n_obs = usize::try_from(read_u32(&bytes[6..10]))
         .map_err(|_| err("observation count overflows usize"))?;
-    let ds_label_raw = nul_clipped(&bytes[10..91]);
-    let mut cur = BINARY_HEADER_LEN;
-
-    let take = |cur: &mut usize, n: usize, what: &str| -> Result<&[u8], SessionError> {
-        let end = cur
-            .checked_add(n)
-            .ok_or_else(|| err(&format!("{what} offset overflow")))?;
-        if end > bytes.len() {
-            return Err(err(&format!("truncated {what}")));
-        }
-        let slice = &bytes[*cur..end];
-        *cur = end;
-        Ok(slice)
-    };
+    let label = nul_clipped(&bytes[10..91]).to_vec();
 
     // 1. typlist (`n_vars` bytes)
-    let typlist_bytes = take(&mut cur, n_vars, "typlist")?;
+    let typlist_bytes = file.take(n_vars, "typlist")?;
     let mut kinds = Vec::with_capacity(n_vars);
-    let mut row_width = 0usize;
-    for &code in typlist_bytes {
+    for code in typlist_bytes {
         let kind = if release == 110 {
             match code {
                 0x62 => DtaVarKind::Byte,
@@ -806,15 +814,19 @@ fn read_dta_binary_v110_v115(bytes: &[u8], path: &Path) -> Result<StataDataset, 
                 }
             }
         };
-        row_width = row_width
-            .checked_add(kind.byte_width())
-            .ok_or_else(|| err("row width overflow"))?;
         kinds.push(kind);
     }
+    let bo = if le {
+        ByteOrder::LittleEndian
+    } else {
+        ByteOrder::BigEndian
+    };
+    let layout =
+        RowLayout::of_binary_file(release, bo, kinds).ok_or_else(|| err("row width overflow"))?;
+    let row_width = layout.row_width();
 
     // 2. varlist (`n_vars * 33`)
-    let varlist_bytes = take(
-        &mut cur,
+    let varlist_bytes = file.take(
         n_vars
             .checked_mul(33)
             .ok_or_else(|| err("varlist size overflow"))?,
@@ -829,7 +841,7 @@ fn read_dta_binary_v110_v115(bytes: &[u8], path: &Path) -> Result<StataDataset, 
         .checked_add(1)
         .and_then(|v| v.checked_mul(2))
         .ok_or_else(|| err("srtlist size overflow"))?;
-    let srt_bytes = take(&mut cur, srt_len, "srtlist")?;
+    let srt_bytes = file.take(srt_len, "srtlist")?;
     let mut sort_keys = Vec::new();
     for chunk in srt_bytes.chunks_exact(2) {
         let idx = usize::from(read_u16(chunk));
@@ -844,8 +856,7 @@ fn read_dta_binary_v110_v115(bytes: &[u8], path: &Path) -> Result<StataDataset, 
 
     // 4. fmtlist (`n_vars * 12` for <=113, `n_vars * 49` for >=114)
     let fmt_slot = if release >= 114 { 49 } else { 12 };
-    let fmt_bytes = take(
-        &mut cur,
+    let fmt_bytes = file.take(
         n_vars
             .checked_mul(fmt_slot)
             .ok_or_else(|| err("fmtlist size overflow"))?,
@@ -856,8 +867,7 @@ fn read_dta_binary_v110_v115(bytes: &[u8], path: &Path) -> Result<StataDataset, 
         .collect();
 
     // 5. lbllist (`n_vars * 33`)
-    let lbl_bytes = take(
-        &mut cur,
+    let lbl_bytes = file.take(
         n_vars
             .checked_mul(33)
             .ok_or_else(|| err("lbllist size overflow"))?,
@@ -871,8 +881,7 @@ fn read_dta_binary_v110_v115(bytes: &[u8], path: &Path) -> Result<StataDataset, 
         .collect();
 
     // 6. vlblist (`n_vars * 81`)
-    let vlbl_bytes = take(
-        &mut cur,
+    let vlbl_bytes = file.take(
         n_vars
             .checked_mul(81)
             .ok_or_else(|| err("vlblist size overflow"))?,
@@ -892,29 +901,25 @@ fn read_dta_binary_v110_v115(bytes: &[u8], path: &Path) -> Result<StataDataset, 
         .collect();
 
     // 7. expansion fields (characteristics): `data_type: u8` + `len: u32`
-    enum BinCharVal {
-        Utf8(String),
-        Raw(Vec<u8>),
-    }
-    let mut parsed_chars: Vec<(String, String, BinCharVal)> = Vec::new();
+    let mut characteristics = Vec::new();
     loop {
-        let hdr = take(&mut cur, 5, "expansion header")?;
+        let hdr = file.take(5, "expansion header")?;
         let data_type = hdr[0];
         let exp_len = usize::try_from(read_u32(&hdr[1..5]))
             .map_err(|_| err("expansion length overflows usize"))?;
         if data_type == 0 && exp_len == 0 {
             break;
         }
-        let payload = take(&mut cur, exp_len, "expansion payload")?;
+        let payload = file.take(exp_len, "expansion payload")?;
         if data_type == 1 && payload.len() >= 66 {
             let target = decode_label_lenient(nul_clipped(&payload[0..33]));
             let cname = decode_label_lenient(nul_clipped(&payload[33..66]));
             let val_raw = nul_clipped(&payload[66..]);
             let val = match std::str::from_utf8(val_raw) {
-                Ok(s) => BinCharVal::Utf8(s.to_string()),
-                Err(_) => BinCharVal::Raw(val_raw.to_vec()),
+                Ok(s) => FileText::Utf8(s.to_string()),
+                Err(_) => FileText::Raw(val_raw.to_vec()),
             };
-            parsed_chars.push((target, cname, val));
+            characteristics.push((target, cname, val));
         }
     }
 
@@ -922,16 +927,27 @@ fn read_dta_binary_v110_v115(bytes: &[u8], path: &Path) -> Result<StataDataset, 
     let data_len = n_obs
         .checked_mul(row_width)
         .ok_or_else(|| err("data section size overflow"))?;
-    let data_bytes = take(&mut cur, data_len, "data section")?;
-
-    let cols: Vec<ColumnData> = if release >= 113 {
-        let bo = if le {
-            ByteOrder::LittleEndian
-        } else {
-            ByteOrder::BigEndian
-        };
-        dta_stream::decode_binary_rows(kinds, data_bytes, n_obs, bo, path)?
+    if data_len as u64 > file.unread {
+        return Err(err("truncated data section"));
+    }
+    let start = file.position()?;
+    let records = Records {
+        names: &var_names,
+        layout: &layout,
+        n_obs,
+        start,
+        path,
+        threads,
+    };
+    let is_chosen = release >= 113;
+    let taken = if is_chosen {
+        let mut taken = records.choose(select.as_deref_mut(), kept.as_deref_mut())?;
+        records.read(&mut taken, &mut file.reader, select)?;
+        file.unread -= data_len as u64;
+        taken
     } else {
+        let kinds = layout.kinds();
+        let data_bytes = file.take(data_len, "data section")?;
         let mut cols: Vec<BinCol> = kinds
             .iter()
             .map(|&k| match k {
@@ -948,7 +964,7 @@ fn read_dta_binary_v110_v115(bytes: &[u8], path: &Path) -> Result<StataDataset, 
         for r in 0..n_obs {
             let row = &data_bytes[r * row_width..(r + 1) * row_width];
             let mut off = 0usize;
-            for (col, &kind) in cols.iter_mut().zip(&kinds) {
+            for (col, &kind) in cols.iter_mut().zip(kinds) {
                 let w = kind.byte_width();
                 let slice = &row[off..off + w];
                 off += w;
@@ -1085,97 +1101,36 @@ fn read_dta_binary_v110_v115(bytes: &[u8], path: &Path) -> Result<StataDataset, 
                 }
             }
         }
-        cols.into_iter()
-            .map(|col| match col {
-                BinCol::Byte(v) => ColumnData::Byte(v),
-                BinCol::ByteToInt(v) | BinCol::Int(v) => ColumnData::Int(v),
-                BinCol::IntToLong(v) | BinCol::Long(v) => ColumnData::Long(v),
-                BinCol::Float(v) => ColumnData::Float(v),
-                BinCol::LongToDouble(v) | BinCol::FloatToDouble(v) | BinCol::Double(v) => {
-                    ColumnData::Double(v)
-                }
-                BinCol::Str(s) => ColumnData::Str(s),
-            })
-            .collect()
-    };
-
-    let mut dataset = StataDataset::with_obs(n_obs);
-    if !ds_label_raw.is_empty() {
-        if let Ok(s) = std::str::from_utf8(ds_label_raw) {
-            dataset.set_dataset_label(Some(s.to_string()));
-        } else {
-            dataset.set_dataset_label_bytes(Some(ds_label_raw.to_vec()));
-        }
-    }
-    for (target, cname, val) in parsed_chars {
-        match val {
-            BinCharVal::Utf8(s) => dataset.set_characteristic(target, cname, s),
-            BinCharVal::Raw(raw) => dataset.set_characteristic_bytes(target, cname, raw),
-        }
-    }
-    for (j, col) in cols.into_iter().enumerate() {
-        let data = match col {
-            ColumnData::Str(s) => {
-                // For V115, widen individual invalid-UTF-8 `str#` cells and value-label entries
-                // via Windows-1252 while keeping valid UTF-8 verbatim and preserving raw bytes in
-                // dataset/variable labels and characteristics (so `decode`/`encode`/`merge` agree
-                // between cells and value labels, `kernel_core::dataset_core` V115 passes, and
-                // non-UTF-8 V115 metadata round-trips byte-exact; tracked).
-                let col = if release == 115 && (0..s.len()).any(|r| s.as_str_at(r).is_none()) {
-                    let mut widened_cells: Vec<Vec<u8>> = Vec::with_capacity(s.len());
-                    let mut max_w = usize::from(s.width());
-                    for r in 0..s.len() {
-                        let raw = s.bytes_at(r);
-                        if std::str::from_utf8(raw).is_ok() {
-                            max_w = max_w.max(raw.len());
-                            widened_cells.push(raw.to_vec());
-                        } else {
-                            let decoded = decode_cp1252(raw).into_bytes();
-                            max_w = max_w.max(decoded.len());
-                            widened_cells.push(decoded);
-                        }
-                    }
-                    let new_w = u16::try_from(max_w.clamp(1, usize::from(MAX_FIXED_STR_WIDTH)))
-                        .unwrap_or(MAX_FIXED_STR_WIDTH);
-                    let mut out = FixedStrColumn::with_capacity(new_w, s.len());
-                    for cell in widened_cells {
-                        out.push_clipped_bytes(&cell);
-                    }
-                    out
-                } else {
-                    s
-                };
-                ColumnData::Str(col)
+        let cols = cols.into_iter().map(|col| match col {
+            BinCol::Byte(v) => ColumnData::Byte(v),
+            BinCol::ByteToInt(v) | BinCol::Int(v) => ColumnData::Int(v),
+            BinCol::IntToLong(v) | BinCol::Long(v) => ColumnData::Long(v),
+            BinCol::Float(v) => ColumnData::Float(v),
+            BinCol::LongToDouble(v) | BinCol::FloatToDouble(v) | BinCol::Double(v) => {
+                ColumnData::Double(v)
             }
-            numbers => numbers,
-        };
-        let (lbl_opt, raw_lbl_opt) = var_labels[j].clone();
-        let mut var = StataVariable::with_metadata(
-            var_names[j].clone(),
-            lbl_opt,
-            var_formats[j].clone(),
-            var_vlab_names[j].clone(),
-            data,
-        );
-        // Black-box Stata 19.5: a legacy `.dta` file with an empty display-format slot (`""`)
-        // preserves `""` in memory and on re-save rather than substituting a default `%10.0g`.
-        if var_formats[j].is_empty() {
-            var.display_format.clear();
-        }
-        dataset.add_variable_unchecked_valid(var)?;
-        if let Some(raw_lbl) = raw_lbl_opt {
-            dataset.set_variable_label_bytes(&var_names[j], Some(raw_lbl))?;
-        }
-    }
-    dataset.set_sort_keys(sort_keys);
+            BinCol::Str(s) => ColumnData::Str(s),
+        });
+        records.whole(cols)
+    };
+    let description = Description {
+        label,
+        characteristics,
+        formats: var_formats,
+        value_label_names: var_vlab_names,
+        labels: var_labels,
+        sort_keys,
+    };
+    let kept = kept.filter(|_| is_chosen);
+    let mut dataset = records.dataset(taken, description, LongTexts::default(), true, kept)?;
 
     // 9. value_labels (until EOF)
-    while cur < bytes.len() {
-        let hdr = take(&mut cur, 40, "value-label header")?;
+    while file.unread > 0 {
+        let hdr = file.take(40, "value-label header")?;
         let tbl_len = usize::try_from(read_i32(&hdr[0..4]))
             .map_err(|_| err("negative value-label table length"))?;
         let lname = decode_label_lenient(nul_clipped(&hdr[4..37]));
-        let table = take(&mut cur, tbl_len, "value-label table")?;
+        let table = file.take(tbl_len, "value-label table")?;
         if table.len() < 8 {
             return Err(err("truncated value-label counts"));
         }

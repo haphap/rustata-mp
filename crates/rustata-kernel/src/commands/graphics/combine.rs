@@ -743,7 +743,7 @@ pub fn exec_grc1leg(session: &mut StataSession, cmd: &str, rest: &str) -> Result
     }
     let legend = (!hide_legend).then_some(legend);
     let mut spec = compose(&command, &prepared, &names, &grid, &gopts, legend);
-    spec.legend.labels = entries.iter().map(|e| e.5.clone()).collect();
+    spec.legend.labels = entries.iter().map(|e| e.3.clone()).collect();
     spec.metadata.insert(
         "legend_from".into(),
         json!({ "graph": names[source], "position": position }),

@@ -13,6 +13,7 @@ use std::ops::Range;
 use rustata_mata::opt_core::{EvalOutput, OptConfig, OptEvaluator, optimize_derivative};
 use rustata_mata::opt_numderiv::{MAX_STEP, NO_DERIVATIVES, Stop, sides, single};
 
+use crate::commands::data_glue::values_in_rows;
 use crate::commands::{
     extract_if_in, is_valid_stata_varname, resolve_varlist, split_options, split_options_relocated,
 };
@@ -25,7 +26,7 @@ use crate::estimation::factor::{
     expand_design_matrix, expand_plain_wildcards, parse_factor_varlist,
 };
 use crate::estimation::fixreg_bridge::with_interrupt_rollback;
-use crate::estimation::heavy_math::{aux_column_spec, combine_designs, eval_equation_xb};
+use crate::estimation::heavy_math::{aux_column_spec, combine_designs};
 use crate::estimation::ivregress::{hac_meat, ts_layout_for};
 use crate::estimation::ml_common::{
     VceSpec, abbrev, chi2_tail, cluster_groups, cross, embed, is_ignorable_ml_option, kept_values,
@@ -45,6 +46,7 @@ use crate::estimation::sample::{
     extract_weight_clause_with_default,
 };
 use crate::estimation::timeseries::{self, is_lost_panel, tsset_names};
+use crate::estimation::xb_rows::EquationRows;
 use crate::estimation::zero_inflated::typed_number;
 use crate::runtime::ado_loader::{OptionToken, split_option_tokens};
 use crate::runtime::expr::{
@@ -387,6 +389,11 @@ pub(crate) fn values_at(
     let number = |value: StataNum| value.finite().unwrap_or(f64::NAN);
     if let Some(bound) = BoundNumExpr::compile(&expr, session, None, false) {
         let context = BoundEvalCtx::from_session(session);
+        if sample.n_kept() < session.dataset().n_obs() / 4 {
+            // The value of a row does not depend on which others are computed.
+            let values = values_in_rows(&bound, &context, sample.kept_rows().iter().copied());
+            return Ok(values.into_iter().map(number).collect());
+        }
         let all = bound.eval_pure_vec(&context, Some(&sample.kept_mask()), session.processors());
         return Ok(sample
             .kept_rows()
@@ -1717,9 +1724,11 @@ fn predict(
         };
         let name = &group.ok_or_else(|| missing(name))?.name;
         let mut out = vec![None; mask.len()];
+        let rows = EquationRows::new(est, session.dataset());
         for row in kept {
-            out[row] = eval_equation_xb(design, &est.b, name, session, row)?;
+            out[row] = rows.xb(name, row)?;
         }
+        drop(rows);
         columns.push((out, "Linear prediction".to_string()));
     }
     for ((name, storage), (values, label)) in vars.iter().zip(&columns) {

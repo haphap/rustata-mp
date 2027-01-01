@@ -1,0 +1,172 @@
+{
+  "schema_version": 1,
+  "case_id": "coefficient_table_proportions",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 34,
+      "variables": [
+        {
+          "name": "line",
+          "storage_type": {
+            "kind": "str",
+            "width": 80
+          },
+          "label": null,
+          "display_format": "%80s",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "str",
+              "value": "|                                   Logit"
+            },
+            {
+              "kind": "str",
+              "value": "| Proportion   Std. err.     [95% conf. interval]"
+            },
+            {
+              "kind": "str",
+              "value": "-------------+------------------------------------------------"
+            },
+            {
+              "kind": "str",
+              "value": "rare |"
+            },
+            {
+              "kind": "str",
+              "value": "0  |       .975   .0110397      .9410575    .9896122"
+            },
+            {
+              "kind": "str",
+              "value": "1  |       .025   .0110397      .0103878    .0589425"
+            },
+            {
+              "kind": "str",
+              "value": "|                                   Logit"
+            },
+            {
+              "kind": "str",
+              "value": "| Proportion   Std. err.     [95% conf. interval]"
+            },
+            {
+              "kind": "str",
+              "value": "-------------+------------------------------------------------"
+            },
+            {
+              "kind": "str",
+              "value": "rare@g |"
+            },
+            {
+              "kind": "str",
+              "value": "0 1  |   .9764706   .0164409      .9100798    .9941577"
+            },
+            {
+              "kind": "str",
+              "value": "0 2  |   .9767442    .016252      .9110711    .9942257"
+            },
+            {
+              "kind": "str",
+              "value": "0 3  |   .9655172    .033883      .7900693    .9952226"
+            },
+            {
+              "kind": "str",
+              "value": "1 1  |   .0235294   .0164409      .0058423    .0899202"
+            },
+            {
+              "kind": "str",
+              "value": "1 2  |   .0232558    .016252      .0057743    .0889289"
+            },
+            {
+              "kind": "str",
+              "value": "1 3  |   .0344828    .033883      .0047774    .2099307"
+            },
+            {
+              "kind": "str",
+              "value": "|                                   Normal"
+            },
+            {
+              "kind": "str",
+              "value": "| Proportion   Std. err.     [95% conf. interval]"
+            },
+            {
+              "kind": "str",
+              "value": "-------------+------------------------------------------------"
+            },
+            {
+              "kind": "str",
+              "value": "rare |"
+            },
+            {
+              "kind": "str",
+              "value": "0  |       .975   .0110397      .9532302    .9967698"
+            },
+            {
+              "kind": "str",
+              "value": "1  |       .025   .0110397      .0032302    .0467698"
+            },
+            {
+              "kind": "str",
+              "value": "|                                   Logit"
+            },
+            {
+              "kind": "str",
+              "value": "| Proportion   Std. err.     [90% conf. interval]"
+            },
+            {
+              "kind": "str",
+              "value": "-------------+------------------------------------------------"
+            },
+            {
+              "kind": "str",
+              "value": "rare |"
+            },
+            {
+              "kind": "str",
+              "value": "0  |       .976   .0115584      .9473486    .9892373"
+            },
+            {
+              "kind": "str",
+              "value": "1  |       .024   .0115584      .0107627    .0526514"
+            },
+            {
+              "kind": "str",
+              "value": "|             Linearized            Logit"
+            },
+            {
+              "kind": "str",
+              "value": "| Proportion   std. err.     [95% conf. interval]"
+            },
+            {
+              "kind": "str",
+              "value": "-------------+------------------------------------------------"
+            },
+            {
+              "kind": "str",
+              "value": "rare |"
+            },
+            {
+              "kind": "str",
+              "value": "0  |       .976   .0228945      .8286152     .997085"
+            },
+            {
+              "kind": "str",
+              "value": "1  |       .024   .0228945       .002915    .1713848"
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "(file <STAGE>/shown.txt not found)\n---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n      name:  <unnamed>\n       log:  <STAGE>/shown.txt\n  log type:  text\n opened on:   1 Jan 2027, 00:05:24\n\nProportion estimation                      Number of obs = 200\n\n--------------------------------------------------------------\n             |                                   Logit\n             | Proportion   Std. err.     [95% conf. interval]\n-------------+------------------------------------------------\n        rare |\n          0  |       .975   .0110397      .9410575    .9896122\n          1  |       .025   .0110397      .0103878    .0589425\n--------------------------------------------------------------\n\nProportion estimation                      Number of obs = 200\n\n--------------------------------------------------------------\n             |                                   Logit\n             | Proportion   Std. err.     [95% conf. interval]\n-------------+------------------------------------------------\n      rare@g |\n        0 1  |   .9764706   .0164409      .9100798    .9941577\n        0 2  |   .9767442    .016252      .9110711    .9942257\n        0 3  |   .9655172    .033883      .7900693    .9952226\n        1 1  |   .0235294   .0164409      .0058423    .0899202\n        1 2  |   .0232558    .016252      .0057743    .0889289\n        1 3  |   .0344828    .033883      .0047774    .2099307\n--------------------------------------------------------------\n\nProportion estimation                      Number of obs = 200\n\n--------------------------------------------------------------\n             |                                   Normal\n             | Proportion   Std. err.     [95% conf. interval]\n-------------+------------------------------------------------\n        rare |\n          0  |       .975   .0110397      .9532302    .9967698\n          1  |       .025   .0110397      .0032302    .0467698\n--------------------------------------------------------------\n\nProportion estimation                      Number of obs = 200\n\n--------------------------------------------------------------\n             |                                   Logit\n             | Proportion   Std. err.     [90% conf. interval]\n-------------+------------------------------------------------\n        rare |\n          0  |       .976   .0115584      .9473486    .9892373\n          1  |       .024   .0115584      .0107627    .0526514\n--------------------------------------------------------------\n(running proportion on estimation sample)\n\nSurvey: Proportion estimation\n\nNumber of strata =  4                    Number of obs   = 200\nNumber of PSUs   = 16                    Population size = 500\n                                         Design df       =  12\n\n--------------------------------------------------------------\n             |             Linearized            Logit\n             | Proportion   std. err.     [95% conf. interval]\n-------------+------------------------------------------------\n        rare |\n          0  |       .976   .0228945      .8286152     .997085\n          1  |       .024   .0228945       .002915    .1713848\n--------------------------------------------------------------\n      name:  <unnamed>\n       log:  <STAGE>/shown.txt\n  log type:  text\n closed on:   1 Jan 2027, 00:05:24\n--------------------------------------------------------------------------------\n(44 observations deleted)\n",
+    "output_files": {},
+    "completed": true
+  }
+}

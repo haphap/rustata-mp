@@ -109,6 +109,30 @@ mata: real matrix mm(real matrix x,real matrix y) { return(x*y); }"#,
 }
 
 #[test]
+fn long_dots_match_depth_blocking_and_parallel_row_tiles() {
+    let mut s = StataSession::new(".");
+    // The operands cross the upstream cache threshold, with an odd final tile.
+    s.run_script(
+        "mata: A=(mod((1::33)*(1..4099),113):-56):/37\nmata: B=(mod((1::4099)*(1..35),137):-68):/29",
+    )
+    .unwrap();
+    s.set_processors(4).unwrap();
+    let mut expected = None;
+    for limit in ["1", "3", "auto"] {
+        s.run_script(&format!("set mpthreads {limit}\nmata: C=A*B"))
+            .unwrap();
+        let c = result(&s);
+        assert_eq!((c.rows(), c.cols()), (33, 35));
+        let bits: Vec<_> = c
+            .as_slice()
+            .iter()
+            .map(|v| v.to_stata_double().to_bits())
+            .collect();
+        assert_eq!(expected.get_or_insert_with(|| bits.clone()), &bits);
+    }
+}
+
+#[test]
 fn no_fused_multiply_add_or_reassociation() {
     let mut s = StataSession::new(".");
     s.set_processors(4).unwrap();

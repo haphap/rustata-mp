@@ -35,8 +35,8 @@ use std::io::Write as _;
 use crate::commands::data_glue::detail_percentile;
 use crate::commands::vars_egen::{group_index, key_groups};
 use crate::commands::{
-    ParsedOption, eval_row_mask, extract_if_in, is_valid_stata_varname, parse_options,
-    resolve_varlist, split_options, unquote_stata_string,
+    ParsedOption, RowSelection, eval_row_mask, eval_row_selection, extract_if_in,
+    is_valid_stata_varname, parse_options, resolve_varlist, split_options, unquote_stata_string,
 };
 use crate::dataset::{
     ColumnData, StataDataset, StataNum, StataStorageType, StataValue, StataVariable,
@@ -790,11 +790,14 @@ fn exec_winsor2(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
             }
         }
     }
-    let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
-    for name in &vars {
-        if spec.by_vars.is_empty() {
-            winsor2_plain(session, name, &suffix, &spec, &mask)?;
-        } else {
+    let sample = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
+    if spec.by_vars.is_empty() {
+        for name in &vars {
+            winsor2_plain(session, name, &suffix, &spec, &sample)?;
+        }
+    } else {
+        let mask = sample.into_mask(session.dataset().n_obs());
+        for name in &vars {
             winsor2_by(session, name, &suffix, &spec, &mask)?;
         }
     }
@@ -820,33 +823,25 @@ fn winsor2_label(session: &StataSession, name: &str, spec: &Winsor2Spec) -> Stri
     }
 }
 
-/// Write `values` either into a new variable `name + suffix` (storage `new_storage`, default
-/// format) or back into `name` (`replace`), with `label`.
+/// Write `column` either into a new variable `name + suffix` (default format) or back into `name`
+/// (`replace`), with `label`.
 fn winsor2_store(
     session: &mut StataSession,
     name: &str,
     suffix: &str,
     spec: &Winsor2Spec,
-    new_storage: StataStorageType,
-    values: &[Option<f64>],
+    column: ColumnData,
     label: String,
 ) -> Result<(), SessionError> {
     if spec.replace {
-        let storage = session
-            .dataset()
-            .variable(name)
-            .expect("resolved variable")
-            .storage_type();
-        let column = numeric_column(storage, values);
         let ds = session.dataset_mut();
         ds.replace_variable_data(name, column)?;
         ds.set_variable_label(name, Some(label))?;
         return Ok(());
     }
-    let column = numeric_column(new_storage, values);
     let mut variable = StataVariable::new(format!("{name}{suffix}"), column);
     variable.label = Some(label);
-    session.dataset_mut().add_variable(variable)
+    session.dataset_mut().add_variable_unchecked_valid(variable)
 }
 
 fn winsor2_plain(
@@ -854,60 +849,63 @@ fn winsor2_plain(
     name: &str,
     suffix: &str,
     spec: &Winsor2Spec,
-    mask: &[bool],
+    sample: &RowSelection,
 ) -> Result<(), SessionError> {
-    let storage = session
+    let cells = session
         .dataset()
         .variable(name)
         .expect("resolved variable")
-        .storage_type();
-    let original = numeric_values(session.dataset(), name)?;
-    let touse: Vec<bool> = original
-        .iter()
-        .zip(mask)
-        .map(|(v, &m)| m && v.is_some())
-        .collect();
-    let mut sorted: Vec<f64> = original
-        .iter()
-        .zip(&touse)
-        .filter_map(|(v, &t)| if t { *v } else { None })
-        .collect();
+        .data();
+    let storage = cells.storage_type();
+    let n_obs = session.dataset().n_obs();
+    // Of one group of many the numbers are read by themselves.
+    let count = sample.count();
+    let is_small = !spec.replace && count < n_obs / 4;
+    let original = match is_small {
+        true => Vec::new(),
+        false => numeric_values(session.dataset(), name)?,
+    };
+    let number = |row: usize| match is_small {
+        true => cells.get_num(row).and_then(StataNum::finite),
+        false => original[row],
+    };
+    let mut sorted: Vec<f64> = Vec::with_capacity(count);
+    sample.for_each_row(|row| sorted.extend(number(row)));
     sorted.sort_by(f64::total_cmp);
     let (low, high) = spec.cuts;
     let label = winsor2_label(session, name, spec);
+    // What the variable gets outside of the sample.
+    let others = || match spec.replace {
+        true => original.clone(),
+        false => vec![None; n_obs],
+    };
     if sorted.is_empty() {
+        let column = numeric_column(storage, &others());
         session.r_returns_mut().clear();
-        let values: Vec<Option<f64>> = if spec.replace {
-            original.clone()
-        } else {
-            vec![None; original.len()]
-        };
-        return winsor2_store(session, name, suffix, spec, storage, &values, label);
+        return winsor2_store(session, name, suffix, spec, column, label);
     }
     let lo = (low > 0.0).then(|| detail_percentile(&sorted, low));
     let hi = (high < 100.0).then(|| detail_percentile(&sorted, high));
-    let values: Vec<Option<f64>> = original
-        .iter()
-        .zip(&touse)
-        .map(|(v, &t)| {
-            if !t {
-                return if spec.replace { *v } else { None };
+    let cut = |x: f64| match (lo, hi) {
+        (Some(l), _) if x < l => (!spec.trim).then_some(l),
+        (_, Some(h)) if x > h => (!spec.trim).then_some(h),
+        _ => Some(x),
+    };
+    let column = if is_small {
+        // The other rows are missing in one go.
+        let mut column = ColumnData::empty_of_type(storage, n_obs);
+        for row in sample.rows() {
+            if let Some(value) = number(row).and_then(cut) {
+                column.set_value(row, StataValue::Numeric(StataNum::from_f64(value)))?;
             }
-            let x = v.expect("touse is nonmissing");
-            if spec.trim {
-                if lo.is_some_and(|l| x < l) || hi.is_some_and(|h| x > h) {
-                    return None;
-                }
-                return Some(x);
-            }
-            match (lo, hi) {
-                (Some(l), _) if x < l => Some(l),
-                (_, Some(h)) if x > h => Some(h),
-                _ => Some(x),
-            }
-        })
-        .collect();
-    winsor2_store(session, name, suffix, spec, storage, &values, label)?;
+        }
+        column
+    } else {
+        let mut values = others();
+        sample.for_each_row(|row| values[row] = number(row).and_then(cut));
+        numeric_column(storage, &values)
+    };
+    winsor2_store(session, name, suffix, spec, column, label)?;
     let r = session.r_returns_mut();
     r.clear();
     if low > 0.0 && high < 100.0 {
@@ -995,15 +993,8 @@ fn winsor2_by(
         }
     }
     let label = winsor2_label(session, name, spec);
-    winsor2_store(
-        session,
-        name,
-        suffix,
-        spec,
-        StataStorageType::Float,
-        &values,
-        label,
-    )?;
+    let column = numeric_column(work_storage, &values);
+    winsor2_store(session, name, suffix, spec, column, label)?;
     let excluded = touse.iter().filter(|t| !**t).count();
     let r = session.r_returns_mut();
     r.clear();

@@ -38,17 +38,17 @@ use crate::timing::Instant;
 use faer::Mat;
 use rayon::prelude::*;
 
-use crate::absorber::{Absorber, FeCoefs, SolveInfo, SolveOpts, fe1_index};
+use crate::absorber::{Absorber, FeCoefs, Kind, Part, SolveInfo, SolveOpts, Split, fe1_index};
 use crate::api::Ctx;
-use crate::cg::{self, CgSystem};
+use crate::cg::{self, CgSystem, Trail};
 use crate::error::RfError;
 use crate::operator::{Csr, REDUNDANT};
 #[cfg(target_arch = "x86_64")]
 use crate::par::has_avx2_fma;
-use crate::par::{self, CHUNK, Pool, alloc_uninit, alloc_vec, assume_init, sum_chunks};
+use crate::par::{self, CHUNK, Pool, alloc_uninit, alloc_vec, assume_init, held, sum_chunks};
 use crate::precond::dense::Dense;
 use crate::precond::sparse_chol::SparseChol;
-use crate::precond::{SOLVE_COLS, solve_tasks};
+use crate::precond::{Call, Calls, SolveCols, Used, price_of_alone, solve_tasks};
 use crate::session::Term;
 use crate::solve::{SolverConfig, log_phase};
 use crate::structure::{obs_groups, scatter_by_code, split_bounds};
@@ -211,6 +211,12 @@ pub struct SlopeStructure {
 }
 
 impl SlopeStructure {
+    fn bytes(&self) -> usize {
+        let of_levels = self.index.get().into_iter().flat_map(|i| i.perm.iter().chain(&i.perm_off).chain([&i.row_seg]));
+        let codes = [&self.pi, &self.seg_off, &self.sc, &self.parts].into_iter().chain(of_levels);
+        codes.map(held).sum::<usize>() + held(&self.sv) + held(&self.he)
+    }
+
     #[inline]
     fn rows(&self, s: usize) -> Range<usize> {
         self.seg_off[s] as usize..self.seg_off[s + 1] as usize
@@ -1994,10 +2000,10 @@ pub struct SPre {
 }
 
 impl SPre {
-    fn apply(&self, ops: SOps, r: &[f64], z: &mut [f64], w: usize, pool: &Pool) {
+    fn apply(&self, ops: SOps, r: &[f64], z: &mut [f64], w: usize, calls: &Calls, pool: &Pool) {
         let st = ops.st;
         if let Some(d) = &self.small {
-            d.apply(r, z, st.m_small, w, pool);
+            d.apply(r, z, st.m_small, w, calls, pool);
         }
         for (k, lp) in self.large.iter().enumerate() {
             let LargePre::Jacobi = lp else { continue };
@@ -2053,7 +2059,7 @@ impl SPre {
         }
         // Factored blocks are independent: each (block, column group) is a sequential solve
         // task, and the tasks run concurrently.
-        let tasks = solve_tasks(&self.large, w, |lp| matches!(lp, LargePre::Chol { .. }).then_some(SOLVE_COLS));
+        let tasks = solve_tasks(&self.large, w, calls, |lp| matches!(lp, LargePre::Chol { .. }).then_some(true));
         if tasks.is_empty() {
             return;
         }
@@ -2061,10 +2067,17 @@ impl SPre {
             LargePre::Chol { keep, f } => (keep, f),
             LargePre::Jacobi => unreachable!("Jacobi blocks have no solve task"),
         };
-        let solve_one = |(k, cols): &(usize, Range<usize>)| {
+        fn call<'c>(cols: &SolveCols<'c>) -> &'c Call {
+            match cols {
+                SolveCols::Call(call) => call,
+                SolveCols::One(_) => unreachable!("every factor here is exact"),
+            }
+        }
+        let solve_one = |(k, cols): &(usize, SolveCols)| {
             let (keep, f) = chol(*k);
             let off = st.blocks[st.nsmall + k].off;
-            let mut rhs = Mat::<f64>::from_fn(keep.len(), cols.len(), |i, j| r[(off + keep[i] as usize) * w + cols.start + j]);
+            let cols = &call(cols).cols;
+            let mut rhs = Mat::<f64>::from_fn(keep.len(), cols.len(), |i, j| r[(off + keep[i] as usize) * w + cols[j]]);
             f.solve(&mut rhs);
             rhs
         };
@@ -2084,7 +2097,7 @@ impl SPre {
         for ((k, cols), rhs) in tasks.iter().zip(&sols) {
             let (keep, _) = chol(*k);
             let off = st.blocks[st.nsmall + k].off;
-            for (j, c) in cols.clone().enumerate() {
+            for (j, c) in call(cols).results() {
                 let col = rhs.col_as_slice(j);
                 for (&kk, &v) in keep.iter().zip(col) {
                     z[(off + kk as usize) * w + c] = v;
@@ -2124,8 +2137,10 @@ fn escalate_block(ops: SOps, q: usize, cfg: &SolverConfig, pool: &Pool, ctx: &Ct
 struct SSys<'a> {
     ops: SOps<'a>,
     pre: &'a mut SPre,
+    shelf: &'a mut [Option<LargePre>],
     scratch: PassScratch,
     w: usize,
+    calls: Calls,
     can_escalate: bool,
     large_fresh: bool,
     cfg: &'a SolverConfig,
@@ -2137,7 +2152,7 @@ impl CgSystem for SSys<'_> {
     }
 
     fn precond(&mut self, r: &[f64], z: &mut [f64], pool: &Pool) {
-        self.pre.apply(self.ops, r, z, self.w, pool);
+        self.pre.apply(self.ops, r, z, self.w, &self.calls, pool);
     }
 
     fn exact(&self) -> bool {
@@ -2155,7 +2170,10 @@ impl CgSystem for SSys<'_> {
         let mut changed = false;
         for k in 0..self.pre.large.len() {
             if matches!(self.pre.large[k], LargePre::Jacobi) {
-                let lp = escalate_block(self.ops, self.ops.st.nsmall + k, self.cfg, pool, ctx)?;
+                let lp = match self.shelf[k].take() {
+                    Some(lp) => lp,
+                    None => escalate_block(self.ops, self.ops.st.nsmall + k, self.cfg, pool, ctx)?,
+                };
                 changed |= !matches!(lp, LargePre::Jacobi);
                 self.pre.large[k] = lp;
             }
@@ -2169,6 +2187,9 @@ pub struct SlopeSolver {
     st: SlopeStructure,
     ws: SlopeWeights,
     pre: SPre,
+    /// Finished factors of the large blocks for the current weights that no solve uses at the
+    /// moment.
+    shelf: Vec<Option<LargePre>>,
     /// Session terms: (intercept, slope count, levels) and FE1 for `term_values`.
     term_info: Vec<(bool, usize, usize)>,
     fe1: Option<usize>,
@@ -2234,6 +2255,7 @@ impl SlopeSolver {
         let nl = st.nb - st.nsmall;
         Ok(SlopeSolver {
             pre: SPre { small: None, large: (0..nl).map(|_| LargePre::Jacobi).collect() },
+            shelf: (0..nl).map(|_| None).collect(),
             term_info: terms.iter().map(|t| (t.intercept, t.slopes.len(), t.g)).collect(),
             fe1: fe1_index(terms),
             st,
@@ -2245,6 +2267,12 @@ impl SlopeSolver {
             need_refactor: false,
             cfg,
         })
+    }
+
+    /// Whether a dense factor takes the columns by [`Calls::alone`]: where it is the only one and
+    /// small beside the rows, as in the solver without slopes.
+    fn one_by_one(&self, part: &Part) -> bool {
+        part.shared && self.st.m_small == self.st.m && price_of_alone(self.st.m) <= 0.25 * self.st.n as f64
     }
 
     /// Rebuilds the escalated factors for the current weights at the next `residualize`.
@@ -2272,65 +2300,19 @@ impl SlopeSolver {
         Ok(())
     }
 
-    fn refresh_large(&mut self, pool: &Pool, ctx: &Ctx) -> Result<(), RfError> {
-        let ops = SOps { st: &self.st, ws: &self.ws };
-        for k in 0..self.pre.large.len() {
-            let q = self.st.nsmall + k;
-            let refreshed = match &mut self.pre.large[k] {
-                LargePre::Jacobi => true,
-                LargePre::Chol { keep, f } => match ops.assemble_block(q, &self.cfg, pool)? {
-                    Some((csr, k2)) if k2 == *keep => f.refactor(&csr, pool)?,
-                    _ => false,
-                },
-            };
-            if !refreshed {
-                self.pre.large[k] = escalate_block(ops, q, &self.cfg, pool, ctx)?;
-            }
-            ctx.check()?;
-        }
-        self.large_fresh = true;
-        self.base_iters = None;
-        Ok(())
-    }
-}
-
-impl Absorber for SlopeSolver {
-    fn n(&self) -> usize {
-        self.st.n
-    }
-
-    fn row_order(&self) -> &[u32] {
-        &self.st.pi
-    }
-
-    fn weights(&self) -> Option<&[f64]> {
-        self.ws.w_rows.as_deref()
-    }
-
-    fn set_weights(&mut self, w: Option<&[f64]>, pool: &Pool, ctx: &Ctx) -> Result<(), RfError> {
-        if w.is_some_and(|v| v.len() != self.st.n || !par::all_positive(v, pool)) {
-            return Err(RfError::InvalidInput("weights must be positive and finite".into()));
-        }
-        ctx.check()?;
-        let w_rows = w.map(|v| par::copy_into(self.ws.w_rows.take(), v, pool)).transpose()?;
-        self.ws = slope_weights(&self.st, w_rows, pool)?;
-        self.basic_fresh = false;
-        if self.escalated {
-            self.large_fresh = false;
-        }
-        Ok(())
-    }
-
-    fn residualize(
+    /// [`Absorber::residualize`] for a part of the columns.
+    #[allow(clippy::too_many_arguments)]
+    fn solve(
         &mut self,
         z: &mut [f64],
-        r: usize,
+        part: &Part,
         o: &SolveOpts,
         warm: Option<&FeCoefs>,
         pool: &Pool,
         ctx: &Ctx,
     ) -> Result<SolveInfo, RfError> {
         let (n, m) = (self.st.n, self.st.m);
+        let r = part.places.len();
         let pe = self.st.ge * self.st.be;
         if z.len() != n * r {
             return Err(RfError::InvalidInput("residualize: block size differs from n*R".into()));
@@ -2377,16 +2359,20 @@ impl Absorber for SlopeSolver {
                 }
             }
             let can_escalate = !self.escalated && self.st.has_large() && self.cfg.sparse_chol;
+            let alone = self.one_by_one(part);
             let mut sys = SSys {
                 ops: SOps { st: &self.st, ws: &self.ws },
                 pre: &mut self.pre,
+                shelf: &mut self.shelf,
                 scratch,
                 w: r,
+                // As for the other solver, whose small block is the whole system.
+                calls: Calls::new(part, alone),
                 can_escalate,
                 large_fresh: self.large_fresh,
                 cfg: &self.cfg,
             };
-            let out = cg::pcg(&mut sys, &rhs, &mut x, r, ss1, &ss0, o.tol, o.maxiter, pool, ctx)?;
+            let out = cg::pcg(&mut sys, &rhs, &mut x, r, ss1, &ss0, o.tol, o.maxiter, &[], pool, ctx)?;
             iterations = out.iterations.max(1);
             if out.escalated || !sys.can_escalate && can_escalate {
                 self.escalated = true;
@@ -2416,6 +2402,113 @@ impl Absorber for SlopeSolver {
             FeCoefs { p: m + pe, r, data }
         });
         Ok(SolveInfo { iterations, escalated: escalated_now, coefs, exact: false })
+    }
+
+    fn refresh_large(&mut self, pool: &Pool, ctx: &Ctx) -> Result<(), RfError> {
+        let ops = SOps { st: &self.st, ws: &self.ws };
+        for k in 0..self.pre.large.len() {
+            let q = self.st.nsmall + k;
+            let refreshed = match &mut self.pre.large[k] {
+                LargePre::Jacobi => true,
+                LargePre::Chol { keep, f } => match ops.assemble_block(q, &self.cfg, pool)? {
+                    Some((csr, k2)) if k2 == *keep => f.refactor(&csr, pool)?,
+                    _ => false,
+                },
+            };
+            if !refreshed {
+                self.pre.large[k] = escalate_block(ops, q, &self.cfg, pool, ctx)?;
+            }
+            ctx.check()?;
+        }
+        self.large_fresh = true;
+        self.base_iters = None;
+        Ok(())
+    }
+}
+
+impl Absorber for SlopeSolver {
+    fn n(&self) -> usize {
+        self.st.n
+    }
+
+    fn row_order(&self) -> &[u32] {
+        &self.st.pi
+    }
+
+    fn weights(&self) -> Option<&[f64]> {
+        self.ws.w_rows.as_deref()
+    }
+
+    fn set_weights(&mut self, w: Option<&[f64]>, pool: &Pool, ctx: &Ctx) -> Result<(), RfError> {
+        if w.is_some_and(|v| v.len() != self.st.n || !par::all_positive(v, pool)) {
+            return Err(RfError::InvalidInput("weights must be positive and finite".into()));
+        }
+        ctx.check()?;
+        let w_rows = w.map(|v| par::copy_into(self.ws.w_rows.take(), v, pool)).transpose()?;
+        self.ws = slope_weights(&self.st, w_rows, pool)?;
+        self.shelf.iter_mut().for_each(|lp| *lp = None);
+        self.basic_fresh = false;
+        if self.escalated {
+            self.large_fresh = false;
+        }
+        Ok(())
+    }
+
+    fn residualize(&mut self, z: &mut [f64], r: usize, o: &SolveOpts, warm: Option<&FeCoefs>, pool: &Pool, ctx: &Ctx) -> Result<SolveInfo, RfError> {
+        self.solve(z, &Part::all(r), o, warm, pool, ctx)
+    }
+
+    fn kind(&self, _r: usize) -> Kind {
+        let st = &self.st;
+        // The groups of a part have other widths than those of all columns. That does not matter
+        // where the widest one would not make the parts of the rows go together either.
+        let parts = st.parts.len() - 1;
+        if st.m == 0 || (st.m_small == st.m && st.tasks(st.m * MAX_W).len() - 1 == parts) { Kind::Direct } else { Kind::Whole }
+    }
+
+    fn split(&self, _r: usize) -> Split {
+        (false, 0)
+    }
+
+    fn residualize_part(
+        &mut self,
+        z: &mut [f64],
+        part: &Part,
+        _others: &[&Trail],
+        o: &SolveOpts,
+        pool: &Pool,
+        ctx: &Ctx,
+    ) -> Result<(SolveInfo, Option<Vec<Trail>>), RfError> {
+        let info = self.solve(z, part, o, None, pool, ctx)?;
+        let calls = Calls::new(part, self.one_by_one(part));
+        let used = self.pre.small.as_ref().map_or(Used::default(), |d| calls.used(d));
+        Ok((info, Some(vec![Trail { used, ..Trail::default() }; part.places.len()])))
+    }
+
+    fn start_over(&mut self) {
+        for (lp, place) in self.pre.large.iter_mut().zip(&mut self.shelf) {
+            let lp = std::mem::replace(lp, LargePre::Jacobi);
+            if self.large_fresh && !matches!(lp, LargePre::Jacobi) {
+                *place = Some(lp);
+            }
+        }
+        // As in `SlopeSolver::new`. What only depends on the weights stays: `ws` and `pre.small`,
+        // which every solve needs before its first step.
+        self.escalated = false;
+        self.large_fresh = true;
+        self.base_iters = None;
+        self.need_refactor = false;
+    }
+
+    fn bytes(&self) -> usize {
+        let ws = &self.ws;
+        let numbers: usize = ws.dblk.iter().chain(&ws.jinv).chain([&ws.minv]).chain(&ws.w_rows).map(held).sum();
+        let factor = |lp: &LargePre| match lp {
+            LargePre::Jacobi => 0,
+            LargePre::Chol { keep, f } => held(keep) + f.bytes(),
+        };
+        let large: usize = self.pre.large.iter().chain(self.shelf.iter().flatten()).map(factor).sum();
+        self.st.bytes() + numbers + held(&ws.redundant) + self.pre.small.as_ref().map_or(0, Dense::bytes) + large
     }
 
     fn fit_rows(&self, c: &FeCoefs, col: usize, pool: &Pool) -> Vec<f64> {

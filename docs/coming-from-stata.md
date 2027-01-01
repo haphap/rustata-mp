@@ -20,15 +20,17 @@ Rustata contains nothing of StataCorp's: no code, help files or datasets. It als
 
 | In Stata | In Rustata | Do this instead |
 |---|---|---|
-| `sysuse auto` | Stata's example datasets aren't included. | In Stata, run `sysuse auto` and `save auto.dta`, then `use auto.dta` in Rustata. Without Stata, start from a tutorial in the [browser version](https://rustata.org/play). |
+| `sysuse auto` | Stata's example datasets aren't included. From 0.2.0-beta.12 on, `sysuse dir` lists your own `.dta` files in the current folder and on the ado path. | In Stata, run `sysuse auto` and `save auto.dta`, then `use auto.dta` in Rustata. Without Stata, start from a tutorial in the [browser version](https://rustata.org/play). |
 | `webuse nhanes2`, `use "https://…"` | Doesn't open data from the web yet. | Download the file, then `use` it. |
-| `help regress` | There are no help files. | Read [Stata's help online](https://www.stata.com/help.cgi?contents). |
+| `help regress` | From 0.2.0-beta.12 on, it says whether Rustata has the command and gives the link to Stata's help online. For a community package you installed, `help` shows the package's own help file. In 0.2.0-beta.11, `help` stops with r(199). | For syntax and options, read [Stata's help online](https://www.stata.com/help.cgi?contents). |
 | `shell`, `!`, `winexec` | `shell` and `!` work only with `rustata run`. The app and the browser refuse them. | Use `mkdir`, `copy`, `erase` and `cd`, or run the do-file from a terminal. |
 | `python:` | There's no Python inside. | In a terminal run, use `shell python3 script.py` and pass the data as a CSV file. |
 | Packages with a `.plugin` or `.mlib` file | Compiled files aren't loaded. | Check the [package catalog](https://rustata.org/packages): the common ones are built in. |
 | Packages you installed in Stata | Rustata keeps its own folder, so it can't change Stata's. | `adopath + "/Users/ann/ado/plus"`, with your own folder. |
 | `profile.do` | Doesn't run when Rustata starts. | Put `do "~/profile.do"` at the top of your do-file. |
 | `cd "C:\paper"` in the browser version | A browser tab can't see your folders. | Choose **Import**, add your files and use their names alone. Or use the [desktop app](https://rustata.org/downloads). |
+| `glm` with an outcome of about 1e12 or more, such as GDP in dollars. Stata 19.5 can report standard errors that are too small, or 0. | The standard errors are right: the same as with the outcome in millions. | Nothing. To compare with Stata, give the outcome in millions in both. |
+| `inlist()` with more than 9 texts or 249 numbers to compare with. Stata stops with r(130). | Longer lists work. | Nothing. If the do-file must also run in Stata, split the list with `\|`: `keep if (inlist(state, "CA", "NY") \| inlist(state, "TX", "WA"))`. |
 
 ## If a line stops your do-file
 

@@ -8,7 +8,7 @@
 //! - Stores per-group absorbed FE estimates `d[absvar]` so `predict` supports `xb`, `d`, `xbd`,
 //!   and `residuals` accurately even after `sort`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use statrs::distribution::{ContinuousCDF, FisherSnedecor};
 
@@ -16,20 +16,20 @@ use fixreg_core::Session as FrSession;
 use fixreg_core::api::{AbsorbTerm, DofOptions, EstResult, Family, Layout, Prep, Spec, Vce};
 
 use crate::commands::{extract_if_in, parse_options, split_options};
-use crate::dataset::FxBuildHasher;
 use crate::dataset::ts_ops::{materialize_ts_columns, with_ts_columns};
 use crate::estimation::factor::{
     borrow_finite_column, expand_design_matrix_borrowed, parse_factor_varlist,
 };
 use crate::estimation::fixreg_bridge::{
-    BorrowedFactorValues, build_absorbed_fe_map, embed_fixreg_b_v, extract_factor_values_borrowed,
-    make_ctx, map_fixreg_error, scale_invariant_rank_row_major, to_fixreg_weight_kind,
+    absorbed_group_effects, embed_fixreg_b_v, extract_factor_values_borrowed, make_ctx,
+    map_fixreg_error, scale_invariant_rank_row_major, to_fixreg_weight_kind,
     with_interrupt_rollback,
 };
 use crate::estimation::gram::{
     LargestFirst, invert_gram_or_tsqr, pooled_centered_rss_share, screen_collinear_sequential,
     sweep_largest_first,
 };
+use crate::estimation::group_numbers::number_rows;
 use crate::estimation::ml_common::{screen_class, sym_invsym_pivoted};
 use crate::estimation::ols_direct::is_exact_fit;
 use crate::estimation::result::{
@@ -53,9 +53,12 @@ enum AregVce {
 
 /// Execute `areg depvar [indepvars] [if] [in] [fw|aw|pw], absorb(varname) [vce(ols|robust|cluster var) robust cluster(var)]`.
 pub fn exec_areg(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
-    with_interrupt_rollback(session, |session| {
+    session.typed_fit = format!("areg {rest}");
+    let result = with_interrupt_rollback(session, |session| {
         with_ts_columns(session, true, |session| exec_areg_inner(session, rest))
-    })?;
+    });
+    session.typed_fit.clear();
+    result?;
     // A replay (`areg`, `areg, level(90)`) keeps the command of the fit.
     let line = rest.trim();
     if !line.is_empty() && !line.starts_with(',') {
@@ -317,7 +320,10 @@ fn exec_areg_inner(session: &mut StataSession, rest: &str) -> Result<(), Session
     }
     let mut fr_res = fit(&cols)?;
 
-    let (group_ids, n_groups) = absorbed_group_ids(&owned_factors[0]);
+    let absorbed = (session.dataset().variable(&absvar))
+        .ok_or_else(|| SessionError::runtime(111, format!("variable {absvar} not found")))?;
+    let (group_ids, n_groups) = number_rows(absorbed.data(), sample.kept_rows());
+    let group_ids: Vec<usize> = group_ids.into_iter().map(|group| group as usize).collect();
     let clusters_other_var = matches!(&effective_vce, AregVce::Cluster(cvar) if cvar != &absvar);
     let weights = sample.weights();
     let is_ols = matches!(effective_vce, AregVce::Ols);
@@ -567,11 +573,9 @@ fn exec_areg_inner(session: &mut StataSession, rest: &str) -> Result<(), Session
             }
         })
         .collect();
-    let absorbed_fe = vec![build_absorbed_fe_map(
+    let absorbed_fe = vec![absorbed_group_effects(
         session.dataset(),
-        vec![absvar.clone()],
-        None,
-        None,
+        absvar.clone(),
         &g_first_row,
         &d_exact,
     )?];
@@ -847,7 +851,7 @@ fn exec_areg_inner(session: &mut StataSession, rest: &str) -> Result<(), Session
         anova_state: None,
     };
 
-    result.publish_with_display(session, level, display)
+    result.publish_owned_with_display(session, level, display)
 }
 
 fn ftail(df1: f64, df2: f64, f: f64) -> f64 {
@@ -1143,38 +1147,6 @@ fn areg_v_modelbased(
     Ok(v_full)
 }
 
-/// Dense group index (first-appearance order) of every kept row of the absorbed factor.
-fn absorbed_group_ids(factor: &BorrowedFactorValues<'_>) -> (Vec<usize>, usize) {
-    match factor {
-        BorrowedFactorValues::Num(values) => {
-            let slice = values.as_ref();
-            let mut index: HashMap<u64, usize, FxBuildHasher> = HashMap::default();
-            let ids = slice
-                .iter()
-                .map(|v| {
-                    // `+0.0` and `-0.0` are the same level.
-                    let key = if *v == 0.0 { 0.0f64 } else { *v }.to_bits();
-                    let next = index.len();
-                    *index.entry(key).or_insert(next)
-                })
-                .collect();
-            (ids, index.len())
-        }
-        BorrowedFactorValues::Str { bytes, offsets } => {
-            let mut index: HashMap<&[u8], usize, FxBuildHasher> = HashMap::default();
-            let ids = offsets
-                .windows(2)
-                .map(|w| {
-                    let level = &bytes[w[0] as usize..w[1] as usize];
-                    let next = index.len();
-                    *index.entry(level).or_insert(next)
-                })
-                .collect();
-            (ids, index.len())
-        }
-    }
-}
-
 fn to_stata_scalar(v: f64) -> StataScalar {
     if v.is_finite() {
         StataScalar::from_f64(v)
@@ -1223,23 +1195,7 @@ fn split_first_var_token(raw: &str) -> Result<(String, &str), SessionError> {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
-
-    use super::{absorbed_group_ids, restore_level, within_groups};
-    use crate::estimation::fixreg_bridge::BorrowedFactorValues;
-
-    #[test]
-    fn absorbed_groups_are_dense_in_first_appearance_order() {
-        let (ids, n) = absorbed_group_ids(&BorrowedFactorValues::Num(Cow::Borrowed(&[
-            3.0, -0.0, 3.0, 0.0, 7.5,
-        ])));
-        assert_eq!((ids, n), (vec![0, 1, 0, 1, 2], 3));
-        let (ids, n) = absorbed_group_ids(&BorrowedFactorValues::Str {
-            bytes: b"bab".to_vec(),
-            offsets: vec![0, 1, 2, 3],
-        });
-        assert_eq!((ids, n), (vec![0, 1, 0], 2));
-    }
+    use super::{restore_level, within_groups};
 
     #[test]
     fn group_means_come_out_exactly_at_any_level() {

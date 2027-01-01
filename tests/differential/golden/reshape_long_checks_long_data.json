@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "case_id": "reshape_long_checks_long_data",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 0,
+      "variables": [],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "drop if id: 0\ndrop id: 111\nrename id ID: 111\ntostring t, replace: 0\nchar _dta[ReS_str] 1: 109\nreplace t = . in 1: 498\n",
+    "output_files": {},
+    "completed": true
+  }
+}

@@ -7,6 +7,8 @@ use crate::operator::Csr;
 pub struct ApproxChol {
     factor: approx_chol::Factor<f64>,
     n: usize,
+    /// Off-diagonal entries of the block; the factor has at most about as many.
+    entries: usize,
 }
 
 impl ApproxChol {
@@ -14,7 +16,12 @@ impl ApproxChol {
         let csr = approx_chol::CsrRef::new(&a.ptr, &a.col, &a.val, a.n as u32)
             .map_err(|e| RfError::Internal(format!("approx-chol input: {e}")))?;
         let factor = approx_chol::factorize(csr).map_err(|e| RfError::Internal(format!("approx-chol: {e}")))?;
-        Ok(ApproxChol { factor, n: a.n })
+        Ok(ApproxChol { factor, n: a.n, entries: a.val.len() })
+    }
+
+    /// Estimated.
+    pub fn bytes(&self) -> usize {
+        12 * self.entries + 32 * self.n
     }
 
     /// Solves one column in place (`col` holds the kept coordinates of the block).

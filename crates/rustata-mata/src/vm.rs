@@ -1147,7 +1147,8 @@ pub struct MataVm {
     /// Per-`(fn_id, callee_idx)` direct-call cache; cleared whenever definitions change.
     resolved_callees: Vec<Vec<Option<CachedCallee>>>,
     /// The memory of [`crate::number_loops`].
-    loop_numbers: Vec<MataReal>,
+    loop_memory: crate::number_loops::Memory,
+    view_copies: numbers::ViewCopies,
     outer_loops: outer::OuterLoops,
     /// Method calls by function id, sorted by `pc`; cleared with `resolved_callees`.
     method_sites: Vec<Vec<MethodSite>>,
@@ -1328,7 +1329,8 @@ impl Default for MataVm {
             traced_user_fn_counts: Vec::default(),
             traced_builtin_bits: Vec::default(),
             resolved_callees: Vec::default(),
-            loop_numbers: Vec::new(),
+            loop_memory: crate::number_loops::Memory::default(),
+            view_copies: numbers::ViewCopies::default(),
             outer_loops: outer::OuterLoops::default(),
             method_sites: Vec::default(),
             global_class_chains: HashMap::default(),
@@ -1455,6 +1457,7 @@ pub(crate) fn truth(a: MataReal) -> bool {
     a.is_missing() || a.to_stata_double() != 0.0
 }
 
+#[inline]
 pub(crate) fn real_bool(b: bool) -> MataReal {
     if b { MataReal::ONE } else { MataReal::ZERO }
 }
@@ -2557,7 +2560,8 @@ impl MataVm {
             traced_user_fn_counts: self.traced_user_fn_counts.clone(),
             traced_builtin_bits: self.traced_builtin_bits.clone(),
             resolved_callees: Vec::default(),
-            loop_numbers: Vec::new(),
+            loop_memory: crate::number_loops::Memory::default(),
+            view_copies: numbers::ViewCopies::default(),
             outer_loops: outer::OuterLoops::default(),
             method_sites: Vec::default(),
             global_class_chains: HashMap::default(),
@@ -3305,6 +3309,7 @@ impl MataVm {
         let parsed = parse_program_recovering(src);
         let mut errors = parsed.errors.into_iter().peekable();
         self.nesting += 1;
+        self.view_copies.clear();
         let saved_frames = std::mem::take(&mut self.frames);
         self.suspended_frames.push(saved_frames);
         let saved_scope = std::mem::replace(&mut self.scope, opts.scope.clone());
@@ -3359,6 +3364,7 @@ impl MataVm {
         self.source_sha_id = saved_sha_id;
         self.runtime.break_intr_disabled = saved_break_intr;
         self.nesting -= 1;
+        self.view_copies.clear();
         result
     }
 
@@ -3370,6 +3376,7 @@ impl MataVm {
         opts: &RunOptions,
     ) -> MataResult<()> {
         self.nesting += 1;
+        self.view_copies.clear();
         let saved_frames = std::mem::take(&mut self.frames);
         self.suspended_frames.push(saved_frames);
         let saved_scope = std::mem::replace(&mut self.scope, opts.scope.clone());
@@ -3397,6 +3404,7 @@ impl MataVm {
         self.source_sha_id = saved_sha_id;
         self.runtime.break_intr_disabled = saved_break_intr;
         self.nesting -= 1;
+        self.view_copies.clear();
         result
     }
 
@@ -3597,11 +3605,7 @@ impl MataVm {
                             return self.eval_discard(host, e);
                         }
                         let v = self.eval(host, e)?;
-                        if !matches!(v, MataValue::Void) {
-                            let text = format_value_display(&v);
-                            host.write_output(&text);
-                        }
-                        return Ok(());
+                        return crate::display::display(host, &v);
                     }
                     match self.exec_stmt(host, stmt)? {
                         Flow::Normal | Flow::Return(_) => Ok(()),
@@ -5836,6 +5840,11 @@ impl MataVm {
         if !sliceable_rhs {
             return Ok(v);
         }
+        self.slice_to_class_of(name, v)
+    }
+
+    /// `v` as the variable `name` holds it, if that is declared as a class.
+    pub(super) fn slice_to_class_of(&self, name: &str, v: MataValue) -> MataResult<MataValue> {
         let Some(decl) = self.frames.last().and_then(|f| f.nominal_type(name)) else {
             return Ok(v);
         };
@@ -9245,7 +9254,12 @@ impl MataVm {
                 if need_check {
                     check_static_types_deep(e)?;
                 }
-                self.eval_discard(host, e)?;
+                if crate::display::is_displayed(e) {
+                    let v = self.eval(host, e)?;
+                    crate::display::display(host, &v)?;
+                } else {
+                    self.eval_discard(host, e)?;
+                }
                 Ok(Flow::Normal)
             }
             StmtKind::Decl(_) => {
@@ -10267,6 +10281,7 @@ impl MataVm {
         cmd: &[u8],
         options: ExecStataOptions,
     ) -> MataResult<i32> {
+        self.view_copies.clear();
         let result = host.exec_stata_with_vm(cmd, options, self);
         // The nested command may have changed processors or mpthreads.
         #[cfg(not(target_arch = "wasm32"))]
@@ -10713,6 +10728,20 @@ impl MataVm {
         self.assign_at(host, place, target, from, value)
     }
 
+    /// Black-box Stata 19.5: the class variable at `loc` gets new instances from `s = s` and from any
+    /// other expression of a declared class.
+    pub(super) fn renew_class_instances(&mut self, loc: &Loc, value: &MataValue) -> MataResult<()> {
+        if let MataValue::Struct(new) = value
+            && new.as_slice().first().is_some_and(MataStruct::is_class)
+            && let Node::Value(MataValue::Struct(old)) = self.loc_node(loc)?
+            && old.same_struct_storage(new)
+        {
+            let (canon, _) = self.canonicalize_loc(loc)?;
+            self.detach_member_args_for_loc(&canon)?;
+        }
+        Ok(())
+    }
+
     /// [`Self::assign`], where `place` is what `target` stands for.
     fn assign_at(
         &mut self,
@@ -10722,18 +10751,13 @@ impl MataVm {
         from: &Expr,
         value: MataValue,
     ) -> MataResult<Place> {
-        // Black-box Stata 19.5: a class variable gets new instances from `s = s` and from any other
-        // expression of a declared class. The result of a function and an untyped `*p` are `s` itself.
+        // The result of a function and an untyped `*p` are the variable itself.
         if self.has_live_member_refs()
-            && let (LvalueKind::Var(_), MataValue::Struct(new)) = (&target.kind, &value)
+            && matches!(target.kind, LvalueKind::Var(_))
             && !matches!(from.kind, ExprKind::Call { .. })
-            && new.as_slice().first().is_some_and(MataStruct::is_class)
-            && let Node::Value(MataValue::Struct(old)) = self.loc_node(&place.loc)?
-            && old.same_struct_storage(new)
             && self.static_nominal_of(from).is_some()
         {
-            let (canon, _) = self.canonicalize_loc(&place.loc)?;
-            self.detach_member_args_for_loc(&canon)?;
+            self.renew_class_instances(&place.loc, &value)?;
         }
         let by_pointer = matches!(target.kind, LvalueKind::Deref(_));
         if place.index.is_some()
@@ -12202,46 +12226,6 @@ pub(crate) fn format_real_plain(x: MataReal) -> String {
     }
 }
 
-/// A plain rendering of a value for interactive display.
-pub(crate) fn format_value_display(v: &MataValue) -> String {
-    let mut out = String::new();
-    match v {
-        MataValue::RealMatrix(m) if m.is_scalar() => {
-            let _ = writeln!(out, "  {}", format_real_plain(m.as_slice()[0]));
-        }
-        MataValue::StringMatrix(m) if m.is_scalar() => {
-            let _ = writeln!(out, "  {}", m.as_slice()[0]);
-        }
-        MataValue::RealMatrix(m) => {
-            for r in 0..m.rows() {
-                let cells: Vec<String> = m
-                    .row(r)
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(|x| format_real_plain(*x))
-                    .collect();
-                let _ = writeln!(out, "  {}", cells.join("  "));
-            }
-        }
-        MataValue::StringMatrix(m) => {
-            for r in 0..m.rows() {
-                let cells: Vec<String> = m
-                    .row(r)
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect();
-                let _ = writeln!(out, "  {}", cells.join("  "));
-            }
-        }
-        other => {
-            let (r, c) = other.shape();
-            let _ = writeln!(out, "  [{} {r} x {c}]", other.type_name());
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
@@ -12260,6 +12244,8 @@ pub(crate) mod tests {
         pub dataset_revision: u64,
         pub structural_revision: u64,
         pub column: Vec<MataReal>,
+        /// The columns of each view: `column`, `column + 1` and so on (0 = 1).
+        pub view_cols: usize,
         pub scalars: BTreeMap<String, MataReal>,
         pub strscalars: BTreeMap<String, String>,
         pub matrices: BTreeMap<String, RealMatrix>,
@@ -12343,8 +12329,8 @@ pub(crate) mod tests {
             ViewHandle::new(
                 self.structural_revision,
                 ViewKind::Numeric,
-                vec![0],
-                vec!["x".into()],
+                vec![0; self.view_cols.max(1)],
+                vec!["x".into(); self.view_cols.max(1)],
                 ViewRows::All(self.column.len()),
             )
         }
@@ -12363,8 +12349,12 @@ pub(crate) mod tests {
             cols: Option<&[usize]>,
         ) -> MataResult<MataValue> {
             view.ensure_valid(self.structural_revision)?;
+            let row = |x: &MataReal| -> Vec<MataReal> {
+                let cell = |k| x.value().map_or(*x, |x| MataReal::new(x + k as f64));
+                (0..view.cols()).map(cell).collect()
+            };
             Ok(MataValue::RealMatrix(
-                Matrix::col_vector(self.column.clone()).select(rows, cols)?,
+                Matrix::from_rows(self.column.iter().map(row).collect())?.select(rows, cols)?,
             ))
         }
         fn view_write(

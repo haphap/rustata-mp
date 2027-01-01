@@ -1,0 +1,116 @@
+{
+  "schema_version": 1,
+  "case_id": "coefficient_table_xtreg",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 20,
+      "variables": [
+        {
+          "name": "line",
+          "storage_type": {
+            "kind": "str",
+            "width": 80
+          },
+          "label": null,
+          "display_format": "%80s",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "str",
+              "value": "Fixed-effects (within) regression               Number of obs     =        200"
+            },
+            {
+              "kind": "str",
+              "value": "Group variable: id                              Number of groups  =         20"
+            },
+            {
+              "kind": "str",
+              "value": "Within  = 0.2857                                         min =         10"
+            },
+            {
+              "kind": "str",
+              "value": "Between = 0.2254                                         avg =       10.0"
+            },
+            {
+              "kind": "str",
+              "value": "Overall = 0.1946                                         max =         10"
+            },
+            {
+              "kind": "str",
+              "value": "F(2, 19)          =      47.92"
+            },
+            {
+              "kind": "str",
+              "value": "corr(u_i, Xb) = -0.0637                         Prob > F          =     0.0000"
+            },
+            {
+              "kind": "str",
+              "value": "Random-effects GLS regression                   Number of obs     =        200"
+            },
+            {
+              "kind": "str",
+              "value": "Group variable: id                              Number of groups  =         20"
+            },
+            {
+              "kind": "str",
+              "value": "Within  = 0.2856                                         min =         10"
+            },
+            {
+              "kind": "str",
+              "value": "Between = 0.2233                                         avg =       10.0"
+            },
+            {
+              "kind": "str",
+              "value": "Overall = 0.1949                                         max =         10"
+            },
+            {
+              "kind": "str",
+              "value": "Wald chi2(2)      =      66.52"
+            },
+            {
+              "kind": "str",
+              "value": "corr(u_i, X) = 0 (assumed)                      Prob > chi2       =     0.0000"
+            },
+            {
+              "kind": "str",
+              "value": "Between regression (regression on group means)  Number of obs     =        200"
+            },
+            {
+              "kind": "str",
+              "value": "Group variable: id                              Number of groups  =         20"
+            },
+            {
+              "kind": "str",
+              "value": "Within  = 0.2661                                         min =         10"
+            },
+            {
+              "kind": "str",
+              "value": "Between = 0.2388                                         avg =       10.0"
+            },
+            {
+              "kind": "str",
+              "value": "Overall = 0.1756                                         max =         10"
+            },
+            {
+              "kind": "str",
+              "value": "F(2,17)           =       2.67"
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "(file <STAGE>/shown.txt not found)\n---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n      name:  <unnamed>\n       log:  <STAGE>/shown.txt\n  log type:  text\n opened on:   1 Jan 2027, 00:05:25\n\nFixed-effects (within) regression               Number of obs     =        200\nGroup variable: id                              Number of groups  =         20\n\nR-squared:                                      Obs per group:\n     Within  = 0.2857                                         min =         10\n     Between = 0.2254                                         avg =       10.0\n     Overall = 0.1946                                         max =         10\n\n                                                F(2, 19)          =      47.92\ncorr(u_i, Xb) = -0.0637                         Prob > F          =     0.0000\n\n                                    (Std. err. adjusted for 20 clusters in id)\n------------------------------------------------------------------------------\n             |               Robust\n           y | Coefficient  std. err.      t    P>|t|     [95% conf. interval]\n-------------+----------------------------------------------------------------\n           x |   .5012829   .0743114     6.75   0.000     .3457474    .6568184\n           z |  -.2540725   .0513936    -4.94   0.000    -.3616406   -.1465044\n       _cons |   2.626048   .2066765    12.71   0.000     2.193469    3.058627\n-------------+----------------------------------------------------------------\n     sigma_u |  .91185645\n     sigma_e |  1.3899592\n         rho |   .3008835   (fraction of variance due to u_i)\n------------------------------------------------------------------------------\n\nRandom-effects GLS regression                   Number of obs     =        200\nGroup variable: id                              Number of groups  =         20\n\nR-squared:                                      Obs per group:\n     Within  = 0.2856                                         min =         10\n     Between = 0.2233                                         avg =       10.0\n     Overall = 0.1949                                         max =         10\n\n                                                Wald chi2(2)      =      66.52\ncorr(u_i, X) = 0 (assumed)                      Prob > chi2       =     0.0000\n\n------------------------------------------------------------------------------\n           y | Coefficient  Std. err.      z    P>|z|     [95% conf. interval]\n-------------+----------------------------------------------------------------\n           x |   .4825692   .0838573     5.75   0.000     .3182118    .6469266\n           z |  -.2566004   .0636888    -4.03   0.000    -.3814282   -.1317726\n       _cons |   2.668724   .3011022     8.86   0.000     2.078575    3.258874\n-------------+----------------------------------------------------------------\n     sigma_u |  .66156977\n     sigma_e |  1.3899592\n         rho |  .18469921   (fraction of variance due to u_i)\n------------------------------------------------------------------------------\n\nBetween regression (regression on group means)  Number of obs     =        200\nGroup variable: id                              Number of groups  =         20\n\nR-squared:                                      Obs per group:\n     Within  = 0.2661                                         min =         10\n     Between = 0.2388                                         avg =       10.0\n     Overall = 0.1756                                         max =         10\n\n                                                F(2,17)           =       2.67\nsd(u_i + avg(e_i.)) = .7942753                  Prob > F          =     0.0983\n\n------------------------------------------------------------------------------\n           y | Coefficient  Std. err.      t    P>|t|     [95% conf. interval]\n-------------+----------------------------------------------------------------\n           x |  -2.269113    .987616    -2.30   0.035    -4.352801   -.1854259\n           z |   .4575218   1.193799     0.38   0.706    -2.061174    2.976218\n       _cons |   6.649034   3.104486     2.14   0.047     .0991403    13.19893\n------------------------------------------------------------------------------\n      name:  <unnamed>\n       log:  <STAGE>/shown.txt\n  log type:  text\n closed on:   1 Jan 2027, 00:05:25\n--------------------------------------------------------------------------------\n(61 observations deleted)\n",
+    "output_files": {},
+    "completed": true
+  }
+}

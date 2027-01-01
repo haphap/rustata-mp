@@ -35,7 +35,12 @@ end
 
 #[track_caller]
 fn check(name: &str, body: &str) {
-    let show = format!("{HEAD}program show\n{body}end\n");
+    check_after(name, HEAD, body);
+}
+
+#[track_caller]
+fn check_after(name: &str, head: &str, body: &str) {
+    let show = format!("{head}program show\n{body}end\n");
     let case = DiffCase::new(name, "run show.do\nshow\n* @OBSERVE\n")
         .with_input_file("show.do", show.into_bytes())
         .compare_stdout(true);
@@ -288,3 +293,106 @@ fn check_series(name: &str, panels: &[&str]) {
     }
     check(name, &body);
 }
+
+/// `i()` and `t()` of `xtdescribe` and `i()` of `xtsum` declare the panels and stay, without moving a row.
+/// After an error the old settings stay. `in` and `_n` count the rows sorted by panel and time.
+/// `xtsum` counts them as they stand when no time is known; a time that repeats is dropped, but only after
+/// it has sorted them. An `if` and lags are worked out once, after all this.
+#[test]
+fn panel_options_declare_parity() {
+    let settings = [
+        "xtset, clear",
+        "quietly xtset g t",
+        "quietly xtset g",
+        "quietly xtset g t4, delta(2)",
+        "quietly tsset n",
+        "xtset, clear\niis g",
+        "xtset, clear\ntis t",
+        "quietly xtset g t\nrepeats",
+        "quietly xtset g gone\ndrop gone",
+        "quietly xtset pp t\ndrop pp",
+    ];
+    let calls = [
+        "xtdescribe, i(g) t(t)",
+        "xtdescribe, i(g)",
+        "xtdescribe, t(t)",
+        "xtdescribe, i(k) t(m)",
+        "xtdescribe, i(k)",
+        "xtdescribe, t(m)",
+        "xtdescribe, i() t(t)",
+        "xtdescribe if x > 0, i(g) t(t2) patterns(2)",
+        "xtdescribe if nosuch, i(k) t(m)",
+        "xtdescribe if x > 5, i(k) t(m)",
+        "xtdescribe, i(g) t(k)",
+        "xtdescribe, i(name) t(t)",
+        "xtdescribe, i(g) t(half)",
+        "xtdescribe, i(g k) t(t)",
+        "xtdescribe, i(g) t(nosuch)",
+        "xtdescribe, i(g) i(k) t(t)",
+        "xtdescribe, i t(t)",
+        "xtdescribe, i(g) t(name)",
+        "xtdescribe if x > 1e9, i(g) t(t)",
+        "xtdescribe in 1/12, i(g) t(t)",
+        "xtdescribe if _n < 12",
+        "xtsum y in 1/12, i(g)",
+        "xtsum y if y[_n-1] > 2, i(g)",
+        "xtsum y in 1/12, i(k)",
+        "xtsum y in 1/12",
+        "xtsum y, i(g)",
+        "xtsum y if x > 0, i(k)",
+        "xtsum y, i(gap)",
+        "xtsum y, i()",
+        "xtsum y, i(name)",
+        "xtsum y, i(g k)",
+        "xtsum nosuch, i(k)",
+        "xtsum y, i(k) t(m)",
+        "xtsum y, i(k) i(g)",
+        "xtsum y, i() i(g)",
+        "xtsum D.y, i(k)",
+        "xtsum y if L.y > 1, i(k)",
+        "xtsum L.y, i(m)",
+        "xtsum y if runiform() < .5, i(k)",
+        "xtdescribe if D.y > 0, i(g) t(t2)",
+        "xtdescribe if runiform() < .7 & _n < 60, t(t)",
+    ];
+    let mut body = String::new();
+    for setting in settings {
+        for call in calls {
+            let title = format!("{setting}: {call}").replace('\n', "; ");
+            body += &format!("display _n \"{title}\"\nmore_data\n{setting}\nafter {call}\n");
+        }
+    }
+    let head = format!("{HEAD}{PANEL_OPTIONS}");
+    check_after("panel_options_declare", &head, &body);
+}
+
+const PANEL_OPTIONS: &str = r#"program more_data
+    data
+    generate k = 1 + mod(_n, 8)
+    generate m = ceil(_n / 8)
+    generate t4 = 2 * t
+    generate n = 200 - _n
+    generate half = t + .5
+    generate gap = g
+    quietly replace gap = . in 3/4
+    generate name = string(g)
+    quietly drop in 7
+    quietly drop in 30/31
+    sort x
+    generate gone = t
+    generate pp = g
+    set sortseed 7
+    set seed 11
+end
+program repeats
+    quietly replace t = 1 in 1/9
+end
+program after
+    capture `0'
+    display "r(" _rc ") N " r(N) " mean " %9.0g r(mean) " sd " %9.0g r(sd) " " %9.0g r(sd_b)
+    foreach name in _TSpanel _TStvar iis tis _TSdelta {
+        local `name' : char _dta[`name']
+    }
+    display "`_TSpanel' `_TStvar' `_TSdelta', `iis' `tis': `: sortedby' " g[1] " " t[1]
+end
+"#;

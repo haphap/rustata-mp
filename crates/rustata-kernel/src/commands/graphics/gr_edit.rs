@@ -13,6 +13,7 @@ use serde_json::json;
 
 use super::{
     COMPOSITE, INK, KERNEL_DRAWN, KERNEL_LAYERS, Layout, c, drawable, esc, finalize_plot, is_flag,
+    resolve_stata_color,
 };
 use crate::plot::{AxisTick, PlotSpec};
 use crate::session::{SessionError, StataSession};
@@ -903,71 +904,6 @@ fn parse_stata_text_size(raw: &str) -> Option<f64> {
         "huge" | "vhuge" => 22.0,
         _ => return None,
     })
-}
-
-/// Resolve a Stata color name or `"R G B"` triple into a valid SVG hex color.
-pub(crate) fn resolve_stata_color(raw: &str) -> Option<String> {
-    let cleaned = raw.trim().trim_matches('"');
-    let base = cleaned
-        .split(['%', '*'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if base.is_empty() || base == "none" {
-        return None;
-    }
-    if base.starts_with('#')
-        && (base.len() == 7 || base.len() == 4)
-        && base.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
-    {
-        return Some(base);
-    }
-    // Stata grayscale `gs0` (black) .. `gs16` (white).
-    if let Some(rest) = base.strip_prefix("gs")
-        && let Ok(n) = rest.parse::<u8>()
-        && n <= 16
-    {
-        let v = ((u16::from(n) * 255) / 16) as u8;
-        return Some(format!("#{v:02x}{v:02x}{v:02x}"));
-    }
-    // RGB triple `r g b` (0..255).
-    let nums: Vec<u8> = base
-        .split_whitespace()
-        .filter_map(|t| t.parse::<u8>().ok())
-        .collect();
-    if nums.len() == 3 {
-        return Some(format!("#{:02x}{:02x}{:02x}", nums[0], nums[1], nums[2]));
-    }
-    let hex = match base.as_str() {
-        "black" => "#000000",
-        "white" => "#ffffff",
-        "red" => "#d62728",
-        "cranberry" => "#c10534",
-        "maroon" => "#90353b",
-        "blue" | "navy" => "#1a476f",
-        "dknavy" => "#102d48",
-        "midblue" => "#4b7aa1",
-        "ebblue" => "#008bbc",
-        "ltblue" => "#add8e6",
-        "green" | "forest_green" => "#2d6d66",
-        "dkgreen" => "#006000",
-        "emerald" => "#008060",
-        "olive" | "olive_teal" => "#55752f",
-        "orange" | "orange_red" => "#e37e00",
-        "gold" => "#ffd200",
-        "yellow" => "#e5c100",
-        "purple" => "#800080",
-        "lavender" => "#938dd2",
-        "pink" => "#e377c2",
-        "brown" | "sienna" => "#a0522d",
-        "sand" => "#d9c263",
-        "gray" | "grey" => "#808080",
-        "cyan" => "#00a0b0",
-        "magenta" => "#c23b82",
-        _ => return None,
-    };
-    Some(hex.to_string())
 }
 
 fn line_dasharray(pattern: Option<&str>) -> &'static str {

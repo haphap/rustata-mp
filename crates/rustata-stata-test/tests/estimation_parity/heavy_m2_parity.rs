@@ -1083,11 +1083,11 @@ xtset id t
 }
 
 /// Zero-RE boundary convergence (`rc=0`, `e(converged)=1`) and exact
-/// pooled-MLE equivalence (ll, beta, fixed-effect SEs, boundary VCE drop) for
-/// `xtpoisson, re normal`, `xtprobit, re`, and `xtlogit, re` across multiple fresh seeds.
+/// pooled-MLE equivalence (ll, beta, fixed-effect SEs) for `xtpoisson, re normal`, and Stata's own
+/// numbers for `xtprobit, re` and `xtlogit, re`, across multiple fresh seeds.
 #[test]
 fn heavy_m2_panel_models_without_a_random_effect_match_the_pooled_ones() {
-    let mut bnd_hits = [0usize; 3];
+    let mut bnd_hits = 0;
     for seed in [101u64, 102, 103] {
         let mut sb = StataSession::new(".");
         sb.run_script(&format!(
@@ -1114,40 +1114,75 @@ xtset id t
         assert_eq!(get_f(ep_xtp, "converged"), 1.0);
         assert!(get_f(ep_xtp, "ll") >= get_f(&ep_p, "ll") - 1e-4);
         if get_f(ep_xtp, "sigma_u") < 1e-3 {
-            bnd_hits[0] += 1;
+            bnd_hits += 1;
             assert!((ep_xtp.b[0] - ep_p.b[0]).abs() < 1e-4);
             assert!((ep_xtp.v[0].sqrt() - ep_p.v[0].sqrt()).abs() / ep_p.v[0].sqrt() < 5e-4);
         }
 
-        sb.eval("probit yb x1 x2").expect("pooled probit");
-        let ep_pr = sb.active_estimation().expect("prob").clone();
-        sb.eval("xtprobit yb x1 x2, re")
-            .expect("xtprobit re zero-re must converge");
-        let ep_xtpr = sb.active_estimation().expect("xtpr");
-        assert_eq!(get_f(ep_xtpr, "converged"), 1.0);
-        assert!(get_f(ep_xtpr, "ll") >= get_f(&ep_pr, "ll") - 1e-4);
-        let kpr = ep_xtpr.b.len();
-        assert!(ep_xtpr.v[kpr * (kpr - 1) + (kpr - 1)] >= 0.0);
-        if get_f(ep_xtpr, "sigma_u") < 1e-3 {
-            bnd_hits[1] += 1;
-            assert!((ep_xtpr.b[0] - ep_pr.b[0]).abs() < 1e-4);
-            assert!((ep_xtpr.v[0].sqrt() - ep_pr.v[0].sqrt()).abs() / ep_pr.v[0].sqrt() < 5e-4);
-        }
-
-        sb.eval("logit yb x1 x2").expect("pooled logit");
-        let ep_lg = sb.active_estimation().expect("logit").clone();
-        sb.eval("xtlogit yb x1 x2, re")
-            .expect("xtlogit re zero-re must converge");
-        let ep_xtlg = sb.active_estimation().expect("xtlg");
-        assert_eq!(get_f(ep_xtlg, "converged"), 1.0);
-        assert!(get_f(ep_xtlg, "ll") >= get_f(&ep_lg, "ll") - 1e-4);
-        if get_f(ep_xtlg, "sigma_u") < 1e-3 {
-            bnd_hits[2] += 1;
-            assert!((ep_xtlg.b[0] - ep_lg.b[0]).abs() < 1e-4);
-            assert!((ep_xtlg.v[0].sqrt() - ep_lg.v[0].sqrt()).abs() / ep_lg.v[0].sqrt() < 5e-4);
+        // Black-box: Stata stops where the likelihood has settled, not at the pooled model.
+        for (cmd, fits) in [
+            (
+                "xtprobit",
+                [
+                    [
+                        -302.03874621551,
+                        0.000810512184,
+                        0.38475683606,
+                        0.004109299978,
+                    ],
+                    [
+                        -302.78235532784,
+                        0.219652432952,
+                        0.373717417491,
+                        0.004169638861,
+                    ],
+                    [
+                        -313.04815725755,
+                        0.000015349679,
+                        0.294065706011,
+                        0.003497643685,
+                    ],
+                ],
+            ),
+            (
+                "xtlogit",
+                [
+                    [
+                        -302.07709927634,
+                        0.001831551538,
+                        0.629252629958,
+                        0.011646726298,
+                    ],
+                    [
+                        -302.93082006653,
+                        0.367650228317,
+                        0.608996476389,
+                        0.011706935207,
+                    ],
+                    [
+                        -313.08122778519,
+                        0.0012758261,
+                        0.475633251425,
+                        0.009497773067,
+                    ],
+                ],
+            ),
+        ] {
+            sb.eval(&format!("{cmd} yb x1 x2, re"))
+                .unwrap_or_else(|e| panic!("{cmd} must converge: {e}"));
+            let fit = sb.active_estimation().expect(cmd);
+            assert_eq!(get_f(fit, "converged"), 1.0);
+            assert_eq!(get_f(fit, "rank"), 4.0);
+            let got = [get_f(fit, "ll"), get_f(fit, "sigma_u"), fit.b[0], fit.v[0]];
+            for (got, stata) in got.into_iter().zip(fits[seed as usize - 101]) {
+                assert!(
+                    (got - stata).abs() < 1e-9 * stata.abs().max(1e-2),
+                    "{cmd} seed={seed}: {got} vs {stata}"
+                );
+            }
         }
     }
-    assert!(bnd_hits.iter().all(|&h| h >= 2), "bnd_hits={bnd_hits:?}");
+    assert!(bnd_hits >= 2, "bnd_hits={bnd_hits}");
 }
 
 /// Bonus P2: `xtgee` exact scale invariance on tiny Gaussian outcomes (`y ~ 1e-6`)
@@ -2180,9 +2215,7 @@ xtset id t
     }
 
     // (b) Persistent / rarely-switching panels (2% switchers, seed 910631 +
-    //     neighbors) must fail closed with honest `r(430)` rather than reporting `rc=0`,
-    //     `e(converged)=1` with collapsed SEs; explicit `iterate(30)` returns `rc=0` with
-    //     `e(converged)=0` and physical `e(ll) <= 0`.
+    //     neighbors) converge in Stata, with the numbers below and never with collapsed SEs.
     for seed in [910_631u64, 910_621, 910_625, 910_635] {
         let mut s_per = StataSession::new(".");
         s_per
@@ -2208,39 +2241,50 @@ xtset id t
 "#
             ))
             .expect("persistent switcher fixture");
-        for cmd in ["xtlogit y x1 x2, re", "xtprobit y x1 x2, re"] {
-            match s_per.eval(cmd) {
-                Err(e) => {
-                    assert_eq!(e.rc(), 430, "{cmd} seed={seed}: expected r(430), got {e}");
-                    let est = s_per.active_estimation().expect("posted r(430) est");
-                    assert_eq!(get_f(est, "converged"), 0.0);
-                    assert!(get_f(est, "ll") <= 0.0);
-                }
-                Ok(_) => {
-                    let est = s_per.active_estimation().expect("converged est");
-                    let k = est.b.len();
-                    let se2 = est.v[k + 1].sqrt();
-                    let z2 = if se2 > 0.0 {
-                        (est.b[1] / se2).abs()
-                    } else {
-                        f64::INFINITY
-                    };
-                    assert!(
-                        get_f(est, "ll") <= 0.0 && se2 > 0.25 && z2 < 10.0,
-                        "{cmd} seed={seed} collapsed SE at rc=0: ll={} b2={} se2={se2} z2={z2}",
-                        get_f(est, "ll"),
-                        est.b[1]
-                    );
-                }
-            }
-        }
-        if seed == 910_631 {
+        for cmd in ["xtlogit", "xtprobit"] {
             s_per
-                .eval("xtlogit y x1 x2, re iterate(30)")
-                .expect("explicit iterate(30) must return rc=0");
-            let est = s_per.active_estimation().expect("iterate(30) est");
-            assert_eq!(get_f(est, "converged"), 0.0);
-            assert!(get_f(est, "ll") <= 0.0);
+                .eval(&format!("{cmd} y x1 x2, re"))
+                .unwrap_or_else(|e| panic!("{cmd} seed={seed}: {e}"));
+            let est = s_per.active_estimation().expect("converged est");
+            let k = est.b.len();
+            let se2 = est.v[k + 1].sqrt();
+            assert_eq!(get_f(est, "converged"), 1.0, "{cmd} seed={seed}");
+            assert!(
+                get_f(est, "ll") <= 0.0 && se2 > 0.25 && (est.b[1] / se2).abs() < 10.0,
+                "{cmd} seed={seed} collapsed SE: ll={} b2={} se2={se2}",
+                get_f(est, "ll"),
+                est.b[1]
+            );
+            let stata = match (cmd, seed) {
+                ("xtlogit", 910_631) => {
+                    [-208.783594987, 6.4236386753, -1.72189559272, 0.559452063025]
+                }
+                ("xtprobit", 910_631) => [
+                    -246.380779012,
+                    15.7769073806,
+                    -0.916564552712,
+                    0.818909614287,
+                ],
+                ("xtlogit", 910_621) => [
+                    -209.168193216,
+                    6.43796160053,
+                    -0.01383300475,
+                    0.883402713565,
+                ],
+                _ => continue,
+            };
+            let got = [
+                get_f(est, "ll"),
+                get_f(est, "sigma_u"),
+                est.b[1],
+                est.v[k + 1],
+            ];
+            for (got, stata) in got.into_iter().zip(stata) {
+                assert!(
+                    (got - stata).abs() < 1e-8 * stata.abs().max(1e-1),
+                    "{cmd} seed={seed}: {got} vs {stata}"
+                );
+            }
         }
     }
 
@@ -2288,9 +2332,9 @@ xtset id t
     }
 }
 
-/// P1-1: `[iw=c*w]` scale invariance across survey-scale (`5000`, `100000`)
-/// and fractional (`1e-4`) weights for `xtlogit, re` and `xtprobit, re`, plus fail-closed
-/// preservation on weighted persistent panels.
+/// `[iw=c*w]` for `xtlogit, re` and `xtprobit, re`: the same fit for survey-scale weights (`5000`,
+/// `100000`), Stata's own numbers for tiny ones (`1e-4`), where its tolerances stop it earlier, and
+/// for weighted panels that rarely switch.
 #[test]
 fn heavy_m2_importance_weight_scale() {
     {
@@ -2323,11 +2367,31 @@ xtset id t
             assert_eq!(get_f(&e0, "converged"), 1.0);
             let ll0 = get_f(&e0, "ll");
             let sig0 = get_f(&e0, "sigma_u");
-            for (wv, scale) in [
-                ("w_tiny", 1e-4_f64),
-                ("w_5k", 5000.0),
-                ("w_100k", 100_000.0),
-            ] {
+            s_iw.eval(&format!("{cmd_name} y x1 x2 [iw=w_tiny], re"))
+                .unwrap_or_else(|e| panic!("{cmd_name} [iw=w_tiny] failed: {e}"));
+            let e = s_iw.active_estimation().expect("tiny weights");
+            let stata = match cmd_name {
+                "xtlogit" => [
+                    -0.1967231958154,
+                    3.13080030238,
+                    1.03272796824,
+                    44.5227038327,
+                ],
+                _ => [
+                    -0.19675091183917,
+                    1.78060597562,
+                    0.58627079132,
+                    13.4916537521,
+                ],
+            };
+            let got = [get_f(e, "ll"), get_f(e, "sigma_u"), e.b[0], e.v[0]];
+            for (got, stata) in got.into_iter().zip(stata) {
+                assert!(
+                    (got - stata).abs() < 1e-9 * stata.abs(),
+                    "{cmd_name} w_tiny: {got} vs {stata}"
+                );
+            }
+            for (wv, scale) in [("w_5k", 5000.0_f64), ("w_100k", 100_000.0)] {
                 s_iw.eval(&format!("{cmd_name} y x1 x2 [iw={wv}], re"))
                     .unwrap_or_else(|e| panic!("{cmd_name} [iw={wv}] failed: {e}"));
                 let e = s_iw.active_estimation().expect("scaled est");
@@ -2360,7 +2424,6 @@ xtset id t
             }
         }
 
-        // Weighted persistent panel must still fail closed with honest r(430)
         let mut s_pw = StataSession::new(".");
         s_pw.run_script(
             r#"
@@ -2386,12 +2449,23 @@ xtset id t
 "#,
         )
         .expect("weighted persistent fixture");
-        for wv in ["w_5k", "w_tiny"] {
-            let err = s_pw
-                .eval(&format!("xtlogit y x1 x2 [iw={wv}], re"))
-                .expect_err("weighted persistent panel must fail closed with r(430)");
-            assert_eq!(err.rc(), 430, "weighted persistent {wv} expected r(430)");
+        s_pw.eval("xtlogit y x1 x2 [iw=w_5k], re")
+            .expect("weighted panels that rarely switch");
+        let est = s_pw.active_estimation().expect("weighted est");
+        let got = [get_f(est, "ll"), get_f(est, "sigma_u"), est.b[0], est.b[1]];
+        let stata = [
+            -1_491_855.802621008,
+            6.3605919651162,
+            0.427005443162,
+            -2.41659182057,
+        ];
+        for (got, stata) in got.into_iter().zip(stata) {
+            assert!((got - stata).abs() < 1e-9 * stata.abs(), "{got} vs {stata}");
         }
+        s_pw.eval("xtlogit y x1 x2 [iw=w_tiny], re")
+            .expect("tiny weights on panels that rarely switch");
+        let est = s_pw.active_estimation().expect("weighted est");
+        assert!((get_f(est, "sigma_u") - 6.3604742855713).abs() < 1e-3);
     }
 }
 
@@ -3698,5 +3772,99 @@ fn heavy_m2_xt_binary_high_sigma() {
         .require_sample(true)
         .compare_dataset(true)
         .tolerances(1e-3, 1e-2);
+    run_bundle(&case);
+}
+
+/// What `e()` holds beside the coefficients: the numbers of estimated coefficients, covariances and
+/// autocorrelations. Panel 2 and panel 5 have no period in common in `y2`.
+#[test]
+fn xtpcse_counts_of_estimates() {
+    let script = r#"
+clear all
+set seed 3
+set obs 60
+gen int id = ceil(_n / 10)
+gen int yr = mod(_n - 1, 10)
+gen double x = rnormal()
+gen double z = rnormal() + .3 * x
+gen double x2 = x / 2
+gen int g = mod(id, 3)
+gen double y = x + rnormal() * (1 + mod(id, 3))
+gen double y2 = y
+replace y2 = . if id == 2 & yr < 6
+replace y2 = . if id == 5 & yr > 5
+xtset id yr
+xtpcse y x z
+* @OBSERVE
+xtpcse y x x2 z, hetonly
+* @OBSERVE
+xtpcse y x z, independent noconstant
+* @OBSERVE
+xtpcse y x i.g, corr(ar1) hetonly
+* @OBSERVE
+xtpcse y x z, corr(psar1)
+* @OBSERVE
+xtpcse y2 x z, pairwise
+* @OBSERVE
+"#;
+    let case = DiffCase::workflow("xtpcse_counts_of_estimates", script)
+        .require_scalars(strings(&[
+            "e(N)", "e(n_cf)", "e(n_cv)", "e(n_cr)", "e(rank)",
+        ]))
+        .require_matrices(strings(&["e(b)", "e(V)", "e(Sigma)"]))
+        .tolerances(1e-10, 1e-8);
+    run_bundle(&case);
+}
+
+/// More panels than a matrix has rows: without correlated panels the fit works and leaves out the
+/// matrices that would have a row or column per panel.
+#[test]
+fn xtpcse_with_more_panels_than_rows_of_a_matrix() {
+    let script = r#"
+clear all
+set seed 5
+set obs 33003
+gen long id = ceil(_n / 3)
+gen int yr = mod(_n, 3)
+gen double x = rnormal()
+gen double y = x + rnormal() * (1 + mod(id, 3))
+xtset id yr
+capture xtpcse y x
+scalar correlated = _rc
+capture xtpcse y x, pairwise
+scalar pairwise = _rc
+xtpcse y x, independent
+local m : e(matrices)
+scalar has_sigma = `: list posof "Sigma" in m' > 0
+* @OBSERVE
+xtpcse y x, hetonly corr(ar1)
+local m : e(matrices)
+scalar has_sigma = `: list posof "Sigma" in m' > 0
+scalar has_rho = `: list posof "rhomat" in m' > 0
+* @OBSERVE
+xtpcse y x, hetonly corr(psar1)
+local m : e(matrices)
+scalar has_sigma = `: list posof "Sigma" in m' > 0
+scalar has_rho = `: list posof "rhomat" in m' > 0
+* @OBSERVE
+xtpcse y x in 1/33000, hetonly
+local m : e(matrices)
+scalar has_sigma = `: list posof "Sigma" in m' > 0
+* @OBSERVE
+"#;
+    let case = DiffCase::workflow("xtpcse_with_more_panels_than_rows_of_a_matrix", script)
+        .require_scalars(strings(&[
+            "e(N)",
+            "e(N_g)",
+            "e(n_cf)",
+            "e(n_cv)",
+            "e(n_cr)",
+            "scalar(correlated)",
+            "scalar(pairwise)",
+            "scalar(has_sigma)",
+        ]))
+        .optional_scalars(strings(&["scalar(has_rho)"]))
+        .require_matrices(strings(&["e(b)", "e(V)"]))
+        .tolerances(1e-10, 1e-8);
     run_bundle(&case);
 }

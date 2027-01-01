@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "case_id": "multivariate_tables_varsoc_after_var",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {
+      "r(stats)": {
+        "rows": 5,
+        "cols": 9,
+        "row_stripes": [
+          [
+            "",
+            "r1"
+          ],
+          [
+            "",
+            "r2"
+          ],
+          [
+            "",
+            "r3"
+          ],
+          [
+            "",
+            "r4"
+          ],
+          [
+            "",
+            "r1"
+          ]
+        ],
+        "col_stripes": [
+          [
+            "",
+            "lag"
+          ],
+          [
+            "",
+            "LL"
+          ],
+          [
+            "",
+            "LR"
+          ],
+          [
+            "",
+            "df"
+          ],
+          [
+            "",
+            "p"
+          ],
+          [
+            "",
+            "FPE"
+          ],
+          [
+            "",
+            "AIC"
+          ],
+          [
+            "",
+            "HQIC"
+          ],
+          [
+            "",
+            "SBIC"
+          ]
+        ],
+        "values": [
+          {
+            "kind": "finite",
+            "value": 0.0
+          },
+          {
+            "kind": "finite",
+            "value": -277.88848564477036
+          },
+          {
+            "kind": "missing",
+            "value": ".b"
+          },
+          {
+            "kind": "missing",
+            "value": ".b"
+          },
+          {
+            "kind": "missing",
+            "value": ".b"
+          },
+          {
+            "kind": "finite",
+            "value": 2.3008589586096617
+          },
+          {
+            "kind": "finite",
+            "value": 6.509034549878381
+          },
+          {
+            "kind": "finite",
+            "value": 6.53200573777644
+          },
+          {
+            "kind": "finite",
+            "value": 6.566112393977299
+          },
+          {
+            "kind": "finite",
+            "value": 1.0
+          },
+          {
+            "kind": "finite",
+            "value": -254.72456574374553
+          },
+          {
+            "kind": "finite",
+            "value": 46.32783980204965
+          },
+          {
+            "kind": "finite",
+            "value": 4.0
+          },
+          {
+            "kind": "finite",
+            "value": 2.1047707279975166e-9
+          },
+          {
+            "kind": "finite",
+            "value": 1.473535332266591
+          },
+          {
+            "kind": "finite",
+            "value": 6.063361994040594
+          },
+          {
+            "kind": "finite",
+            "value": 6.132275557734771
+          },
+          {
+            "kind": "finite",
+            "value": 6.23459552633735
+          },
+          {
+            "kind": "finite",
+            "value": 2.0
+          },
+          {
+            "kind": "finite",
+            "value": -248.08235843719444
+          },
+          {
+            "kind": "finite",
+            "value": 13.284414613102172
+          },
+          {
+            "kind": "finite",
+            "value": 4.0
+          },
+          {
+            "kind": "finite",
+            "value": 0.009966549625032175
+          },
+          {
+            "kind": "finite",
+            "value": 1.3860025544841101
+          },
+          {
+            "kind": "finite",
+            "value": 6.001915312492894
+          },
+          {
+            "kind": "finite",
+            "value": 6.11677125198319
+          },
+          {
+            "kind": "finite",
+            "value": 6.287304532987488
+          },
+          {
+            "kind": "finite",
+            "value": 3.0
+          },
+          {
+            "kind": "finite",
+            "value": -244.12340907070978
+          },
+          {
+            "kind": "finite",
+            "value": 7.91789873296932
+          },
+          {
+            "kind": "finite",
+            "value": 4.0
+          },
+          {
+            "kind": "finite",
+            "value": 0.09463239028970093
+          },
+          {
+            "kind": "finite",
+            "value": 1.3879637313522524
+          },
+          {
+            "kind": "finite",
+            "value": 6.002869978388599
+          },
+          {
+            "kind": "finite",
+            "value": 6.163668293675014
+          },
+          {
+            "kind": "finite",
+            "value": 6.402414887081031
+          },
+          {
+            "kind": "finite",
+            "value": 4.0
+          },
+          {
+            "kind": "finite",
+            "value": -239.35366556969154
+          },
+          {
+            "kind": "finite",
+            "value": 9.53948700203648
+          },
+          {
+            "kind": "finite",
+            "value": 4.0
+          },
+          {
+            "kind": "finite",
+            "value": 0.04894217032104951
+          },
+          {
+            "kind": "finite",
+            "value": 1.3644523266805708
+          },
+          {
+            "kind": "finite",
+            "value": 5.9849689667370125
+          },
+          {
+            "kind": "finite",
+            "value": 6.191709657819545
+          },
+          {
+            "kind": "finite",
+            "value": 6.498669563627281
+          }
+        ]
+      }
+    },
+    "sample": null,
+    "dataset": null,
+    "stdout": "555x  _cons6.0871652\n573D.x  _cons6.0265251\n573x5.9373321\n693x  _cons5.9604133\n533y2 z5.9998198\n198\n198\n882level6.0607457\n114x5.0732452\n872L3.y x  _cons5.9939595\n862L4.y  _cons.17555755\n198\n\nLag-order selection criteria\n\n   Sample: 1991q1 thru 2012q2                               Number of obs = 86\n  +---------------------------------------------------------------------------+\n  | Lag |    LL      LR      df    p     FPE       AIC      HQIC      SBIC    |\n  |-----+---------------------------------------------------------------------|\n  |   0 | -277.888                     2.30086   6.50903   6.53201   6.56611  |\n  |   1 | -254.725  46.328    4  0.000 1.47354   6.06336   6.13228    6.2346* |\n  |   2 | -248.082  13.284    4  0.010   1.386   6.00192   6.11677*   6.2873  |\n  |   3 | -244.123  7.9179    4  0.095 1.38796   6.00287   6.16367   6.40241  |\n  |   4 | -239.354  9.5395*   4  0.049 1.36445*  5.98497*  6.19171   6.49867  |\n  +---------------------------------------------------------------------------+\n   * optimal lag\n   Endogenous: y z\n    Exogenous: _cons\n",
+    "output_files": {},
+    "completed": true
+  }
+}

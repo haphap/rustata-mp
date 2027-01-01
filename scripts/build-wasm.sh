@@ -55,9 +55,19 @@ MANIFEST="$REPO_ROOT/crates/rustata-wasm/Cargo.toml"
 WASM_TARGET_DIR="$REPO_ROOT/crates/rustata-wasm/target"
 RAW_WASM="$WASM_TARGET_DIR/wasm32-unknown-unknown/release/rustata_wasm.wasm"
 
+# A browser compiles each function twice: at the first call in a hurry, and later, in the background, for
+# speed. Until the second form of the *whole* function is ready, the loops in it run slowly, and a loop
+# that is running cannot change over. So functions must stay small: with the usual limits for inlining
+# the function that runs commands grew to 400 KB, and the first `regress` took twice as long. These
+# options keep the loops in functions of their own (the usual limits are 250 and 325) and do not repeat
+# their bodies. They change the time and the size, never a result.
+SMALL_FUNCTIONS='-C llvm-args=-inline-threshold=50 -C llvm-args=-inlinehint-threshold=100'
+SMALL_FUNCTIONS+=' -C llvm-args=-unroll-threshold=100 -C llvm-args=-unroll-runtime=false'
+SMALL_FUNCTIONS+=' -C llvm-args=-unroll-allow-partial=false'
+
 echo "build-wasm: compiling crates/rustata-wasm (wasm32-unknown-unknown +simd128, release)..."
 CARGO_TARGET_DIR="$WASM_TARGET_DIR" \
-RUSTFLAGS='--cfg getrandom_backend="wasm_js" -C target-feature=+simd128' \
+RUSTFLAGS='--cfg getrandom_backend="wasm_js" -C target-feature=+simd128 '"$SMALL_FUNCTIONS" \
   cargo build \
     --manifest-path "$MANIFEST" \
     --target wasm32-unknown-unknown \
@@ -80,8 +90,11 @@ PRE_OPT_BYTES="$(wc -c < "$BG_WASM" | tr -d ' ')"
 if [[ "$SKIP_OPT" -eq 0 ]]; then
   echo "build-wasm: running wasm-opt -O3 --enable-simd..."
   TMP_OPT="$BG_WASM.opt.wasm"
+  # Without the limit, wasm-opt folds every function with a single caller into that caller, however large
+  # both are, and undoes SMALL_FUNCTIONS.
   wasm-opt \
     -O3 \
+    --one-caller-inline-max-function-size=300 \
     --enable-simd \
     --enable-bulk-memory \
     --enable-nontrapping-float-to-int \

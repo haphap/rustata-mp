@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "case_id": "multivariate_tables_alpha_signs",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {
+      "r(Alpha)": {
+        "rows": 1,
+        "cols": 5,
+        "row_stripes": [
+          [
+            "",
+            "r1"
+          ]
+        ],
+        "col_stripes": [
+          [
+            "",
+            "s4x1"
+          ],
+          [
+            "",
+            "s4x2"
+          ],
+          [
+            "",
+            "s4x3"
+          ],
+          [
+            "",
+            "s4x4"
+          ],
+          [
+            "",
+            "s4x5"
+          ]
+        ],
+        "values": [
+          {
+            "kind": "finite",
+            "value": 0.24356152094611425
+          },
+          {
+            "kind": "finite",
+            "value": 0.1449040720546203
+          },
+          {
+            "kind": "finite",
+            "value": 0.13013005238074574
+          },
+          {
+            "kind": "finite",
+            "value": 0.127205356974017
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          }
+        ]
+      }
+    },
+    "sample": null,
+    "dataset": null,
+    "stdout": "459\n\nTest scale = mean(unstandardized items)\nReversed items:  s1x1 s1x4\n\nAverage interitem covariance:     .0838791\nNumber of items in the scale:            5\nScale reliability coefficient:      0.3158\n\nTest scale = mean(unstandardized items)\n\nAverage interitem covariance:     .0216537\nNumber of items in the scale:            5\nScale reliability coefficient:      0.1003\n\nTest scale = mean(standardized items)\nReversed items:  s3x3 s3x4\n\nAverage interitem correlation:      0.0544\nNumber of items in the scale:            5\nScale reliability coefficient:      0.2234\n\nTest scale = mean(unstandardized items)\n\n                                                            Average\n                             Item-test     Item-rest       interitem\nItem         |  Obs  Sign   correlation   correlation     covariance      alpha\n-------------+-----------------------------------------------------------------\ns4x1         |   38    -       0.3431       -0.0579        .0892582      0.2436\ns4x2         |   39    +       0.4989        0.0393        .0447356      0.1449\ns4x3         |   36    +       0.5236        0.0738        .0403819      0.1301\ns4x4         |   36    +       0.4817        0.0614        .0395082      0.1272\ns4x5         |   37    -       0.5818        0.1965       -.0123179           .\n-------------+-----------------------------------------------------------------\nTest scale   |                                              .040097      0.1541\n-------------------------------------------------------------------------------\n",
+    "output_files": {},
+    "completed": true
+  }
+}

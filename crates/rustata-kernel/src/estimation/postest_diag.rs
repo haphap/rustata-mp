@@ -14,7 +14,7 @@ use crate::dataset::ts_ops::{materialize_ts_columns, parse_ts_varname, with_ts_c
 use crate::dataset::{
     ColumnData, PackedCol, StataDataset, StataNum, StataStorageType, StataValue, StataVariable,
 };
-use crate::estimation::factor::{UnseenLevelPolicy, eval_factor_expr, factor_expr_var_refs};
+use crate::estimation::factor::{eval_factor_expr, factor_expr_var_refs};
 use crate::estimation::ml_common::abbrev;
 use crate::estimation::predict::add_prediction_variable;
 use crate::estimation::result::PredictionLink;
@@ -301,6 +301,7 @@ fn exec_lroc_active(
         }
 
         let mut pairs: Vec<(f64, bool, f64)> = Vec::new();
+        let mut design_rows = model.design.rows(session.dataset());
         for (row, &in_esample) in live_esample.iter().enumerate().take(n_obs) {
             if !if_in_mask.get(row).copied().unwrap_or(false) {
                 continue;
@@ -332,11 +333,7 @@ fn exec_lroc_active(
                 }
                 None => 0.0,
             };
-            let Some(xrow) =
-                model
-                    .design
-                    .evaluate_row(session.dataset(), row, UnseenLevelPolicy::Zero)?
-            else {
+            let Some(xrow) = design_rows.get(row)? else {
                 continue;
             };
             let mut eta = off;

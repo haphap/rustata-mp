@@ -92,11 +92,11 @@ pub(crate) fn gradients_at_steps<M: StepModel>(
         })
         .collect();
     // A thread is worth its start from some milliseconds of work on.
-    let threads = if model.weights().len() * dim * dim < 10_000_000 {
-        1
-    } else {
-        threads
-    };
+    let work = model
+        .weights()
+        .len()
+        .saturating_mul(dim.saturating_mul(dim));
+    let threads = if work < 1_000_000 { 1 } else { threads };
     let per_task = groups.len().div_ceil(threads).max(1);
     let tasks = groups.chunks_mut(per_task).map(|groups| StepTask {
         model,
@@ -214,10 +214,12 @@ fn dots_at_steps(
     let n = sums.len();
     for start in (0..n).step_by(ROWS) {
         let rows = ROWS.min(n - start);
-        // The last row stands for those that the last group lacks.
-        let row = |r: usize| start + r.min(rows - 1);
-        let x: [&[f64]; ROWS] = std::array::from_fn(|r| &x[row(r) * k..][..k]);
-        let mut acc: [[f64; POINTS]; ROWS] = std::array::from_fn(|r| [sums[row(r)]; POINTS]);
+        let (all, mut x, mut acc) = (x, [&x[..0]; ROWS], [[0.0; POINTS]; ROWS]);
+        for (r, (x, acc)) in x.iter_mut().zip(&mut acc).enumerate() {
+            // The last row stands for those that the last group lacks.
+            let row = start + r.min(rows - 1);
+            (*x, *acc) = (&all[row * k..][..k], [sums[row]; POINTS]);
+        }
         for (coefs, j) in coefs.iter().zip(moved.clone()) {
             for (acc, x) in acc.iter_mut().zip(&x) {
                 for (sum, b) in acc.iter_mut().zip(coefs) {

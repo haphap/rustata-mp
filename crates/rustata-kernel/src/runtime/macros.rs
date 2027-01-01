@@ -158,12 +158,10 @@ fn inline_increment(
     if post { current } else { next }
 }
 
-/// Output buffer that tracks the run of escape-capable backslashes at its end and the
-/// compound quotes `` `"..."' `` opened (unescaped) but not yet closed.
+/// Output buffer that tracks the run of escape-capable backslashes at its end.
 struct ExpandOut {
     text: String,
     trailing_escapes: usize,
-    open_compound_quotes: usize,
 }
 
 impl ExpandOut {
@@ -179,6 +177,22 @@ impl ExpandOut {
     fn push_str(&mut self, text: &str) {
         for ch in text.chars() {
             self.push(ch, true);
+        }
+    }
+
+    /// Add text without a backslash.
+    fn push_plain(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.text.push_str(text);
+            self.trailing_escapes = 0;
+        }
+    }
+
+    /// Add the contents of a macro that [`hold_no_reference`].
+    fn push_contents(&mut self, contents: &str) {
+        if !contents.is_empty() {
+            self.text.push_str(contents);
+            self.trailing_escapes = escapes_behind(contents);
         }
     }
 }
@@ -212,7 +226,7 @@ pub(crate) fn is_letter(c: char) -> bool {
 /// The length of the global macro name behind a `$`, 0 when none starts there: the first character
 /// is a letter or `_`, so `$1`, `$€` and `$–` are literal text.
 #[inline]
-fn global_name_len(text: &str) -> usize {
+pub(super) fn global_name_len(text: &str) -> usize {
     if text.starts_with(|c: char| c == '_' || is_letter(c)) {
         text.bytes().take_while(|b| is_macro_name_byte(*b)).count()
     } else {
@@ -282,24 +296,53 @@ pub(crate) fn is_global_macro_name(s: &str) -> bool {
     !s.is_empty() && global_name_len(s) == s.len()
 }
 
+/// Whether the `contents` of a macro hold no reference, so that they are copied as they are. Quotes
+/// in them mean nothing here.
 #[inline]
-pub(super) fn is_direct_safe_value(val: &str, open_compound_quotes: usize) -> bool {
-    if open_compound_quotes == 0 {
-        !contains_any(val, *b"`$\\")
-    } else {
-        !contains_any(val, *b"`$\\\"")
-    }
+pub(super) fn hold_no_reference(contents: &str) -> bool {
+    !contains_any(contents, *b"`$")
+}
+
+/// How many backslashes at the end of the `contents` of a macro may escape a `$` or backtick behind
+/// them: the first character of contents never does.
+pub(super) fn escapes_behind(contents: &str) -> usize {
+    let run = contents.bytes().rev().take_while(|b| *b == b'\\').count();
+    run.min(contents.len().saturating_sub(1))
+}
+
+/// The number of bytes before the first backtick, `$` or backslash of `text`.
+fn plain_len(text: &str) -> usize {
+    let is_special = |b: u8| u8::from(b == b'`') | u8::from(b == b'$') | u8::from(b == b'\\');
+    let (blocks, _) = text.as_bytes().as_chunks::<64>();
+    let is_plain = |block: &&[u8; 64]| block.iter().fold(0, |any, b| any | is_special(*b)) == 0;
+    let start = 64 * blocks.iter().take_while(is_plain).count();
+    let rest = text.as_bytes()[start..].iter();
+    start + rest.take_while(|b| is_special(**b) == 0).count()
 }
 
 /// Whether `text` holds one of the `wanted` bytes. A block is compared as a whole, which compiles
 /// to vector instructions: a macro can hold a list of thousands of names.
-fn contains_any<const N: usize>(text: &str, wanted: [u8; N]) -> bool {
-    let or_wanted = |found: bool, b: &u8| wanted.iter().fold(found, |found, w| found | (b == w));
-    let (blocks, rest) = text.as_bytes().as_chunks::<32>();
-    blocks
-        .iter()
-        .any(|block| block.iter().fold(false, or_wanted))
-        || rest.iter().fold(false, or_wanted)
+#[inline]
+pub(super) fn contains_any<const N: usize>(text: &str, wanted: [u8; N]) -> bool {
+    let is_wanted = |b: u8| wanted.iter().fold(0, |found, w| found | u8::from(b == *w));
+    let any = |bytes: &[u8]| bytes.iter().fold(0, |found, b| found | is_wanted(*b)) != 0;
+    let (blocks, rest) = text.as_bytes().as_chunks::<64>();
+    blocks.iter().any(|block| any(block)) || any(rest)
+}
+
+/// Whether the `"'` that ends a compound quote stands in `text`.
+pub(super) fn closes_compound_quote(text: &str) -> bool {
+    let Some(behind) = text.as_bytes().get(1..) else {
+        return false;
+    };
+    let any = |bytes: &[u8], behind: &[u8]| {
+        let pairs = bytes.iter().zip(behind);
+        let is_close = |(b, next): (&u8, &u8)| u8::from(*b == b'"') & u8::from(*next == b'\'');
+        pairs.fold(0, |found, pair| found | is_close(pair)) != 0
+    };
+    let (blocks, rest) = text.as_bytes()[..behind.len()].as_chunks::<64>();
+    let (blocks_behind, rest_behind) = behind.as_chunks::<64>();
+    blocks.iter().zip(blocks_behind).any(|(a, b)| any(a, b)) || any(rest, rest_behind)
 }
 
 fn expand_text(
@@ -311,7 +354,6 @@ fn expand_text(
     let mut out = ExpandOut {
         text: String::with_capacity(source.len()),
         trailing_escapes: 0,
-        open_compound_quotes: 0,
     };
     let bytes = source.as_bytes();
     let mut index = 0usize;
@@ -321,17 +363,12 @@ fn expand_text(
     // owned `input` buffer or shifting it with `replace_range`. Any nested reference or value
     // requiring rescanning seamlessly hands off the remaining suffix to `expand_text_rescan`.
     while index < bytes.len() {
-        // Bulk-copy any plain run containing none of `` ` ``, `$`, `\`, or `"`.
-        let run_start = index;
-        while index < bytes.len() && !matches!(bytes[index], b'`' | b'$' | b'\\' | b'"') {
-            index += 1;
-        }
-        if index > run_start {
-            out.text.push_str(&source[run_start..index]);
-            out.trailing_escapes = 0;
-            if index >= bytes.len() {
-                break;
-            }
+        // Bulk-copy any plain run containing none of `` ` ``, `$` or `\`.
+        let run = plain_len(&source[index..]);
+        out.push_plain(&source[index..index + run]);
+        index += run;
+        if index >= bytes.len() {
+            break;
         }
 
         let b = bytes[index];
@@ -339,20 +376,6 @@ fn expand_text(
             out.text.push('\\');
             out.trailing_escapes += 1;
             index += 1;
-            continue;
-        }
-
-        if b == b'"' {
-            if out.open_compound_quotes > 0 && bytes.get(index + 1) == Some(&b'\'') {
-                out.text.push_str("\"'");
-                out.trailing_escapes = 0;
-                out.open_compound_quotes -= 1;
-                index += 2;
-            } else {
-                out.text.push('"');
-                out.trailing_escapes = 0;
-                index += 1;
-            }
             continue;
         }
 
@@ -372,7 +395,6 @@ fn expand_text(
             if bytes.get(index + 1) == Some(&b'"') {
                 out.text.push_str("`\"");
                 out.trailing_escapes = 0;
-                out.open_compound_quotes += 1;
                 index += 2;
                 continue;
             }
@@ -397,7 +419,7 @@ fn expand_text(
             let trimmed = reference_text(raw_inner);
             if is_plain_macro_name(trimmed) {
                 let val = overlay.get_local(session, trimmed);
-                if is_direct_safe_value(val, out.open_compound_quotes) {
+                if hold_no_reference(val) {
                     if *budget == 0 {
                         return Err(SessionError::MacroError {
                             message: "macro expansion depth exceeded".to_string(),
@@ -405,10 +427,7 @@ fn expand_text(
                         });
                     }
                     *budget -= 1;
-                    if !val.is_empty() {
-                        out.text.push_str(val);
-                        out.trailing_escapes = 0;
-                    }
+                    out.push_contents(val);
                     index = after;
                     continue;
                 }
@@ -424,7 +443,7 @@ fn expand_text(
                 continue;
             }
             let value = local_reference_value(session, trimmed, overlay)?;
-            if is_direct_safe_value(&value, out.open_compound_quotes) {
+            if hold_no_reference(&value) {
                 if *budget == 0 {
                     return Err(SessionError::MacroError {
                         message: "macro expansion depth exceeded".to_string(),
@@ -432,10 +451,7 @@ fn expand_text(
                     });
                 }
                 *budget -= 1;
-                if !value.is_empty() {
-                    out.text.push_str(&value);
-                    out.trailing_escapes = 0;
-                }
+                out.push_contents(&value);
                 index = after;
                 continue;
             }
@@ -464,7 +480,7 @@ fn expand_text(
         let name_len = global_name_len(remainder);
         if name_len > 0 {
             let val = overlay.expand_global(session, &remainder[..name_len]);
-            if is_direct_safe_value(val.as_ref(), out.open_compound_quotes) {
+            if hold_no_reference(&val) {
                 if *budget == 0 {
                     return Err(SessionError::MacroError {
                         message: "macro expansion depth exceeded".to_string(),
@@ -472,10 +488,7 @@ fn expand_text(
                     });
                 }
                 *budget -= 1;
-                if !val.is_empty() {
-                    out.text.push_str(val.as_ref());
-                    out.trailing_escapes = 0;
-                }
+                out.push_contents(&val);
                 index = index + 1 + name_len;
                 continue;
             }
@@ -510,7 +523,12 @@ fn expand_text_rescan_owned(
     let mut index = 0usize;
 
     while index < input.len() {
-        let ch = input[index..].chars().next().expect("valid char boundary");
+        let run = plain_len(&input[index..]);
+        out.push_plain(&input[index..index + run]);
+        index += run;
+        let Some(ch) = input[index..].chars().next() else {
+            break;
+        };
 
         if ch == '`' || ch == '$' {
             match out.trailing_escapes {
@@ -534,7 +552,6 @@ fn expand_text_rescan_owned(
             if input.as_bytes().get(index + 1) == Some(&b'"') {
                 out.push('`', true);
                 out.push('"', true);
-                out.open_compound_quotes += 1;
                 index += 2;
                 continue;
             }
@@ -631,14 +648,6 @@ fn expand_text_rescan_owned(
                 contents_start = substitute_contents(&mut input, index, after, &value, budget)?;
                 continue;
             }
-        }
-
-        if ch == '"' && out.open_compound_quotes > 0 && input[index + 1..].starts_with('\'') {
-            out.push('"', true);
-            out.push('\'', true);
-            out.open_compound_quotes -= 1;
-            index += 2;
-            continue;
         }
 
         out.push(ch, contents_start != Some(index));
@@ -1097,7 +1106,12 @@ pub fn exec_temp_command(
         return Ok(());
     }
     for name in &names {
-        if !is_valid_stata_name(name) || name.len() > 31 {
+        // Black-box Stata 19.5: these are names of local macros, which may start with a digit.
+        let starts_with_digit = |name: &str| {
+            let rest = name.trim_start_matches(|c: char| c.is_ascii_digit());
+            rest.len() < name.len() && (rest.is_empty() || is_valid_stata_name(rest))
+        };
+        if !(is_valid_stata_name(name) || starts_with_digit(name)) || name.len() > 31 {
             return Err(SessionError::syntax(format!("{name} invalid name")));
         }
     }
@@ -1141,7 +1155,7 @@ pub fn eval_extended_function_ro(
 
 /// The function that `spec` names, and its arguments. Black-box Stata 19.5: the name ends at any
 /// other character (`di"text"`, `type(price)`, `log,x`).
-fn split_function_name(spec: &str) -> (&str, &str) {
+pub(super) fn split_function_name(spec: &str) -> (&str, &str) {
     let spec = spec.trim();
     let end = spec
         .find(|c: char| c.is_ascii() && !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
@@ -2399,16 +2413,79 @@ mod tests {
         }
     }
 
-    /// The blocks of 32 bytes and the rest behind them.
+    /// The blocks of 64 bytes and the rest behind them.
     #[test]
     fn a_wanted_byte_is_found_at_every_place() {
-        for len in [0, 1, 31, 32, 33, 64, 70] {
+        for len in [0, 1, 31, 63, 64, 65, 128, 134] {
             let text = "é".repeat(len / 2) + &"x".repeat(len % 2);
             assert!(!contains_any(&text, *b"`$"));
             for at in (0..=len).filter(|&at| text.is_char_boundary(at)) {
                 let (before, after) = text.split_at(at);
                 assert!(contains_any(&format!("{before}${after}"), *b"`$"));
+                assert!(closes_compound_quote(&format!("{before}\"'{after}")));
+                assert!(!closes_compound_quote(&format!("{before}'\"{after}")));
+                assert_eq!(plain_len(&format!("{before}\\{after}`")), at);
             }
+        }
+    }
+
+    /// Quotes in the contents of a macro mean nothing here, and a backslash at their end escapes what
+    /// comes next, but for one that is all there is.
+    #[test]
+    fn contents_are_copied_up_to_a_backslash_at_the_end() {
+        let mut session = StataSession::new(".");
+        session.set_local_macro("y", "Y");
+        session.set_global_macro("g", "G");
+        for x in [
+            "",
+            "a b",
+            "\"",
+            "\"\"",
+            "\"'",
+            "'\"",
+            "say \"hi\"' é",
+            r"\a \\ b",
+            r"\theta & 1.0 \\ \hline of a long line of a table",
+        ] {
+            session.set_local_macro("x", x);
+            for line in [
+                "@",
+                "a@b",
+                "\"@\"",
+                "@@",
+                "@Y",
+                "@ \\\\ @",
+                "`\"@\"'",
+                "`\"@",
+                "`\"`\"@\"' \"@\"\"'",
+                "'@'",
+                "@G",
+            ] {
+                let typed = line
+                    .replace('@', "`x'")
+                    .replace('Y', "`y'")
+                    .replace('G', "$g");
+                let expanded = line.replace('@', x);
+                assert_eq!(
+                    expand_line(&session, &typed).unwrap(),
+                    expanded,
+                    "{typed} {x}"
+                );
+            }
+        }
+        // In front of `` `y' ``, `$g`, a compound quote, and a space.
+        for (x, expected) in [
+            (r"a\", ["a`y'", "a$g", "a`\"b\"'", r"a\ Y"]),
+            (r"a\\", [r"a\Y", r"a\G", "a\\`\"b\"'", r"a\\ Y"]),
+            (r"\", [r"\Y", r"\G", "\\`\"b\"'", r"\ Y"]),
+            (r"\\", [r"\`y'", r"\$g", "\\`\"b\"'", r"\\ Y"]),
+            (r"\\\", [r"\\Y", r"\\G", "\\\\`\"b\"'", r"\\\ Y"]),
+            ("é\\", ["é`y'", "é$g", "é`\"b\"'", "é\\ Y"]),
+        ] {
+            session.set_local_macro("x", x);
+            let typed = ["`x'`y'", "`x'$g", "`x'`\"b\"'", "`x' `y'"];
+            let expanded = typed.map(|line| expand_line(&session, line).unwrap());
+            assert_eq!(expanded, expected, "{x}");
         }
     }
 

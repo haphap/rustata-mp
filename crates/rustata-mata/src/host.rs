@@ -381,6 +381,11 @@ pub trait MataHost {
         self.write_output(text);
     }
 
+    /// The columns of a line for the value of an expression statement, or `None` while output is off.
+    fn display_line_size(&mut self) -> MataResult<Option<usize>> {
+        Ok(Some(80))
+    }
+
     /// Append error messages. Defaults to [`write_output`](Self::write_output).
     fn write_error(&mut self, text: &str) {
         self.write_output(text);
@@ -674,6 +679,10 @@ pub trait MataHost {
     fn fs_uses_virtual(&self) -> bool {
         false
     }
+
+    /// A host that keeps text back for files of its own writes it now. It came before what is about to
+    /// happen in a file that Mata can write to, which counts from the end of the file, or reads it.
+    fn write_waiting_text(&self) {}
 
     /// True if `path` exists as a regular file in the host's filesystem.
     fn fs_is_file(&self, path: &Path) -> bool {

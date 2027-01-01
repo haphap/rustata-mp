@@ -10,6 +10,8 @@
 //! all of them, and so are the sums that no coefficient enters: each is made once ([`Columns`]).
 //! What is left of a margin does not depend on the others, so they run at the same time.
 
+pub(super) mod equations;
+
 use std::collections::HashMap;
 
 use super::{DerivKind, DesignPlan, LogCheck, ObsTable, PlanProduct, PlanTerm, Response, dot};
@@ -24,7 +26,7 @@ const SMALLEST_TABLE: usize = 4096;
 /// Rows from which blocks of rows are faster even if every column is a group of its own.
 const MANY_ROWS: usize = 2048;
 /// Rows that are evaluated together.
-const BLOCK: usize = 128;
+pub(super) const BLOCK: usize = 128;
 /// Rows times passes over them from which other threads help.
 const SHARED_WORK: usize = 200_000;
 /// Known sums that are kept for the margins to come.
@@ -135,7 +137,7 @@ struct Group {
 /// of the products `plus` without that of the products `minus`. No coefficient is involved, so
 /// margins with equal columns share the sums.
 #[derive(PartialEq, Eq, Hash)]
-struct Columns {
+pub(super) struct Columns {
     /// As in [`Margin`].
     group: usize,
     factors: Vec<(usize, usize)>,
@@ -189,7 +191,15 @@ impl Bits {
 }
 
 impl Offsets<'_> {
-    fn of(self, row: usize) -> f64 {
+    pub(super) fn is_same(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Same(a), Self::Same(b)) => a.to_bits() == b.to_bits(),
+            (Self::ByRow(a), Self::ByRow(b)) => std::ptr::eq(a, b),
+            _ => false,
+        }
+    }
+
+    pub(super) fn of(self, row: usize) -> f64 {
         match self {
             Self::Same(offset) => offset,
             Self::ByRow(offsets) => offsets[row],
@@ -475,18 +485,20 @@ impl<'a> ShortRows<'a> {
         if n_rows.saturating_mul(b.len()) < SMALLEST_TABLE || !is_short(fewest_groups(plan)) {
             return None;
         }
-        let rows = Self::grouped(sample, (plan, base), b, quantity)?;
+        let rows = Self::grouped(sample, (plan, base), b, quantity, &[])?;
         let rows = is_short(rows.groups.len()).then_some(rows);
         #[cfg(test)]
         let rows = tests::use_or_leave(rows);
         rows
     }
 
+    /// No group goes on beyond the columns `ends`.
     fn grouped(
         sample: &mut Sample,
         (plan, base): (&DesignPlan, Option<&DesignPlan>),
         b: &'a [f64],
         quantity: Quantity,
+        ends: &[usize],
     ) -> Option<Self> {
         let is_plain = plan.raw.len() == b.len() && plan.minus.is_none();
         let has_x = !matches!(plan.x_term, PlanTerm::Level { .. });
@@ -544,7 +556,8 @@ impl<'a> ShortRows<'a> {
                     && !at.is_empty()
                     && group.places[place(group)] == u32::MAX
             };
-            if !groups.last().is_some_and(is_next) {
+            let last = groups.last().filter(|_| !ends.contains(&index));
+            if !last.is_some_and(is_next) {
                 let mut n_places: usize = 1;
                 let mut factors = Vec::new();
                 for (slot, _) in &at {
@@ -713,8 +726,9 @@ impl LastPoint {
 }
 
 impl Columns {
-    /// The columns of `group`: its `first` or its `second` values, or their difference.
-    fn of(margin: &Margin, group: &Group, part: Part) -> Self {
+    /// The columns `group` of a margin of the `over()` group `of`: their `first` or their `second`
+    /// values, or their difference.
+    fn of(of: usize, group: &Group, part: Part) -> Self {
         let first = || vec![(group.first.clone(), group.first_values.clone())];
         let (plus, minus) = match part {
             Part::First => (first(), Vec::new()),
@@ -722,7 +736,7 @@ impl Columns {
             Part::Change => (first(), group.second.clone()),
         };
         Self {
-            group: margin.group,
+            group: of,
             factors: group.factors.clone(),
             places: group.places.clone(),
             n_columns: group.index.len(),
@@ -732,9 +746,9 @@ impl Columns {
     }
 
     /// A constant column of ones, whose sum is that of the weights.
-    fn ones(margin: &Margin) -> Self {
+    fn ones(of: usize) -> Self {
         Self {
-            group: margin.group,
+            group: of,
             factors: Vec::new(),
             places: vec![0],
             n_columns: 2,
@@ -779,31 +793,54 @@ impl Columns {
     }
 }
 
+/// What [`add_up`] adds up: a margin, or several of them that share their rows.
+pub(super) trait Summand<'a>: Send {
+    /// The rows, and their `over()` group.
+    fn rows(&self) -> (usize, &'a [usize]);
+    /// Everything that has to be known for [`Self::take_known`]; empty if nothing is to be done.
+    fn all_columns(&self) -> Vec<Columns>;
+    /// Rows times passes over them.
+    fn work(&self) -> usize {
+        self.rows().1.len()
+    }
+    /// The sums over the rows that the prediction enters.
+    fn add_up_rows(&mut self, sample: &Sample);
+    /// Fill in the sums that do not depend on the coefficients.
+    fn take_known(&mut self, known: &HashMap<Columns, Vec<f64>>);
+}
+
 /// Add up the `margins` that have [`ShortRows`], on several of the `threads` if that pays.
-pub(super) fn add_up<'a>(threads: usize, sample: &mut Sample, margins: Vec<&mut Margin<'a>>) {
+pub(super) fn add_up<'a>(
+    threads: usize,
+    sample: &mut Sample,
+    mut margins: Vec<&mut dyn Summand<'a>>,
+) {
     let mut known = std::mem::take(&mut sample.known);
     if sample.n_known > MOST_KNOWN {
         known.clear();
         sample.n_known = 0;
     }
     let mut fresh: HashMap<Columns, (&'a [usize], Vec<f64>)> = HashMap::new();
-    for margin in margins.iter() {
-        for columns in margin.all_columns() {
+    margins.retain(|margin| {
+        let all = margin.all_columns();
+        let is_short = !all.is_empty();
+        for columns in all {
             if !known.contains_key(&columns) {
-                fresh.entry(columns).or_insert((margin.rows, Vec::new()));
+                fresh
+                    .entry(columns)
+                    .or_insert((margin.rows().1, Vec::new()));
             }
         }
-    }
+        is_short
+    });
     let mut tasks: Vec<Task> = Vec::new();
     for (columns, (rows, sums)) in &mut fresh {
         tasks.push(Task::Columns(columns, rows, sums));
     }
-    let mut margins = margins;
-    margins.retain(|margin| margin.short.is_some());
-    tasks.extend(margins.iter_mut().map(|margin| Task::Margin(margin)));
+    tasks.extend(margins.iter_mut().map(|margin| Task::Margin(&mut **margin)));
     let work = |task: &Task| match task {
         Task::Columns(_, rows, _) => rows.len(),
-        Task::Margin(margin) => margin.rows.len(),
+        Task::Margin(margin) => margin.work(),
     };
     let is_much = tasks.iter().map(work).sum::<usize>() >= SHARED_WORK;
     let of_rows = &*sample;
@@ -837,7 +874,27 @@ enum Part {
 /// What one thread does at a time.
 enum Task<'t, 'a> {
     Columns(&'t Columns, &'t [usize], &'t mut Vec<f64>),
-    Margin(&'t mut Margin<'a>),
+    Margin(&'t mut dyn Summand<'a>),
+}
+
+/// The sums `known` of the columns of a design go to their places in `out`.
+fn place_known(
+    known: &HashMap<Columns, Vec<f64>>,
+    (group, short, part): (usize, &ShortRows, Part),
+    out: &mut [f64],
+) {
+    for of_design in &short.groups {
+        let columns = Columns::of(group, of_design, part);
+        if columns.is_zero() {
+            continue;
+        }
+        // The last element is for the rows in which the group has no column.
+        for (index, sum) in of_design.index.iter().zip(&known[&columns]) {
+            if let Some(out) = out.get_mut(*index) {
+                *out = *sum;
+            }
+        }
+    }
 }
 
 impl Margin<'_> {
@@ -855,44 +912,38 @@ impl Margin<'_> {
             short.is_linear(self.response).then_some(of_linear),
         ]
     }
+}
 
-    /// Everything that has to be known for [`Self::take_known`].
+impl<'a> Summand<'a> for Margin<'a> {
+    fn rows(&self) -> (usize, &'a [usize]) {
+        (self.group, self.rows)
+    }
+
     fn all_columns(&self) -> Vec<Columns> {
         let Some(short) = &self.short else {
             return Vec::new();
         };
-        let mut all = vec![Columns::ones(self)];
+        let mut all = vec![Columns::ones(self.group)];
         for part in self.parts(short).into_iter().flatten() {
-            all.extend(short.groups.iter().map(|g| Columns::of(self, g, part)));
+            let groups = short.groups.iter();
+            all.extend(groups.map(|g| Columns::of(self.group, g, part)));
         }
         all.retain(|columns| !columns.is_zero());
         all
     }
 
-    /// Fill in the sums that do not depend on the coefficients.
     fn take_known(&mut self, known: &HashMap<Columns, Vec<f64>>) {
         let (Some(short), Some(mut sums)) = (&self.short, self.sums.take()) else {
             return;
         };
         // An infinite slope of a line has made all of them NaN.
         let takes_jsum = short.is_linear(self.response) && !sums.jsum.iter().any(|v| v.is_nan());
-        sums.wsum = known[&Columns::ones(self)][0];
-        let width = short.b.len();
+        sums.wsum = known[&Columns::ones(self.group)][0];
         let out = [&mut sums.z1, &mut sums.z0, &mut sums.jsum];
         let [z1, z0, jsum] = self.parts(short);
         for (part, out) in [z1, z0, jsum.filter(|_| takes_jsum)].into_iter().zip(out) {
-            let Some(part) = part else { continue };
-            for group in &short.groups {
-                let columns = Columns::of(self, group, part);
-                if columns.is_zero() {
-                    continue;
-                }
-                // The last element is for the rows in which the group has no column.
-                for (index, sum) in group.index.iter().zip(&known[&columns]) {
-                    if *index < width {
-                        out[*index] = *sum;
-                    }
-                }
+            if let Some(part) = part {
+                place_known(known, (self.group, short, part), out);
             }
         }
         for (sum, is_omitted) in sums.jsum.iter_mut().zip(&short.is_omitted) {
@@ -903,7 +954,6 @@ impl Margin<'_> {
         self.sums = Some(sums);
     }
 
-    /// The sums over the rows that the prediction enters.
     fn add_up_rows(&mut self, sample: &Sample) {
         let Some(short) = &self.short else { return };
         let (plan, response, offsets) = (&mut self.plan, self.response, self.offsets);
@@ -1100,6 +1150,12 @@ impl Group {
         for ((of_product, _), constant) in self.second.iter_mut().zip(constants) {
             of_product.push(Bits::of(*constant));
         }
+    }
+
+    /// The values of a constant column.
+    fn constants(&self) -> impl Iterator<Item = Bits> {
+        let second = self.second.iter().map(|(constants, _)| constants[0]);
+        std::iter::once(self.first[0]).chain(second)
     }
 
     fn is_constant(&self) -> bool {
@@ -1370,7 +1426,7 @@ mod tests {
             let base = matches!(quantity, Quantity::Contrast { .. });
             let mut sample = Sample::new(&table, &weights);
             let plans = (&plan1, base.then_some(&plan0));
-            let Some(short) = ShortRows::grouped(&mut sample, plans, &b, quantity) else {
+            let Some(short) = ShortRows::grouped(&mut sample, plans, &b, quantity, &[]) else {
                 continue;
             };
             let response = rng.pick(&[
@@ -1396,14 +1452,16 @@ mod tests {
             // Beside another margin, whose sums it may share, or after it.
             let other_plan = plan(&other, None);
             let of_other = (&other_plan, None);
-            let second = ShortRows::grouped(&mut sample, of_other, &b, Quantity::Prediction);
+            let second = ShortRows::grouped(&mut sample, of_other, &b, Quantity::Prediction, &[]);
             let mut second = second.map(|short| margin(plan(&other, None), None, short));
             let mut first = margin(plan1, base.then(|| plan(&other, None)), short);
             if rng.below(2) == 0 {
-                add_up(1, &mut sample, second.iter_mut().collect());
+                add_up(1, &mut sample, second.iter_mut().map(|m| m as _).collect());
                 second = None;
             }
-            let both = std::iter::once(&mut first).chain(&mut second);
+            let both = std::iter::once(&mut first)
+                .chain(&mut second)
+                .map(|m| m as _);
             add_up(rng.pick(&[1, 4]), &mut sample, both.collect());
             let (sums, check) = (first.sums.expect("the sums"), first.log_check);
             let recorded = first.recorded.expect("the values");
@@ -1485,8 +1543,8 @@ mod tests {
 
     thread_local! {
         /// Whether all is left to the loop in `exec_margins_inner`, and the margins that were not.
-        static LEAVES_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        static USED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static LEAVES_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static USED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     pub(super) fn use_or_leave(rows: Option<ShortRows<'_>>) -> Option<ShortRows<'_>> {
@@ -1496,7 +1554,11 @@ mod tests {
     }
 
     /// Everything that `command` leaves in `r()`, after the loop over all columns or before it.
-    fn results(session: &mut crate::session::StataSession, command: &str, leaves: bool) -> String {
+    pub(super) fn results(
+        session: &mut crate::session::StataSession,
+        command: &str,
+        leaves: bool,
+    ) -> String {
         LEAVES_ALL.set(leaves);
         let outcome = session.run_script(command).map(|_| "done");
         LEAVES_ALL.set(false);
@@ -1504,7 +1566,7 @@ mod tests {
     }
 
     /// A session with `n` rows for all kinds of models.
-    fn session_of(n: usize) -> crate::session::StataSession {
+    pub(super) fn session_of(n: usize) -> crate::session::StataSession {
         let data = "
 gen int id = ceil(_n / 10)
 gen byte t = 1 + mod(_n - 1, 10)

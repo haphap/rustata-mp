@@ -252,6 +252,57 @@ matrix roweq R2 = same
     run(&case);
 }
 
+/// Rows of very different sizes: the small values and the small cells of the vectors are right, too.
+/// With more rows Stata has fewer digits of them: 1e-10 of a value is wrong for 8 rows and 1e-2 for
+/// 16, against a computation with 60 digits. With a low rank the other values are zero. In the last
+/// matrix a large row still moves the two small values by 3 %.
+#[test]
+fn matrix_symeigen_of_uneven_rows_matches_stata() {
+    let script = r#"
+clear
+foreach n in 3 5 {
+    matrix A = J(`n', `n', 0)
+    forvalues i = 1/`n' {
+        forvalues j = 1/`n' {
+            matrix A[`i', `j'] = 10^(-(`i' + `j') / 2) * (1 / (1 + abs(`i' - `j')) + (`i' == `j'))
+        }
+    }
+    matrix symeigen X`n' v = A
+    matrix V`n' = v
+    matrix S`n' = X`n'
+    forvalues j = 1/`n' {
+        matrix V`n'[1, `j'] = v[1, `j'] * 10^`j'
+        forvalues i = 1/`n' {
+            matrix S`n'[`i', `j'] = X`n'[`i', `j'] * 10^(abs(`i' - `j') / 2)
+        }
+    }
+}
+matrix L = J(12, 3, 0)
+forvalues i = 1/12 {
+    forvalues j = 1/3 {
+        matrix L[`i', `j'] = mod(7 * `i' * `j' + `i', 11) - 4
+    }
+}
+matrix L = L * L'
+matrix symeigen XL vL = L
+matrix VL = vL[1, 1..3]
+matrix SL = XL[1..., 1..3]
+scalar rest = 0
+forvalues j = 4/12 {
+    scalar rest = max(rest, abs(vL[1, `j']) / vL[1, 1])
+}
+scalar rest_is_zero = rest < 1e-14
+matrix F = (0, 1, 2e153 \ 1, 0, 0 \ 2e153, 0, 6e307)
+matrix symeigen XF vF = F
+matrix VF = vF[1, 2..3]
+"#;
+    let case = DiffCase::new("matrix_symeigen_uneven_rows", script)
+        .require_scalars(scalars(&["rest_is_zero"]))
+        .require_matrices(["V3", "S3", "V5", "S5", "VL", "SL", "VF"])
+        .tolerances(1e-12, 1e-12);
+    run(&case);
+}
+
 const EST_PREAMBLE: &str = r#"
 clear
 set obs 30

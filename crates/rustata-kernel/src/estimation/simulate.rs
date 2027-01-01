@@ -24,8 +24,6 @@ use crate::session::{
     PathAccess, ReturnStore, SessionError, StataMissing, StataScalar, StataSession,
 };
 
-pub(super) type Run<'a> = dyn FnMut(&mut StataSession, &str) -> Result<(), SessionError> + 'a;
-
 /// Runs a command in any copy of the session, on any thread.
 pub(super) type Repeat<'a> =
     dyn Fn(&mut StataSession, &str) -> Result<(), SessionError> + Sync + 'a;
@@ -567,20 +565,20 @@ pub fn exec_simulate(
     const NONE: StataNum = StataNum::Missing(StataMissing::Dot);
     let mut marks = String::from(".");
     let first_run = first_run.filter(|_| !options.noisily);
-    let calls = repeat(session, first_run, reps - 1, None, |session| {
-        match call(session) {
-            Err(error) if error.is_interrupted() => Err(error),
-            Err(_) => {
-                session.r_returns_mut().clear();
-                Ok((false, vec![NONE; stats.len()]))
-            }
-            Ok(()) => {
-                let values = values(session, &stats).into_iter();
-                let values = values.map(|value| value.unwrap_or(NONE)).collect();
-                Ok((true, values))
-            }
+    let again = |session: &mut StataSession, _| match call(session) {
+        Err(error) if error.is_interrupted() => Err(error),
+        Err(_) => {
+            session.r_returns_mut().clear();
+            Ok((false, vec![NONE; stats.len()]))
         }
-    })?;
+        Ok(()) => {
+            let values = values(session, &stats).into_iter();
+            let values = values.map(|value| value.unwrap_or(NONE)).collect();
+            Ok((true, values))
+        }
+    };
+    let mut calls = Vec::with_capacity(reps - 1);
+    repeat(session, first_run, reps - 1, None, again, &mut calls)?;
     for (i, (good, values)) in (2..).zip(calls) {
         rows.push(values);
         match i % 10 {

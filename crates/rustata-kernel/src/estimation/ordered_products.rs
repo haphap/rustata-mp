@@ -7,6 +7,7 @@
 
 use std::ops::Range;
 
+use faer::traits::pulp::{Arch, Simd, WithSimd};
 use rustata_mata::ordered_products::RowRange;
 pub(crate) use rustata_mata::ordered_products::{Cells, Table};
 
@@ -15,6 +16,8 @@ use crate::parallel::for_each_task;
 
 /// With fewer columns than this, the plain loop is as fast.
 pub(crate) const FEW_COLS: usize = 6;
+/// If the other matrix has as many as this, the loop over those should be the inner one.
+const MANY_COLS: usize = 12;
 
 /// `out[a * stride + c] += (f_r x_ra) y_rc` for `r` in `0..rows`, one after the other.
 #[derive(Clone, Copy)]
@@ -33,24 +36,23 @@ impl<F: Fn(usize) -> f64 + Copy + Send + Sync> Products<'_, F> {
             return;
         }
         if y_cols < FEW_COLS {
-            let cols = y_cols;
-            // One loop for each kind, so that the compiler knows the columns.
-            return match self.cells {
-                Cells::All => self.add_plainly(out, stride, |_| 0..cols),
-                Cells::Lower => self.add_plainly(out, stride, |a| 0..cols.min(a + 1)),
-                Cells::Upper => self.add_plainly(out, stride, |a| a.min(cols)..cols),
+            if x_cols >= MANY_COLS && self.rows >= 32 && self.cells == Cells::All {
+                return self.add_transpose(out, stride, threads);
+            }
+            // One loop for each number of columns, so that the compiler knows it.
+            let arch = Arch::new();
+            return match y_cols {
+                1 => arch.dispatch(FewColumns::<_, 1>(self, out, stride)),
+                2 => arch.dispatch(FewColumns::<_, 2>(self, out, stride)),
+                3 => arch.dispatch(FewColumns::<_, 3>(self, out, stride)),
+                4 => arch.dispatch(FewColumns::<_, 4>(self, out, stride)),
+                _ => arch.dispatch(FewColumns::<_, { FEW_COLS - 1 }>(self, out, stride)),
             };
         }
-        // About a millisecond of work, which is worth a second thread.
-        let few = self.rows * x_cols * y_cols < 5_000_000;
         let cost = |a| self.cells.columns(a, y_cols).len() + 1;
         let cost: Vec<usize> = (0..x_cols).map(cost).collect();
-        let ranges = balanced_ranges(&cost, if few { 1 } else { threads });
-        let f = |first: usize, out: &mut [f64]| {
-            out.iter_mut()
-                .zip(first..)
-                .for_each(|(out, r)| *out = (self.f)(r));
-        };
+        let ranges = balanced_ranges(&cost, self.parts(threads));
+        let f = self.factors();
         let mut left = out;
         let mut tasks = Vec::with_capacity(ranges.len());
         for a in ranges {
@@ -65,25 +67,95 @@ impl<F: Fn(usize) -> f64 + Copy + Send + Sync> Products<'_, F> {
                 a,
                 out,
                 stride,
+                is_turned: false,
             });
         }
         for_each_task(threads, tasks, RowRange::add);
     }
+
+    /// Into how many parts to split the work.
+    fn parts(&self, threads: usize) -> usize {
+        // About a millisecond of work, which is worth a second thread.
+        let few = self.rows * self.x.cols() * self.y.cols() < 5_000_000;
+        if few { 1 } else { threads }
+    }
+
+    fn factors(self) -> impl Fn(usize, &mut [f64]) + Sync {
+        move |first, out| {
+            out.iter_mut()
+                .zip(first..)
+                .for_each(|(out, r)| *out = (self.f)(r));
+        }
+    }
+
+    /// Adds up all cells as those of `y' diag(f) x`.
+    fn add_transpose(self, out: &mut [f64], stride: usize, threads: usize) {
+        let (x_cols, y_cols) = (self.x.cols(), self.y.cols());
+        let ranges = balanced_ranges(&vec![1; x_cols], self.parts(threads));
+        let start = |range: &Range<usize>| -> Vec<f64> {
+            let column = |c| range.clone().map(move |a| (a, c));
+            let cells = (0..y_cols).flat_map(column);
+            cells.map(|(a, c)| out[a * stride + c]).collect()
+        };
+        let mut sums: Vec<Vec<f64>> = ranges.iter().map(start).collect();
+        let f = self.factors();
+        let tasks = ranges.iter().zip(&mut sums).map(|(range, sums)| RowRange {
+            rows: self.rows,
+            x: self.y,
+            f: &f,
+            y: self.x.part(range.clone()),
+            cells: Cells::All,
+            a: 0..y_cols,
+            out: sums,
+            stride: range.len(),
+            is_turned: true,
+        });
+        for_each_task(threads, tasks.collect(), RowRange::add);
+        for (range, sums) in ranges.into_iter().zip(sums) {
+            for (c, sums) in sums.chunks_exact(range.len()).enumerate() {
+                for (a, sum) in range.clone().zip(sums) {
+                    out[a * stride + c] = *sum;
+                }
+            }
+        }
+    }
 }
 
-impl<F: Fn(usize) -> f64> Products<'_, F> {
+/// All rows of a product with `C` columns.
+struct FewColumns<'a, F, const C: usize>(Products<'a, F>, &'a mut [f64], usize);
+
+/// `WithSimd` only selects the instruction set that everything inlined here is compiled for.
+impl<F: Fn(usize) -> f64, const C: usize> WithSimd for FewColumns<'_, F, C> {
+    type Output = ();
+
     #[inline(always)]
-    fn add_plainly(self, out: &mut [f64], stride: usize, columns: impl Fn(usize) -> Range<usize>) {
-        let (x, y) = (self.x, self.y);
-        let (mut x_row, mut y_row) = (vec![0.0; x.cols()], [0.0; FEW_COLS]);
-        for r in 0..self.rows {
-            let (f, x, y) = ((self.f)(r), x.at(r, &mut x_row), y.at(r, &mut y_row));
-            for ((a, x), out) in x.iter().enumerate().zip(out.chunks_mut(stride)) {
+    fn with_simd<S: Simd>(self, _simd: S) {
+        let Self(
+            Products {
+                rows,
+                x,
+                f,
+                y,
+                cells,
+            },
+            out,
+            stride,
+        ) = self;
+        // Also the cells that nobody asks for, which only fill the vectors.
+        let row = |out: &[f64]| *out.first_chunk::<C>().expect("a cell for each column");
+        let mut sums: Vec<[f64; C]> = out.chunks(stride).take(x.cols()).map(row).collect();
+        let (mut x_row, mut y_row) = (vec![0.0; x.cols()], [0.0; C]);
+        for r in 0..rows {
+            let (f, x) = (f(r), x.at(r, &mut x_row));
+            let y: &[f64; C] = y.at(r, &mut y_row).first_chunk().expect("a whole row");
+            for (sums, x) in sums.iter_mut().zip(x) {
                 let fx = f * x;
-                let columns = columns(a);
-                let out = out[columns.clone()].iter_mut();
-                out.zip(&y[columns]).for_each(|(out, y)| *out += fx * y);
+                sums.iter_mut().zip(y).for_each(|(sum, y)| *sum += fx * y);
             }
+        }
+        for (a, (out, sums)) in out.chunks_mut(stride).zip(sums).enumerate() {
+            let columns = cells.columns(a, C);
+            out[columns.clone()].copy_from_slice(&sums[columns]);
         }
     }
 }
@@ -105,6 +177,9 @@ mod tests {
             (32, 7, 15),
             (70, 12, 90),
             (1500, 60, 61),
+            // Few columns on the right.
+            (70, 14, 1),
+            (12_000, 90, 5),
         ];
         for (rows, x_cols, y_cols) in shapes {
             let x: Vec<f64> = (0..rows * x_cols).map(value).collect();

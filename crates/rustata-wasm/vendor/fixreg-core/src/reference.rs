@@ -7,8 +7,9 @@
 
 use faer::Mat;
 
-use crate::absorber::{Absorber, FeCoefs, SolveInfo, SolveOpts, fe1_index};
+use crate::absorber::{Absorber, FeCoefs, Kind, Part, SolveInfo, SolveOpts, Split, fe1_index};
 use crate::api::Ctx;
+use crate::cg::Trail;
 use crate::error::RfError;
 use crate::par::Pool;
 use crate::session::Term;
@@ -196,6 +197,34 @@ impl Absorber for DenseAbsorber {
             }
         }
         Ok(SolveInfo { iterations: 1, escalated: false, coefs: o.want_coefs.then_some(FeCoefs { p, r, data: coefs }), exact: true })
+    }
+
+    fn kind(&self, _r: usize) -> Kind {
+        Kind::Whole
+    }
+
+    fn split(&self, _r: usize) -> Split {
+        (false, 0)
+    }
+
+    fn residualize_part(
+        &mut self,
+        z: &mut [f64],
+        part: &Part,
+        _others: &[&Trail],
+        o: &SolveOpts,
+        pool: &Pool,
+        ctx: &Ctx,
+    ) -> Result<(SolveInfo, Option<Vec<Trail>>), RfError> {
+        let r = part.places.len();
+        Ok((self.residualize(z, r, o, None, pool, ctx)?, Some(vec![Trail::default(); r])))
+    }
+
+    /// Nothing depends on the solves before.
+    fn start_over(&mut self) {}
+
+    fn bytes(&self) -> usize {
+        size_of_val(&self.d[..]) + self.basis.as_ref().map_or(0, |b| size_of_val(&b.u[..]) + size_of_val(&b.v[..]))
     }
 
     fn fit_rows(&self, c: &FeCoefs, col: usize, _pool: &Pool) -> Vec<f64> {

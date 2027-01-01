@@ -290,7 +290,7 @@ macro_rules! each_held {
         $do!($self.transcript);
         $do!($self.execution_trace);
         $do!($self.log_files);
-        $do!($self.file_descriptors);
+        $do!($self.written_files);
         $do!($self.mata_vm);
         $do!($self.mata_libraries);
         $do!($self.mata_timers);
@@ -339,7 +339,7 @@ struct Rest {
     transcript: Vec<super::TranscriptEntry>,
     execution_trace: Vec<super::ExecutionTraceEntry>,
     log_files: Vec<super::OpenLog>,
-    file_descriptors: Map<String, Arc<std::fs::File>>,
+    written_files: Map<String, Arc<super::WriteFile>>,
     mata_vm: rustata_mata::vm::MataVm,
     mata_libraries: crate::runtime::mata_runtime::MataLibraryState,
     mata_timers: crate::mata_host::MataTimers,
@@ -350,6 +350,7 @@ struct Rest {
     readable_workbook: Option<crate::commands::excel::WorkbookContents>,
     column_summary_cache: Option<column_summary::SummaryCache>,
     kept_files: super::kept_files::KeptFiles,
+    known_design: crate::estimation::reghdfe::known::KnownDesign,
 }
 
 /// Bit for bit the same, while `==` tells apart two missing results of a computation.
@@ -379,7 +380,7 @@ fn same_map<K: Ord, V>(a: &Map<K, V>, b: &Map<K, V>, same: impl Fn(&V, &V) -> bo
 }
 
 fn same_results(a: &ReturnStore, b: &ReturnStore) -> bool {
-    same_map(&a.scalars, &b.scalars, same_scalar)
+    a.scalars.is_same_by(&b.scalars, same_scalar)
         && a.macros == b.macros
         && same_map(&a.matrices, &b.matrices, same_matrix)
         && a.has_same_notes(b)
@@ -883,7 +884,7 @@ impl StataSession {
             transcript,
             execution_trace,
             log_files,
-            file_descriptors,
+            written_files,
             mata_vm,
             mata_libraries,
             mata_timers,
@@ -894,13 +895,14 @@ impl StataSession {
             readable_workbook,
             column_summary_cache,
             kept_files,
+            known_design,
         } = other;
         swap(self.output_buffer.unnoted_mut(), output_buffer);
         swap(self.output_sink.unnoted_mut(), output_sink);
         swap(self.transcript.unnoted_mut(), transcript);
         swap(self.execution_trace.unnoted_mut(), execution_trace);
         swap(self.log_files.unnoted_mut(), log_files);
-        swap(self.file_descriptors.unnoted_mut(), file_descriptors);
+        swap(self.written_files.unnoted_mut(), written_files);
         swap(self.mata_vm.unnoted_mut(), mata_vm);
         swap(self.mata_libraries.unnoted_mut(), mata_libraries);
         swap(self.mata_timers.unnoted_mut(), mata_timers);
@@ -911,6 +913,7 @@ impl StataSession {
         swap(self.readable_workbook.unnoted_mut(), readable_workbook);
         swap(&mut self.column_summary_cache, column_summary_cache);
         swap(&mut self.kept_files, kept_files);
+        swap(&mut self.known_design, known_design);
     }
 
     /// A copy for runs, also on another thread.
@@ -960,6 +963,7 @@ impl StataSession {
             histogram_build_count: _,
             column_summary_cache: _,
             kept_files: _,
+            known_design: _,
             panel_memory: _,
             zero_byte_marker_pool: _,
             // Nothing changes them within a session, or only its owner does.
@@ -980,7 +984,7 @@ impl StataSession {
             transcript: _,
             execution_trace: _,
             log_files: _,
-            file_descriptors: _,
+            written_files: _,
             mata_vm: _,
             mata_libraries: _,
             mata_timers: _,
@@ -1022,6 +1026,8 @@ impl StataSession {
             local_frames,
             program_class_stack,
             in_vce_bootstrap,
+            typed_fit,
+            in_by_group,
             in_later_by_group,
             smcl,
             output_enabled,
@@ -1073,6 +1079,8 @@ impl StataSession {
             && *current_frame == base.current_frame
             && *program_class_stack == base.program_class_stack
             && *in_vce_bootstrap == base.in_vce_bootstrap
+            && *typed_fit == base.typed_fit
+            && *in_by_group == base.in_by_group
             && *in_later_by_group == base.in_later_by_group
             && *output_enabled == base.output_enabled
             && *version == base.version

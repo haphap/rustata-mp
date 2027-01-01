@@ -4312,7 +4312,7 @@ dependencies = [
 
 [[package]]
 name = "rustata-app"
-version = "0.2.0-beta.10"
+version = "0.2.0-beta.11"
 dependencies = [
  "gtk",
  "muda",
@@ -4332,7 +4332,7 @@ dependencies = [
 
 [[package]]
 name = "rustata-cli"
-version = "0.2.0-beta.10"
+version = "0.2.0-beta.11"
 dependencies = [
  "axum",
  "clap",
@@ -4350,7 +4350,7 @@ dependencies = [
 
 [[package]]
 name = "rustata-kernel"
-version = "0.2.0-beta.10"
+version = "0.2.0-beta.11"
 dependencies = [
  "calamine",
  "csv",
@@ -4374,7 +4374,7 @@ dependencies = [
 
 [[package]]
 name = "rustata-mata"
-version = "0.2.0-beta.10"
+version = "0.2.0-beta.11"
 dependencies = [
  "bytemuck",
  "faer",
@@ -4387,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "rustata-protocol"
-version = "0.2.0-beta.10"
+version = "0.2.0-beta.11"
 dependencies = [
  "rustata-kernel",
  "serde",

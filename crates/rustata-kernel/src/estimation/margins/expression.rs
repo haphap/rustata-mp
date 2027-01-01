@@ -3,7 +3,7 @@
 
 use super::{
     Cov, DesignPlan, MarginsPredictSpec, MovedLags, ObsTable, add_scaled, deriv_plans,
-    parse_margins_options, std_normal,
+    parse_margins_options, posted, std_normal,
 };
 use crate::dataset::StataNum;
 use crate::estimation::factor::{FittedColumnSpec, FittedComponent, FittedDesignSpec, LevelTag};
@@ -788,6 +788,8 @@ impl Builder<'_> {
             (None, Some((eq, name))) => (Some(eq.trim()), name.trim()),
             _ => (eq, name),
         };
+        let only = self.model.macros.get(posted::ONLY_EQUATION);
+        let eq = eq.filter(|eq| only.is_none_or(|only| only != eq));
         let lookup = CoefLookupOpts {
             default_first_eq_only: true,
             allow_abbrev: true,

@@ -39,6 +39,9 @@
 
 use std::sync::OnceLock;
 
+use faer::traits::pulp::{Arch, Simd, WithSimd};
+use rustata_mata::stdlib::random;
+
 const NN: usize = 312;
 const MM: usize = 156;
 const MATRIX_A: u64 = 0xB502_6F5A_A966_19E9;
@@ -104,6 +107,12 @@ impl Mt64 {
 
     /// The next `NN` words of the state.
     fn refill(&mut self) {
+        self.renew();
+    }
+
+    /// [`Self::refill`], for the instruction set of the caller.
+    #[inline(always)]
+    fn renew(&mut self) {
         let next = |word: &mut u64, after: u64, far: u64| {
             let x = (*word & UPPER_MASK) | (after & LOWER_MASK);
             *word = far ^ (x >> 1) ^ ((x & 1).wrapping_neg() & MATRIX_A);
@@ -142,13 +151,28 @@ impl Mt64 {
         if self.mti >= NN {
             self.refill();
         }
-        let mut x = self.mt[self.mti];
+        let x = self.mt[self.mti];
         self.mti += 1;
-        x ^= (x >> 29) & 0x5555_5555_5555_5555;
-        x ^= (x << 17) & 0x71D6_7FFF_EDA6_0000;
-        x ^= (x << 37) & 0xFFF7_EEE0_0000_0000;
-        x ^= x >> 43;
-        x
+        tempered(x)
+    }
+
+    /// [`real3`] of the next outputs, as many as `out` has places.
+    fn fill_real3(&mut self, mut out: &mut [f64]) {
+        if self.mti == UNSEEDED {
+            *self = Self::new(DEFAULT_SEED);
+        }
+        while !out.is_empty() {
+            if self.mti >= NN {
+                self.refill();
+            }
+            let words = &self.mt[self.mti..];
+            let (now, later) = out.split_at_mut(words.len().min(out.len()));
+            for (place, &word) in now.iter_mut().zip(words) {
+                *place = real3(tempered(word));
+            }
+            self.mti += now.len();
+            out = later;
+        }
     }
 
     /// Parse a [`StataRng::state_code`] of the `mt64` generator.
@@ -169,10 +193,104 @@ impl Mt64 {
     }
 }
 
-/// Uniform on the open interval `(0, 1)` from one raw output (`genrand64_real3`).
+/// The output that a word of the state gives.
+#[inline]
+const fn tempered(mut x: u64) -> u64 {
+    x ^= (x >> 29) & 0x5555_5555_5555_5555;
+    x ^= (x << 17) & 0x71D6_7FFF_EDA6_0000;
+    x ^= (x << 37) & 0xFFF7_EEE0_0000_0000;
+    x ^= x >> 43;
+    x
+}
+
+/// The outputs of a generator, made from all words of its state at once.
+struct Outputs<'a> {
+    mt: &'a mut Mt64,
+    /// The position in the state, which `mt` learns at the end.
+    at: usize,
+    /// Those of the words from the first position on.
+    ready: [u64; NN],
+}
+
+impl<'a> Outputs<'a> {
+    #[inline(always)]
+    fn new(mt: &'a mut Mt64) -> Self {
+        if mt.mti == UNSEEDED {
+            *mt = Mt64::new(DEFAULT_SEED);
+        }
+        let (at, ready) = (mt.mti, [0; NN]);
+        let mut outputs = Self { mt, at, ready };
+        outputs.temper(at);
+        outputs
+    }
+
+    #[inline(always)]
+    fn temper(&mut self, from: usize) {
+        for (ready, &word) in self.ready.iter_mut().zip(&*self.mt.mt).skip(from) {
+            *ready = tempered(word);
+        }
+    }
+
+    /// [`Mt64::next_u64`]
+    #[inline(always)]
+    fn next(&mut self) -> u64 {
+        if self.at >= NN {
+            self.mt.renew();
+            self.at = 0;
+            self.temper(0);
+        }
+        self.at += 1;
+        self.ready[self.at - 1]
+    }
+
+    /// The next three.
+    #[inline(always)]
+    fn next_three(&mut self) -> [u64; 3] {
+        let ready = self.ready.get(self.at..);
+        if let Some(three) = ready.and_then(<[u64]>::first_chunk) {
+            self.at += 3;
+            return *three;
+        }
+        [self.next(), self.next(), self.next()]
+    }
+}
+
+/// The next values of `rnormal()` from `mt64`, as [`StataRng::draw_normal`] draws them.
+struct Normals<'a>(&'a mut Mt64, &'a mut [f64]);
+
+/// `WithSimd` selects the instruction set that everything inlined here is compiled for.
+impl WithSimd for Normals<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, _simd: S) {
+        let mut outputs = Outputs::new(self.0);
+        for place in self.1 {
+            let [sign, entry, f] = outputs.next_three();
+            let entry = (entry >> 58) as usize;
+            let f = real3(f);
+            // Nobody can guess the side of the threshold. So it is a place in a table, and one branch
+            // finds the few draws that need more numbers.
+            let at = entry + (usize::from(f < f64::from_bits(STATA_NORMAL_TABLE[entry][0])) << 6);
+            let [start, slope] = NORMAL_LINES[at];
+            let mut x = start + f * slope;
+            if at > 64 + RECT_ENTRIES {
+                x = outside_rectangles(entry, || real3(outputs.next()));
+            }
+            *place = f64::from_bits(x.to_bits() ^ (sign & (1 << 63)));
+        }
+        outputs.mt.mti = outputs.at;
+    }
+}
+
+/// Uniform on the open interval `(0, 1)` from one raw output (`genrand64_real3`):
+/// `((x >> 12) + 0.5) / 2^52`.
 #[must_use]
+#[inline]
 pub fn real3(x: u64) -> f64 {
-    ((x >> 12) as f64 + 0.5) * (1.0 / 4_503_599_627_370_496.0)
+    // The 52 bits behind the exponent of 1, and so a number from 1 to 2. Both it and the difference
+    // are exact, and several of them fit in one step of the processor.
+    f64::from_bits((x >> 12) | 1f64.to_bits()) - (1.0 - f64::EPSILON / 2.0)
 }
 
 /// `kiss32` state: Marsaglia's KISS and the version digit of the seed.
@@ -310,12 +428,23 @@ enum Draw {
     Uniform,
     Raw,
     Normal,
+    /// Those of [`Draws::variates`] at this place.
+    Variates(usize),
+}
+
+/// Numbers of a random function that takes more draws for one number than for another.
+#[derive(Debug, Clone, PartialEq)]
+struct Variates {
+    name: String,
+    parameters: Vec<u64>,
+    count: usize,
 }
 
 /// Which numbers were drawn after each other: what, and how often in a row.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Draws {
     runs: Vec<(Draw, usize)>,
+    variates: Vec<Variates>,
     /// Something else than a draw moved the generator, or the list became too long.
     broken: bool,
 }
@@ -325,16 +454,23 @@ impl Draws {
     const LONGEST: usize = 1 << 18;
 
     #[inline]
-    fn note(&mut self, draw: Draw) {
+    fn note(&mut self, draw: Draw, times: usize) {
         if let Some((last, count)) = self.runs.last_mut()
             && *last == draw
         {
-            *count += 1;
+            *count += times;
         } else if self.runs.len() == Self::LONGEST {
             self.broken = true;
         } else {
-            self.runs.push((draw, 1));
+            self.runs.push((draw, times));
         }
+    }
+
+    fn note_variates(&mut self, variates: Variates) {
+        if self.variates.last() != Some(&variates) {
+            self.variates.push(variates);
+        }
+        self.note(Draw::Variates(self.variates.len() - 1), 1);
     }
 }
 
@@ -499,6 +635,19 @@ impl StataRng {
         let slow = self.uses_kiss32() || self.unsupported().is_some();
         for &(draw, count) in &draws.runs {
             match draw {
+                Draw::Variates(at) => {
+                    let Variates {
+                        name,
+                        parameters,
+                        count: size,
+                    } = &draws.variates[at];
+                    let parameters = parameters.iter().map(|x| f64::from_bits(*x));
+                    let parameters: Vec<f64> = parameters.collect();
+                    let mut numbers = vec![0.0; *size];
+                    for _ in 0..count {
+                        let Ok(()) = random::fill(name, &parameters, &mut numbers, self);
+                    }
+                }
                 Draw::Uniform | Draw::Raw if !slow => self.mt.skip(count),
                 Draw::Normal if !slow => (0..count).for_each(|_| self.skip_normal()),
                 Draw::Uniform => (0..count).for_each(|_| _ = self.draw_uniform()),
@@ -511,7 +660,7 @@ impl StataRng {
     #[inline]
     fn note(&mut self, draw: Draw) {
         if let Some(noted) = &mut self.noted {
-            noted.note(draw);
+            noted.note(draw, 1);
         }
     }
 
@@ -519,6 +668,53 @@ impl StataRng {
     pub fn uniform(&mut self) -> f64 {
         self.note(Draw::Uniform);
         self.draw_uniform()
+    }
+
+    /// Fills `out` as [`random::fill`] does.
+    pub(crate) fn fill_variates(&mut self, name: &str, parameters: &[f64], out: &mut [f64]) {
+        let before = self.noted.take();
+        self.noted = before.as_ref().map(|_| Box::default());
+        let Ok(()) = random::fill(name, parameters, out, self);
+        let own = std::mem::replace(&mut self.noted, before);
+        let (Some(noted), Some(own)) = (&mut self.noted, own) else {
+            return;
+        };
+        match own.runs[..] {
+            [] => {}
+            // One uniform for each number. A single number can be so by chance.
+            [(Draw::Uniform, draws)] if draws == out.len() && draws > 8 => {
+                noted.note(Draw::Uniform, draws);
+            }
+            _ => noted.note_variates(Variates {
+                name: name.to_string(),
+                parameters: parameters.iter().map(|x| x.to_bits()).collect(),
+                count: out.len(),
+            }),
+        }
+    }
+
+    /// One number of [`random::fill`]; `None` from an [`UnsupportedRng`].
+    pub(crate) fn variate(&mut self, name: &str, parameters: &[f64]) -> Option<f64> {
+        let mut out = [f64::NAN];
+        self.unsupported().is_none().then(|| {
+            self.fill_variates(name, parameters, &mut out);
+            out[0]
+        })
+    }
+
+    /// Fills `out` with the next values of [`Self::uniform`].
+    pub(crate) fn fill_uniform(&mut self, out: &mut [f64]) {
+        if out.is_empty() {
+            return;
+        }
+        if let Some(noted) = &mut self.noted {
+            noted.note(Draw::Uniform, out.len());
+        }
+        if self.uses_kiss32() || self.unsupported().is_some() {
+            out.fill_with(|| self.draw_uniform());
+        } else {
+            self.mt.fill_real3(out);
+        }
     }
 
     fn draw_uniform(&mut self) -> f64 {
@@ -554,6 +750,18 @@ impl StataRng {
         self.draw_normal()
     }
 
+    /// Fills `out` with the next values of [`Self::normal`].
+    pub(crate) fn fill_normal(&mut self, out: &mut [f64]) {
+        // The outputs for a whole state are not worth it for a few numbers.
+        if out.len() < 32 || self.uses_kiss32() || self.unsupported().is_some() {
+            return out.fill_with(|| self.normal());
+        }
+        if let Some(noted) = &mut self.noted {
+            noted.note(Draw::Normal, out.len());
+        }
+        Arch::new().dispatch(Normals(&mut self.mt, out));
+    }
+
     fn draw_normal(&mut self) -> f64 {
         if self.unsupported().is_some() {
             return f64::NAN;
@@ -586,32 +794,37 @@ impl StataRng {
         }
     }
 
-    /// The rejection rules of the tail and of the wedges.
     fn draw_outside_rectangles(&mut self, entry: usize) -> f64 {
-        if entry == TAIL_ENTRY {
-            loop {
-                let u = self.draw_uniform();
-                let v = self.draw_uniform();
-                let x = (TAIL_START * TAIL_START - 2.0 * v.ln()).sqrt();
-                if u * x < TAIL_START {
-                    break x;
-                }
+        outside_rectangles(entry, || self.draw_uniform())
+    }
+}
+
+/// The rejection rules of the tail and of the wedges.
+#[inline(always)]
+fn outside_rectangles(entry: usize, mut uniform: impl FnMut() -> f64) -> f64 {
+    if entry == TAIL_ENTRY {
+        loop {
+            let u = uniform();
+            let v = uniform();
+            let x = (TAIL_START * TAIL_START - 2.0 * v.ln()).sqrt();
+            if u * x < TAIL_START {
+                break x;
             }
-        } else {
-            let wedge = entry - RECT_ENTRIES - 1;
-            let a = wedge as f64 * CELL;
-            let b = a + CELL;
-            let e = wedge_scales()[wedge];
-            loop {
-                let mut u = self.draw_uniform();
-                let mut v = self.draw_uniform();
-                if u > v {
-                    std::mem::swap(&mut u, &mut v);
-                }
-                let x = a + u * CELL;
-                if v <= u + e * (((b * b - x * x) / 2.0).exp() - 1.0) {
-                    break x;
-                }
+        }
+    } else {
+        let wedge = entry - RECT_ENTRIES - 1;
+        let a = wedge as f64 * CELL;
+        let b = a + CELL;
+        let e = wedge_scales()[wedge];
+        loop {
+            let mut u = uniform();
+            let mut v = uniform();
+            if u > v {
+                std::mem::swap(&mut u, &mut v);
+            }
+            let x = a + u * CELL;
+            if v <= u + e * (((b * b - x * x) / 2.0).exp() - 1.0) {
+                break x;
             }
         }
     }
@@ -629,9 +842,22 @@ const TAIL_START: f64 = RECT_ENTRIES as f64 * CELL;
 const LARGE_ENTRIES: usize = 15;
 
 /// Left edge of the rectangle cell of entry `e` (`1..=31`).
-fn cell_left(e: usize) -> f64 {
+const fn cell_left(e: usize) -> f64 {
     (e as f64 - 1.0) * CELL
 }
+
+/// Start and slope of a draw by its table entry, 64 further on if `f` is below the threshold.
+const NORMAL_LINES: [[f64; 2]; 128] = {
+    let mut lines = [[0.0; 2]; 128];
+    let mut entry = 0;
+    while entry < 64 {
+        let [_, y, z, d] = STATA_NORMAL_TABLE[entry];
+        lines[entry] = [f64::from_bits(y), f64::from_bits(z)];
+        lines[64 + entry] = [cell_left(entry), f64::from_bits(d)];
+        entry += 1;
+    }
+    lines
+};
 
 /// Stata's tabulated `rnormal()` constants per alias-table entry, as IEEE-754 bit patterns:
 /// `[P_j, Y_j, Z_j, D_j]` (threshold; alias-branch offset and slope; rectangle-branch slope).
@@ -852,6 +1078,48 @@ mod tests {
     }
 
     #[test]
+    fn blocks_of_normals_are_the_single_ones() {
+        // Starts at every position of the state, lengths around its size, and enough numbers for
+        // each entry of the table with each of its branches.
+        let mut lengths = vec![0, 1, 31, 32, 33, 103, 104, 105, 311, 312, 313, 1000];
+        lengths.extend([200_000]);
+        for (at, length) in (0..NN + 2).zip(lengths.iter().cycle()) {
+            for seeded in [true, false] {
+                let mut one = if seeded {
+                    StataRng::new(at as u64)
+                } else {
+                    StataRng::default()
+                };
+                (0..at).for_each(|_| _ = one.uniform());
+                let mut block = one.clone();
+                one.note_draws();
+                block.note_draws();
+                let expected: Vec<u64> = (0..*length).map(|_| one.normal().to_bits()).collect();
+                let mut found = vec![f64::NAN; *length];
+                block.fill_normal(&mut found);
+                let found: Vec<u64> = found.into_iter().map(f64::to_bits).collect();
+                assert!(found == expected, "{length} normals from position {at}");
+                assert!(block == one, "the state after {length} normals from {at}");
+                let [one, block] = [one, block].map(|mut rng| rng.take_noted_draws());
+                assert_eq!(one.map(|x| x.runs), block.map(|x| x.runs));
+            }
+        }
+        // The other generators.
+        for (version, setting) in [(10.0, RngSetting::Default), (18.0, RngSetting::Mt64s)] {
+            let mut one = StataRng::new(5);
+            one.set_user_version(version);
+            one.select(setting);
+            one.reseed(7, version);
+            let mut block = one.clone();
+            let expected: Vec<u64> = (0..100).map(|_| one.normal().to_bits()).collect();
+            let mut found = vec![0.0; 100];
+            block.fill_normal(&mut found);
+            let found: Vec<u64> = found.into_iter().map(f64::to_bits).collect();
+            assert!(found == expected && block == one);
+        }
+    }
+
+    #[test]
     fn recovered_table_matches_alias_construction() {
         let t = build_normal_table();
         assert_eq!(t.alias[0], 1);
@@ -1026,6 +1294,70 @@ mod tests {
                     repeated.repeat_draws(&draws);
                     assert!(repeated == drawn, "{before} {uniforms} {normals} {raws}");
                     assert_eq!(repeated.normal().to_bits(), drawn.normal().to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeating_variates_ends_where_drawing_did() {
+        let functions: [(&str, &[f64]); 9] = [
+            ("rgamma", &[2.5, 1.0]),
+            ("rgamma", &[0.4, 3.0]),
+            ("rchi2", &[7.0]),
+            ("rbeta", &[2.0, 3.5]),
+            ("rt", &[5.0]),
+            ("rpoisson", &[40.0]),
+            ("rbinomial", &[1.0, 0.3]),
+            ("rexponential", &[2.0]),
+            ("rgamma", &[-1.0, 1.0]),
+        ];
+        for (name, parameters) in functions {
+            for count in [1, 2, 9, 1_000] {
+                let mut plain = StataRng::new(5);
+                let mut noted = plain.clone();
+                noted.note_draws();
+                let (mut expected, mut numbers) = (vec![0.0; count], vec![0.0; count]);
+                for _ in 0..3 {
+                    noted.uniform();
+                    noted.fill_variates(name, parameters, &mut numbers);
+                    plain.uniform();
+                    let Ok(()) = random::fill(name, parameters, &mut expected, &mut plain);
+                    let bits = |x: &[f64]| x.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(bits(&numbers), bits(&expected), "{name}");
+                }
+                // The next numbers of the same kind, which take other draws.
+                let draws = noted.take_noted_draws().unwrap();
+                noted.repeat_draws(&draws);
+                for _ in 0..3 {
+                    plain.uniform();
+                    let Ok(()) = random::fill(name, parameters, &mut expected, &mut plain);
+                }
+                assert!(noted == plain, "{name} {count}");
+            }
+        }
+    }
+
+    #[test]
+    fn uniforms_drawn_at_once_are_those_drawn_one_by_one() {
+        let uniform = |x: u64| ((x >> 12) as f64 + 0.5) * (1.0 / 4_503_599_627_370_496.0);
+        for x in [0, 1, 4095, 4096, 4097, 1 << 63, u64::MAX - 4096, u64::MAX] {
+            assert_eq!(real3(x).to_bits(), uniform(x).to_bits(), "{x}");
+        }
+        for version in [17.0, 13.0] {
+            for before in [0, 1, 311, 312, 313] {
+                for count in [0, 1, 2, 310, 312, 313, 625, 5_000] {
+                    let mut single = StataRng::default();
+                    single.set_user_version(version);
+                    (0..before).for_each(|_| _ = single.uniform());
+                    let (mut at_once, mut repeated) = (single.clone(), single.clone());
+                    let mut numbers = vec![0.0; count];
+                    at_once.note_draws();
+                    at_once.fill_uniform(&mut numbers);
+                    let expected = numbers.iter().all(|u| *u == single.uniform());
+                    assert!(expected, "{version} {before} {count}");
+                    repeated.repeat_draws(&at_once.take_noted_draws().unwrap());
+                    assert!(at_once == single && repeated == single);
                 }
             }
         }

@@ -6,18 +6,16 @@
 //! is the first time at which the Kaplan-Meier estimate, rounded to `float`, is not above 0.75, 0.5
 //! or 0.25. A sample of one record has none.
 
-use std::collections::BTreeSet;
-
 use crate::commands::vars_egen::lookup_value_label;
 use crate::commands::{
     eval_row_mask, extract_if_in, parse_options, resolve_varlist, split_options,
 };
 use crate::dataset::{StataNum, StataValue};
-use crate::estimation::bootstrap::{cmp_keys, row_key};
+use crate::estimation::group_numbers::number_rows;
 use crate::estimation::ml_common::abbrev;
 use crate::estimation::sample::extract_weight_clause;
 use crate::estimation::survival::{
-    StRecord, cell_key, collect_st_records, compute_km_curve, require_stset,
+    ByTime, Groups, Records, RiskSets, each_point, is_missing, require_stset,
 };
 use crate::runtime::expr_ext::format_display_padded;
 use crate::session::{SessionError, StataScalar, StataSession};
@@ -30,29 +28,77 @@ struct Summary {
     quartiles: [f64; 3],
 }
 
-fn summarize(session: &StataSession, records: &[StRecord], id: Option<&str>) -> Summary {
-    let risk: f64 = records.iter().map(|&(_, t0, t, _, w)| w * (t - t0)).sum();
-    let failures: f64 = records.iter().filter(|r| r.3).map(|r| r.4).sum();
-    let mut seen = BTreeSet::new();
-    let subjects = records
-        .iter()
-        .filter(|r| id.is_none_or(|id| seen.insert(cell_key(session, id, r.0))))
-        .map(|r| r.4)
-        .sum();
-    let mut quartiles = [f64::NAN; 3];
-    if records.len() > 1 {
-        let spells: Vec<_> = records.iter().map(|r| (r.1, r.2, r.3, r.4)).collect();
-        let curve = compute_km_curve(&spells, 95.0);
-        for (quartile, left) in quartiles.iter_mut().zip([0.75, 0.5, 0.25]) {
-            let reached = curve.iter().find(|p| p.survivor as f32 <= left);
-            *quartile = reached.map_or(f64::NAN, |p| p.time);
+/// The subject of each record, and how many numbers these have. Records without an id are one subject,
+/// and so are all if the variable is gone.
+fn number_subjects(session: &StataSession, records: &Records, id: &str) -> (Vec<u32>, usize) {
+    let Some(id) = session.dataset().variable(id) else {
+        return (vec![0; records.len()], 1);
+    };
+    let (mut subjects, count) = number_rows(id.data(), &records.rows);
+    if id.data().has_any_missing() {
+        for (subject, &row) in subjects.iter_mut().zip(&records.rows) {
+            if is_missing(id.data(), row) {
+                *subject = count as u32;
+            }
         }
     }
-    Summary {
-        risk,
-        rate: failures / risk,
-        subjects,
-        quartiles,
+    (subjects, count + 1)
+}
+
+/// The sums over some records, in the order of the data. A subject counts in it with its first one.
+struct Sums<'a> {
+    records: &'a Records,
+    subjects: Option<Vec<u32>>,
+    /// The last sum in which a subject was seen.
+    seen: Vec<u32>,
+    sums: u32,
+}
+
+impl<'a> Sums<'a> {
+    fn new(session: &StataSession, records: &'a Records, id: Option<&str>) -> Self {
+        let numbered = id.map(|id| number_subjects(session, records, id));
+        let (subjects, count) = numbered.map_or((None, 0), |(all, count)| (Some(all), count));
+        Self {
+            records,
+            subjects,
+            seen: vec![0; count],
+            sums: 0,
+        }
+    }
+
+    /// The summary of `members`, which are the records of a stratum of `risk`.
+    fn summarize(&mut self, members: &[u32], risk: &mut RiskSets, stratum: usize) -> Summary {
+        let records = self.records;
+        self.sums += 1;
+        let members = || members.iter().map(|&record| record as usize);
+        let at_risk = |i: usize| records.weight(i) * (records.end[i] - records.start[i]);
+        let risk_sum: f64 = members().map(at_risk).sum();
+        let failed = members().filter(|&i| records.failed[i]);
+        let failures: f64 = failed.map(|i| records.weight(i)).sum();
+        let is_new = |i: &usize| match &self.subjects {
+            None => true,
+            Some(subjects) => {
+                let seen = &mut self.seen[subjects[*i] as usize];
+                std::mem::replace(seen, self.sums) != self.sums
+            }
+        };
+        let subjects = members().filter(is_new).map(|i| records.weight(i)).sum();
+        let mut quartiles = [f64::NAN; 3];
+        if members().nth(1).is_some() {
+            each_point(risk, stratum, |point, _| {
+                for (quartile, left) in quartiles.iter_mut().zip([0.75, 0.5, 0.25]) {
+                    if quartile.is_nan() && point.survivor as f32 <= left {
+                        *quartile = point.time;
+                    }
+                }
+            });
+        }
+        Summary {
+            risk: risk_sum,
+            rate: failures / risk_sum,
+            subjects,
+            quartiles,
+        }
     }
 }
 
@@ -98,28 +144,33 @@ pub fn exec_stsum(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         _ => Vec::new(),
     };
     let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
-    let (_, _, records) = collect_st_records(session, &mask, &by)?;
-    let mut all: Vec<_> = records.into_iter().flatten().collect();
-    if all.is_empty() {
+    let mut records = Records::read(session, &mask)?;
+    records.keep_complete(session.dataset(), &by);
+    if records.is_empty() {
         return Err(SessionError::runtime(2000, "no observations"));
     }
-    all.sort_by_key(|record| record.0);
     let st_id = session.dataset().characteristic("_dta", "st_id");
-    let id = st_id.filter(|id| !id.is_empty()).map(str::to_string);
+    let id = st_id.filter(|id| !id.is_empty());
+    let threads = session.processors();
+    let ends = ByTime::new(records.end.iter().copied().enumerate(), threads);
+    let all: Vec<u32> = (0..records.len() as u32).collect();
+    let mut sums = Sums::new(session, &records, id);
 
     let mut lines = Vec::new();
     if !by.is_empty() && session.output_enabled() {
-        let key = |record: &StRecord| row_key(session.dataset(), &by, record.0).unwrap_or_default();
-        let mut rows: Vec<_> = all.iter().map(|record| (key(record), *record)).collect();
-        rows.sort_by(|a, b| cmp_keys(&a.0, &b.0));
-        for group in rows.chunk_by(|a, b| cmp_keys(&a.0, &b.0).is_eq()) {
-            let records: Vec<_> = group.iter().map(|row| row.1).collect();
-            let cell = |var: &String| cell_text(session, var, records[0].0);
+        let groups = Groups::sorted(session.dataset(), &by, &records);
+        let (members, offsets) = groups.split(&all, |record| record as usize);
+        let mut risk = RiskSets::new(&records, ends.clone(), Some(&groups), None, threads);
+        for (group, at) in offsets.windows(2).enumerate() {
+            let row = records.rows[groups.first[group]];
+            let cell = |var: &String| cell_text(session, var, row);
             let label = by.iter().filter_map(cell).collect::<Vec<_>>().join(" ");
-            lines.push((label, summarize(session, &records, id.as_deref())));
+            let members = &members[at[0]..at[1]];
+            lines.push((label, sums.summarize(members, &mut risk, group)));
         }
     }
-    let total = summarize(session, &all, id.as_deref());
+    let mut risk = RiskSets::new(&records, ends, None, None, threads);
+    let total = sums.summarize(&all, &mut risk, 0);
     post(session, &total);
     if session.output_enabled() {
         show_table(session, &by.join(" "), lines, total);
@@ -129,7 +180,12 @@ pub fn exec_stsum(session: &mut StataSession, rest: &str) -> Result<(), SessionE
 
 /// `r()` as `by ...: stsum` leaves it if its last group has no observations.
 pub(crate) fn post_empty(session: &mut StataSession) {
-    let none = summarize(session, &[], None);
+    let none = Summary {
+        risk: -0.0,
+        rate: f64::NAN,
+        subjects: -0.0,
+        quartiles: [f64::NAN; 3],
+    };
     post(session, &none);
 }
 

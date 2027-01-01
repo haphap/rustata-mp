@@ -11,7 +11,9 @@
 //! - `truncreg`: Truncated normal MLE (`ll(#|varname)`, `ul(#|varname)`).
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
+use rustata_mata::vmath;
 use statrs::function::gamma::ln_gamma;
 
 use crate::commands::{extract_if_in, split_options};
@@ -22,29 +24,41 @@ use crate::estimation::VceOptionBuilder;
 use crate::estimation::censor_limits::{
     CensorLimits, LimitOption, TobitCensor, infeasible, outcome_range,
 };
+use crate::estimation::count_rows::{
+    Column, Counts, MeanDispersion, NbDispersion, ln_positive, stirling_error,
+};
 use crate::estimation::design_rows::{DesignRows, likelihood_threads};
 use crate::estimation::factor::{
     expand_design_matrix, expand_plain_wildcards, parse_factor_varlist,
 };
 use crate::estimation::fixreg_bridge::extract_numeric_vec;
 use crate::estimation::heavy_math::{
-    aux_column_spec, combine_designs, digamma_diff, inv_mills, inv_mills_deriv, ln_beta,
-    ln_gamma_diff, ln_norm_cdf, ln_norm_cdf_inv_mills_and_deriv, ln_norm_interval, ln_reg_beta_i,
-    ln_reg_gamma_p, maximize_damped, norm_cdf, resolve_single_var, split_leading_tokens,
-    trigamma_diff, weighted_ols,
+    aux_column_spec, combine_designs, inv_mills, ln_beta, ln_gamma_diff, ln_norm_cdf,
+    ln_norm_cdf_inv_mills_and_deriv, ln_reg_beta_i, ln_reg_gamma_p, maximize_damped, norm_cdf,
+    resolve_single_var, split_leading_tokens, weighted_ols,
 };
 use crate::estimation::mixed_effects::with_own_bases;
 use crate::estimation::ml_common::{
-    MlDerivs, MlFit, MlProblem, ModelDataSpec, Technique, VceSpec, abbrev, build_model_data,
-    chi2_tail, cluster_groups, effective_n, embed, f_tail, gather_x, invert_sym,
-    is_ignorable_ml_option, kept_values, mat_vec, parse_iterate, parse_vce, put, put_macros,
-    put_weight_macros, sandwich, screen_collinear, sym_invsym_pivoted, symmetrize, wald,
+    Bread, InverseInformation, MlDerivs, MlFit, MlProblem, ModelDataSpec, Technique, VceSpec,
+    abbrev, build_model_data, chi2_tail, cluster_groups, effective_n, embed, f_tail, gather_x,
+    is_ignorable_ml_option, kept_values, mirror_upper, parse_iterate, parse_vce, put, put_macros,
+    put_weight_macros, rank_of_pivots, reject_blocks_for_groups, sandwich, screen_collinear,
+    sym_invsym_pivoted, symmetrize, wald,
 };
 use crate::estimation::ml_constraints::{Restricted, is_constraints};
-use crate::estimation::ordered_products::{Cells, FEW_COLS};
+use crate::estimation::normal_rows::{Known, Normals, interval_moments, point};
+use crate::estimation::ordered_products::Cells;
+use crate::estimation::product_factor::{
+    Decisions, Drift, doubt, reject_blocks, settle, settled, small_model,
+};
 use crate::estimation::result::{
     DEFAULT_CONFIDENCE_LEVEL, DisplayOptions, EstimationResult, PredictionLink,
     abbreviated_display_option, is_level_option, parse_level_option,
+};
+use crate::estimation::row_blocks::{
+    Block, FEW_SQUARES, IndexSums, ROWS, add_few_squares, add_index, add_up, in_row_order,
+    index_derivs, index_of, index_scores, multiply, multiply_all, needs_scores, no_derivs,
+    rows_before, sum_in_order, weigh,
 };
 use crate::estimation::sample::{
     SampleRoleSpec, WeightKind, build_estimation_sample, extract_weight_clause_with_default,
@@ -61,11 +75,21 @@ const LN_SQRT_2PI: f64 = 0.918_938_533_204_672_7;
 
 struct PoissonMl<'a> {
     x: &'a DesignRows<'a>,
-    y: &'a [f64],
+    counts: &'a Counts<'a>,
     w: &'a [f64],
     off: &'a [f64],
     n: usize,
     p: usize,
+}
+
+impl PoissonMl<'_> {
+    /// The mean in the first column of `out` and the log likelihood in the second, for as many rows
+    /// as have one.
+    fn rows(&self, b: &[f64], rows: Range<usize>, mu: &mut Column, ll: &mut Column) -> usize {
+        let eta = index_of(self.x, b, self.off, &rows);
+        self.counts.poisson(rows.clone(), &eta, mu, ll);
+        rows_before(rows.len(), |k| eta[k] <= 700.0 && eta[k].is_finite())
+    }
 }
 
 impl MlProblem for PoissonMl<'_> {
@@ -74,54 +98,47 @@ impl MlProblem for PoissonMl<'_> {
     }
 
     fn loglik(&self, b: &[f64]) -> f64 {
-        let mut ll = 0.0;
-        let eta = self.x.dots_from(b);
-        for i in 0..self.n {
-            let eta = eta(i, self.off[i]);
-            if eta > 700.0 || !eta.is_finite() {
-                return f64::NEG_INFINITY;
-            }
-            let mu = eta.exp();
-            ll += self.w[i] * (self.y[i] * eta - mu - ln_gamma(self.y[i] + 1.0));
-        }
-        ll
+        let compute = |rows: Range<usize>, [ll]: &mut Block<1>| {
+            let good = self.rows(b, rows.clone(), &mut [0.0; ROWS], ll);
+            multiply(ll, &self.w[rows]);
+            good
+        };
+        sum_in_order(self.n, self.x.threads(), compute)
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
-        let mut ll = 0.0;
-        let mut grad = vec![0.0; self.p];
-        let mut neg_h = vec![0.0; self.p * self.p];
-        let eta = self.x.dots_from(b);
-        for i in 0..self.n {
-            let eta = eta(i, self.off[i]);
-            if eta > 700.0 || !eta.is_finite() {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad,
-                    neg_h,
-                };
+        let compute = |rows: Range<usize>, terms: &mut Block<3>| {
+            let [ll, slope, curve] = terms;
+            let good = self.rows(b, rows.clone(), curve, ll);
+            for ((slope, mu), y) in slope
+                .iter_mut()
+                .zip(&*curve)
+                .zip(&self.counts.y[rows.clone()])
+            {
+                *slope = y - mu;
             }
-            let mu = eta.exp();
-            let wi = self.w[i];
-            ll += wi * (self.y[i] * eta - mu - ln_gamma(self.y[i] + 1.0));
-            let d1 = wi * (self.y[i] - mu);
-            let d2 = wi * mu;
-            self.x.add_row(i, d1, 1.0, &mut grad);
-            self.x.add_upper(i, d2, &mut neg_h, self.p);
-        }
-        for a in 0..self.p {
-            for c in (a + 1)..self.p {
-                neg_h[c * self.p + a] = neg_h[a * self.p + c];
-            }
-        }
-        MlDerivs { ll, grad, neg_h }
+            terms
+                .iter_mut()
+                .for_each(|v| multiply(v, &self.w[rows.clone()]));
+            good
+        };
+        let mut sums = IndexSums::new(self.x, self.n, self.p, false);
+        let all = in_row_order(
+            self.n,
+            self.x.threads(),
+            compute,
+            |rows, [ll, slope, curve]| {
+                sums.add(rows, [ll, slope, &[], curve, &[], &[]]);
+            },
+        );
+        if all { sums.finish() } else { sums.refused() }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn fit_poisson_quick(
     x: &DesignRows<'_>,
-    y: &[f64],
+    counts: &Counts<'_>,
     w: &[f64],
     off: &[f64],
     n: usize,
@@ -129,14 +146,21 @@ fn fit_poisson_quick(
     has_cons: bool,
     cancel: &crate::session::CancelToken,
 ) -> Result<(Vec<f64>, f64), SessionError> {
-    let prob = PoissonMl { x, y, w, off, n, p };
+    let prob = PoissonMl {
+        x,
+        counts,
+        w,
+        off,
+        n,
+        p,
+    };
     if p == 0 {
         return Ok((Vec::new(), prob.loglik(&[])));
     }
     let mut b0 = vec![0.0; p];
     if has_cons {
         let wsum: f64 = w.iter().sum();
-        let ysum: f64 = y.iter().zip(w).map(|(yi, wi)| yi * wi).sum();
+        let ysum: f64 = counts.y.iter().zip(w).map(|(yi, wi)| yi * wi).sum();
         let osum: f64 = off.iter().zip(w).map(|(oi, wi)| oi.exp() * wi).sum();
         if ysum > 0.0 && osum > 0.0 && wsum > 0.0 {
             b0[p - 1] = (ysum / osum).ln();
@@ -179,24 +203,10 @@ fn opg_variance_pivoted(
     w: &[f64],
     weight_kind: Option<WeightKind>,
 ) -> (Vec<f64>, usize) {
-    let n = w.len();
-    let mut info = vec![0.0; p * p];
     let is_fw = matches!(weight_kind, Some(WeightKind::Frequency));
-    for i in 0..n {
-        let s = &scores[i * p..(i + 1) * p];
-        let mult = if is_fw { w[i] } else { w[i] * w[i] };
-        for a in 0..p {
-            let sa = mult * s[a];
-            for b in a..p {
-                info[a * p + b] += sa * s[b];
-            }
-        }
-    }
-    for a in 0..p {
-        for b in (a + 1)..p {
-            info[b * p + a] = info[a * p + b];
-        }
-    }
+    let mult = w.iter().map(|&w| if is_fw { w } else { w * w });
+    let mult: Vec<f64> = mult.collect();
+    let info = DesignRows::of(scores, w.len(), p, 1).xtx_by_rows(&mult);
     // Guard `invert_sym` against near-zero rounding-noise diagonals (e.g. zero-score constant
     // responses), matching `sym_invsym_pivoted`'s 1e-19 absolute sweep floor.
     const OPG_DIAG_ABS_TOL: f64 = 1e-19;
@@ -204,8 +214,8 @@ fn opg_variance_pivoted(
         let d = info[i * p + i];
         d.is_finite() && d > OPG_DIAG_ABS_TOL
     });
-    if all_diag_above_tol && let Some(v) = invert_sym(&info, p) {
-        (v, p)
+    if all_diag_above_tol && let Some(v) = Bread::of_information(&info, p) {
+        (v.into_cells(), p)
     } else {
         sym_invsym_pivoted(&info, p)
     }
@@ -273,21 +283,24 @@ pub(crate) fn compute_vce(
     p: usize,
 ) -> Result<(Vec<f64>, usize), SessionError> {
     validate_ml_vce(vce)?;
-    let (bread, rank_h) = match invert_sym(neg_h, p) {
+    let (bread, rank_h) = match Bread::of_information(neg_h, p) {
         Some(inv) => (inv, p),
-        None => sym_invsym_pivoted(neg_h, p),
+        None => {
+            let (inverse, rank) = sym_invsym_pivoted(neg_h, p);
+            (inverse.into(), rank)
+        }
     };
     match vce {
-        VceSpec::Oim => Ok((bread, rank_h)),
+        VceSpec::Oim => Ok((bread.into_cells(), rank_h)),
         VceSpec::Opg => Ok(opg_variance_pivoted(p, scores, w, weight_kind)),
         VceSpec::Robust => {
             let v = sandwich(&bread, p, scores, w, weight_kind, None, n_eff);
-            let (_, rk) = sym_invsym_pivoted(&v, p);
+            let rk = rank_of_pivots(&v, p);
             Ok((v, rk))
         }
         VceSpec::Cluster(_) => {
             let v = sandwich(&bread, p, scores, w, weight_kind, clusters, n_eff);
-            let (_, rk) = sym_invsym_pivoted(&v, p);
+            let rk = rank_of_pivots(&v, p);
             Ok((v, rk))
         }
         VceSpec::Unadjusted | VceSpec::Eim | VceSpec::Hac { .. } => unreachable!(),
@@ -350,132 +363,10 @@ pub(crate) fn try_replay_cmd(
 // 1. nbreg — Negative binomial regression (mean / constant dispersion)
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NbDispersion {
-    Mean,
-    Constant,
-}
-
-/// `ln Gamma(z)` less Stirling's formula.
-fn stirling_error(z: f64) -> f64 {
-    if z < 16.0 {
-        return ln_gamma(z) - ((z - 0.5) * z.ln() - z + LN_SQRT_2PI);
-    }
-    let s = 1.0 / (z * z);
-    (1.0 / 12.0 - s * (1.0 / 360.0 - s * (1.0 / 1260.0 - s / 1680.0))) / z
-}
-
-/// `ln Gamma(y + m) - ln Gamma(m) - y ln(m)`, also for a `y` that is not small beside a large `m`.
-fn ln_rising(y: f64, m: f64) -> f64 {
-    if y > 64.0 && m > 1e5 {
-        return (y + m - 0.5) * (y / m).ln_1p() - y + stirling_error(y + m) - stirling_error(m);
-    }
-    ln_gamma_diff(y, m) - y * m.ln()
-}
-
-/// Evaluate NB2 (`dispersion(mean)`) log-likelihood and derivatives w.r.t. `(eta, theta = ln alpha)`.
-#[inline]
-pub(crate) fn nb2_obs_derivs(y: f64, eta: f64, theta: f64) -> (f64, f64, f64, f64, f64, f64) {
-    let mu = eta.exp();
-    let theta_c = theta.clamp(-35.0, 35.0);
-    let alpha = theta_c.exp();
-    let am = alpha * mu;
-    if am < 1e-12 && alpha < 1e-12 {
-        // Exact Poisson limit as alpha -> 0
-        let ll = y * eta - mu - ln_gamma(y + 1.0);
-        let d_eta = y - mu;
-        let d2_eta = -mu;
-        return (ll, d_eta, 0.0, d2_eta, 0.0, 0.0);
-    }
-    let m = 1.0 / alpha;
-    let one_plus = 1.0 + am;
-    let ln1p = am.ln_1p();
-    // ll = lnGamma(y+m) - lnGamma(m) - lnGamma(y+1) + y*ln(mu) - y*ln(m) - (m+y)*ln(1+a*mu)
-    let lgd = ln_rising(y, m);
-    let ll = lgd - ln_gamma(y + 1.0) + y * eta - (m + y) * ln1p;
-
-    let d_eta = (y - mu) / one_plus;
-    let d2_eta = -mu * (1.0 + alpha * y) / (one_plus * one_plus);
-    let dgd = digamma_diff(y, m);
-    let tgd = trigamma_diff(y, m);
-    let g_theta = -m * (dgd - ln1p + alpha * (mu - y) / one_plus);
-    if am > 1e100 {
-        // The squares below overflow.
-        let (share, rest) = (am / one_plus, mu / one_plus);
-        let d2_theta = -g_theta + m * m * tgd + share * rest;
-        return (ll, -rest, g_theta, 0.0, share * rest, d2_theta);
-    }
-    let d2_eta_theta = -alpha * mu * (y - mu) / (one_plus * one_plus);
-    let d2_theta = -g_theta + m * m * tgd + (alpha * mu * mu + y) / (one_plus * one_plus);
-    (ll, d_eta, g_theta, d2_eta, d2_eta_theta, d2_theta)
-}
-
-/// NB1 (`dispersion(constant)`) of one outcome, with everything that does not depend on `eta`.
-#[derive(Clone, Copy)]
-pub(crate) struct Nb1Row {
-    y: f64,
-    delta: f64,
-    /// `ln(1 / (1 + delta))`.
-    ln_p: f64,
-    ln_factorial: f64,
-}
-
-impl Nb1Row {
-    #[inline]
-    pub(crate) fn new(y: f64, theta: f64) -> Self {
-        let delta = theta.clamp(-35.0, 35.0).exp();
-        Self {
-            y,
-            delta,
-            ln_p: -delta.ln_1p(),
-            ln_factorial: ln_gamma(y + 1.0),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn ll(self, eta: f64) -> f64 {
-        let Self { y, ln_p, .. } = self;
-        let m = eta.exp() / self.delta;
-        // ln(1 - p) = theta + ln_p, and so y * ln(m) + y * ln(1 - p) = y * (eta + ln_p).
-        ln_rising(y, m) - self.ln_factorial + m * ln_p + y * (eta + ln_p)
-    }
-
-    /// The derivatives by `eta` and `theta = ln(delta)`, then the second ones by `eta`, by both and
-    /// by `theta`.
-    #[inline]
-    pub(crate) fn derivs(self, eta: f64) -> [f64; 5] {
-        let Self { y, delta, .. } = self;
-        let mu = eta.exp();
-        let (m, p) = (mu / delta, 1.0 / (1.0 + delta));
-        let d_term = digamma_diff(y, m) + self.ln_p;
-        let t_term = trigamma_diff(y, m);
-        let d_eta = m * d_term;
-        let d2_eta = m * d_term + m * m * t_term;
-        let d_theta = -m * d_term + p * (y - mu);
-        let d2_eta_theta = -m * d_term - m * m * t_term - p * mu;
-        let one_m_p = 1.0 - p;
-        let d2_theta = m * d_term + m * m * t_term + p * (mu - one_m_p * (y - mu));
-        [d_eta, d_theta, d2_eta, d2_eta_theta, d2_theta]
-    }
-}
-
-/// Evaluate NB1 (`dispersion(constant)`) log-likelihood and derivatives w.r.t. `(eta, theta = ln delta)`.
-#[inline]
-pub(crate) fn nb1_obs_derivs(y: f64, eta: f64, theta: f64) -> (f64, f64, f64, f64, f64, f64) {
-    let row = Nb1Row::new(y, theta);
-    if row.delta < 1e-12 {
-        // As good as a Poisson outcome.
-        let mu = eta.exp();
-        return (y * eta - mu - row.ln_factorial, y - mu, 0.0, -mu, 0.0, 0.0);
-    }
-    let [d_eta, d_theta, d2_eta, d2_eta_theta, d2_theta] = row.derivs(eta);
-    (row.ll(eta), d_eta, d_theta, d2_eta, d2_eta_theta, d2_theta)
-}
-
 struct NbregMl<'a> {
     disp: NbDispersion,
     x: &'a DesignRows<'a>,
-    y: &'a [f64],
+    counts: &'a Counts<'a>,
     w: &'a [f64],
     off: &'a [f64],
     n: usize,
@@ -483,24 +374,36 @@ struct NbregMl<'a> {
 }
 
 impl NbregMl<'_> {
-    fn scores(&self, b: &[f64]) -> Vec<f64> {
-        let p = self.px + 1;
+    /// The log likelihood of each row at `b`, with the derivatives if a block has six columns, and
+    /// how many rows have one.
+    fn rows<const K: usize>(
+        &self,
+        b: &[f64],
+    ) -> impl Fn(Range<usize>, &mut Block<K>) -> usize + Sync {
         let theta = b[self.px];
-        let mut s = vec![0.0; self.n * p];
-        let eta = self.x.dots_from(b);
-        for i in 0..self.n {
-            let row = self.x.row(i);
-            let eta = eta(i, self.off[i]);
-            let (_, d_eta, d_theta, _, _, _) = match self.disp {
-                NbDispersion::Mean => nb2_obs_derivs(self.y[i], eta, theta),
-                NbDispersion::Constant => nb1_obs_derivs(self.y[i], eta, theta),
-            };
-            for j in 0..self.px {
-                s[i * p + j] = d_eta * row[j];
+        let mean = matches!(self.disp, NbDispersion::Mean)
+            .then(|| self.counts.mean_dispersion(theta, K > 1));
+        move |rows, terms| {
+            let eta = index_of(self.x, b, self.off, &rows);
+            match &mean {
+                Some(mean) => mean.rows(rows.clone(), &eta, terms),
+                None => {
+                    (self.counts).constant_dispersion(rows.clone(), &eta, theta, terms);
+                }
             }
-            s[i * p + self.px] = d_theta;
+            rows_before(rows.len(), |k| {
+                (-500.0..=500.0).contains(&eta[k]) & terms[0][k].is_finite()
+            })
         }
-        s
+    }
+
+    fn scores(&self, b: &[f64]) -> Vec<f64> {
+        index_scores(self.x, self.n, self.px, self.rows::<6>(b))
+    }
+
+    /// Whether the likelihood is known at `theta`.
+    fn is_inside(theta: f64) -> bool {
+        (-60.0..=40.0).contains(&theta)
     }
 }
 
@@ -510,81 +413,27 @@ impl MlProblem for NbregMl<'_> {
     }
 
     fn loglik(&self, b: &[f64]) -> f64 {
-        let theta = b[self.px];
-        if !(-60.0..=40.0).contains(&theta) {
+        if !Self::is_inside(b[self.px]) {
             return f64::NEG_INFINITY;
         }
-        let mut ll = 0.0;
-        let eta = self.x.dots_from(b);
-        for i in 0..self.n {
-            let eta = eta(i, self.off[i]);
-            if !(-500.0..=500.0).contains(&eta) {
-                return f64::NEG_INFINITY;
-            }
-            let (li, _, _, _, _, _) = match self.disp {
-                NbDispersion::Mean => nb2_obs_derivs(self.y[i], eta, theta),
-                NbDispersion::Constant => nb1_obs_derivs(self.y[i], eta, theta),
-            };
-            if !li.is_finite() {
-                return f64::NEG_INFINITY;
-            }
-            ll += self.w[i] * li;
-        }
-        ll
+        let rows = self.rows::<1>(b);
+        sum_in_order(self.n, self.x.threads(), |own, terms| {
+            let good = rows(own.clone(), terms);
+            multiply(&mut terms[0], &self.w[own]);
+            good
+        })
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
-        let p = self.px + 1;
-        let theta = b[self.px];
-        let mut ll = 0.0;
-        let mut grad = vec![0.0; p];
-        let mut neg_h = vec![0.0; p * p];
-        if !(-60.0..=40.0).contains(&theta) {
-            return MlDerivs {
-                ll: f64::NEG_INFINITY,
-                grad,
-                neg_h,
-            };
+        if !Self::is_inside(b[self.px]) {
+            return no_derivs(self.dim());
         }
-        let eta = self.x.dots_from(b);
-        for i in 0..self.n {
-            let eta = eta(i, self.off[i]);
-            if !(-500.0..=500.0).contains(&eta) {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad,
-                    neg_h,
-                };
-            }
-            let (li, d_eta, d_th, d2_eta, d2_et, d2_th) = match self.disp {
-                NbDispersion::Mean => nb2_obs_derivs(self.y[i], eta, theta),
-                NbDispersion::Constant => nb1_obs_derivs(self.y[i], eta, theta),
-            };
-            if !li.is_finite() {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad,
-                    neg_h,
-                };
-            }
-            let wi = self.w[i];
-            ll += wi * li;
-            let g_eta = wi * d_eta;
-            grad[self.px] += wi * d_th;
-            let nh_ee = -wi * d2_eta;
-            let nh_et = -wi * d2_et;
-            neg_h[self.px * p + self.px] += -wi * d2_th;
-            self.x.add_row(i, g_eta, 1.0, &mut grad);
-            self.x.add_column(i, nh_et, &mut neg_h[self.px..], p);
-            self.x.add_upper(i, nh_ee, &mut neg_h, p);
-        }
-        for a in 0..self.px {
-            neg_h[self.px * p + a] = neg_h[a * p + self.px];
-            for c in (a + 1)..self.px {
-                neg_h[c * p + a] = neg_h[a * p + c];
-            }
-        }
-        MlDerivs { ll, grad, neg_h }
+        let rows = self.rows::<6>(b);
+        index_derivs(self.x, self.n, self.px, |own, terms| {
+            let good = rows(own.clone(), terms);
+            weigh(&self.w[own], 2, terms);
+            good
+        })
     }
 }
 
@@ -620,7 +469,7 @@ fn fit_nbreg(
 ) -> Result<Option<(MlFit, MlFit)>, SessionError> {
     let NbregMl {
         x,
-        y,
+        counts,
         w,
         off,
         n,
@@ -628,12 +477,12 @@ fn fit_nbreg(
         ..
     } = *prob;
     let last = px - 1;
-    let total: f64 = y.iter().zip(w).map(|(y, w)| y * w).sum();
+    let total: f64 = counts.y.iter().zip(w).map(|(y, w)| y * w).sum();
     let exposure: f64 = off.iter().zip(w).map(|(off, w)| off.exp() * w).sum();
     let cons = (total / exposure).ln();
     let ones = vec![1.0; n];
     let prob0 = NbregMl {
-        x: &DesignRows::all(&ones, n, 1),
+        x: &DesignRows::all(&ones, n, 1).with_threads(x.threads()),
         px: 1,
         ..*prob
     };
@@ -642,7 +491,7 @@ fn fit_nbreg(
     };
     let poisson = PoissonMl {
         x,
-        y,
+        counts,
         w,
         off,
         n,
@@ -655,10 +504,10 @@ fn fit_nbreg(
             b[last] -= (1.0 - poisson.derivs(&b).grad[last] / total).ln();
         }
         let MlDerivs { grad, neg_h, .. } = poisson.derivs(&b);
-        let Some(inverse) = invert_sym(&neg_h, px) else {
+        let Some(inverse) = InverseInformation::of(&neg_h, px) else {
             return Ok(None);
         };
-        let step = mat_vec(&inverse, &grad, px);
+        let step = inverse.times(&grad);
         b.iter_mut().zip(&step).for_each(|(b, step)| *b += step);
     }
     let wsum: f64 = w.iter().sum();
@@ -687,8 +536,9 @@ fn maximize_nbreg(
     cancel: &crate::session::CancelToken,
 ) -> Result<Option<MlFit>, SessionError> {
     let p = b.len();
+    let _cells = small_model(p);
     let newton = |at: &MlDerivs| {
-        let step = mat_vec(&invert_sym(&at.neg_h, p)?, &at.grad, p);
+        let step = InverseInformation::of(&at.neg_h, p)?.times(&at.grad);
         let size: f64 = step.iter().zip(&at.grad).map(|(s, g)| s * g).sum();
         (size >= 0.0).then_some((step, size))
     };
@@ -697,6 +547,8 @@ fn maximize_nbreg(
         return Ok(None);
     };
     let (mut iterations, mut converged) = (0, false);
+    let mut decisions = Decisions::default();
+    let mut drift = Drift::new(false);
     while iterations < max_iter && !converged {
         cancel.check()?;
         iterations += 1;
@@ -706,7 +558,7 @@ fn maximize_nbreg(
         };
         let mut scale = 1.0;
         let mut ll = prob.loglik(&at(scale));
-        while ll.is_nan() || ll < cur.ll - 1e-13 * cur.ll.abs() {
+        while !decisions.is_no_loss(ll, cur.ll, 1e-13 * cur.ll.abs()) {
             scale /= 2.0;
             if scale < 1e-4 {
                 return Ok(None);
@@ -716,7 +568,7 @@ fn maximize_nbreg(
         let mut more = 0.125;
         while scale >= 1.0 {
             let further = prob.loglik(&at(scale + more));
-            if further.is_nan() || further <= ll {
+            if !decisions.is_gain(further, ll) {
                 break;
             }
             ll = further;
@@ -729,14 +581,23 @@ fn maximize_nbreg(
             most.max((c - b).abs() / (b.abs() + 1.0))
         });
         let last = cur.ll;
-        b = next;
-        cur = prob.derivs(&b);
+        let at_next = prob.derivs(&next);
+        drift.step((&b, &cur.neg_h), (&next, &at_next.neg_h), scale);
+        (b, cur) = (next, at_next);
+        if b[p - 1] < -10.9 {
+            // Close to no dispersion at all, where the likelihoods differ by rounding.
+            doubt();
+            settled()?;
+        }
         let Some((next_step, size)) = newton(&cur).filter(|_| b[p - 1] > -11.0) else {
             return Ok(None);
         };
         step = next_step;
         let gain = (cur.ll - last).abs() / (last.abs() + 1.0);
-        converged = (change <= 1e-6 || gain <= 1e-7) && size < 1e-5;
+        let is_at_most = |value, limit| decisions.is_below(value, limit) || value == limit;
+        converged =
+            (is_at_most(change, 1e-6) || is_at_most(gain, 1e-7)) && decisions.is_below(size, 1e-5);
+        settled()?;
     }
     // Iterations ran out, and not because of a small `iterate()`.
     let gave_up = !converged && max_iter >= 300;
@@ -750,7 +611,9 @@ fn maximize_nbreg(
 
 /// Execute `nbreg depvar [indepvars] [if] [in] [weight] [, options]`.
 pub fn exec_nbreg(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
-    with_ts_columns(session, true, |session| exec_nbreg_inner(session, rest))
+    settle(session, |session| {
+        with_ts_columns(session, true, |session| exec_nbreg_inner(session, rest))
+    })
 }
 
 fn exec_nbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
@@ -905,14 +768,21 @@ fn exec_nbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     let n = data.sample.n_kept();
     let all_rows: Vec<usize> = (0..n).collect();
     let kept_cols = screen_collinear(&mut data.expanded, &all_rows, &data.w, false);
-    let x = DesignRows::gather(&data.expanded, &all_rows, &kept_cols);
+    let threads = likelihood_threads(n, session);
+    let x = DesignRows::gather_with_threads(&data.expanded, &all_rows, &kept_cols, threads);
+    let counts = Counts::new(&data.y, threads);
     let px = kept_cols.len();
     let cancel = session.cancel_token().clone();
 
+    if constraints.is_some() {
+        // Their notes are printed once.
+        reject_blocks();
+    }
+    reject_blocks_for_groups(session, &vce, &data.sample, px, &x);
     // Comparison Poisson fit (for ll_c and starting values)
     let (b_pois, ll_pois) = fit_poisson_quick(
         &x,
-        &data.y,
+        &counts,
         &data.w,
         &off_vec,
         n,
@@ -925,7 +795,7 @@ fn exec_nbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     let prob = NbregMl {
         disp,
         x: &x,
-        y: &data.y,
+        counts: &counts,
         w: &data.w,
         off: &off_vec,
         n,
@@ -967,13 +837,13 @@ fn exec_nbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     // Constant-only null NB fit (for ll_0 and rank0) when constant is included
     let (ll_0, rank0) = if is_free && include_constant {
         let ones = vec![1.0; n];
-        let ones = DesignRows::all(&ones, n, 1);
+        let ones = DesignRows::all(&ones, n, 1).with_threads(threads);
         let (b0_p, ll_pois0) =
-            fit_poisson_quick(&ones, &data.y, &data.w, &off_vec, n, 1, true, &cancel)?;
+            fit_poisson_quick(&ones, &counts, &data.w, &off_vec, n, 1, true, &cancel)?;
         let prob0 = NbregMl {
             disp,
             x: &ones,
-            y: &data.y,
+            counts: &counts,
             w: &data.w,
             off: &off_vec,
             n,
@@ -1011,6 +881,10 @@ fn exec_nbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     // Boundary check: if NB did not improve over Poisson, dispersion is at boundary -> 0.
     // Zero the boundary dispersion row/col of V and drop e(rank) by 1 (matching Stata 19.5
     // across OIM, OPG, robust, and cluster; `outreg.rs::p_value` guards zero SE).
+    if fit.b[px] < -11.0 {
+        // The two likelihoods differ by rounding.
+        doubt();
+    }
     let at_boundary = is_free && fit.derivs.ll <= ll_pois + 1e-10 && fit.b[px] < -12.0;
     if at_boundary {
         fit.b[..px].copy_from_slice(&b_pois[..px]);
@@ -1034,7 +908,11 @@ fn exec_nbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         VceSpec::Cluster(cv) => Some(cluster_groups(session, cv, &data.sample, &all_rows)?),
         _ => None,
     };
-    let scores = prob.scores(&fit.b);
+    let scores = if needs_scores(&vce) {
+        prob.scores(&fit.b)
+    } else {
+        Vec::new()
+    };
     let groups = clusters.as_ref().map(|(ids, g)| (ids.as_slice(), *g));
     let (v_act, rank_act) = if let Some(r) = &restricted {
         let v = match &vce {
@@ -1053,14 +931,15 @@ fn exec_nbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         let mut b_lim = fit.b.clone();
         b_lim[px] = -35.0;
         let derivs_lim = prob.derivs(&b_lim);
-        let scores_lim = prob.scores(&b_lim);
         let mut neg_h_x = vec![0.0; px * px];
         for a in 0..px {
             neg_h_x[a * px..(a + 1) * px].copy_from_slice(&derivs_lim.neg_h[a * p..a * p + px]);
         }
-        let mut scores_x = vec![0.0; n * px];
-        for i in 0..n {
-            scores_x[i * px..(i + 1) * px].copy_from_slice(&scores_lim[i * p..i * p + px]);
+        let mut scores_x = Vec::new();
+        if needs_scores(&vce) {
+            for row in prob.scores(&b_lim).chunks_exact(p) {
+                scores_x.extend_from_slice(&row[..px]);
+            }
         }
         let (v_x, rank_x) = compute_vce(
             &neg_h_x,
@@ -1288,7 +1167,7 @@ fn exec_nbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
 struct GnbregMl<'a> {
     x: &'a DesignRows<'a>,
     z: &'a DesignRows<'a>,
-    y: &'a [f64],
+    counts: &'a Counts<'a>,
     w: &'a [f64],
     off: &'a [f64],
     n: usize,
@@ -1297,22 +1176,33 @@ struct GnbregMl<'a> {
 }
 
 impl GnbregMl<'_> {
-    /// The index and `ln(alpha)` as functions of the row.
-    fn indices<'s>(&'s self, b: &'s [f64]) -> impl Fn(usize) -> (f64, f64) + 's {
-        let eta = self.x.index(&b[..self.px]);
-        let theta = self.z.index(&b[self.px..]);
-        move |i| (eta.at(i, self.off[i]), theta.at(i, 0.0))
+    /// The log likelihood of the `rows` at `b`, with the derivatives if a block has six columns, and
+    /// how many of them have one.
+    fn rows<const K: usize>(&self, b: &[f64], rows: Range<usize>, terms: &mut Block<K>) -> usize {
+        let (b, a) = b.split_at(self.px);
+        let eta = index_of(self.x, b, self.off, &rows);
+        let mut theta = [0.0; ROWS];
+        self.z.add_dots(rows.clone(), a, &mut theta[..rows.len()]);
+        (self.counts).own_dispersions(rows.clone(), &eta, &theta, terms);
+        rows_before(rows.len(), |k| {
+            (eta[k].abs() <= 500.0) & (-60.0..=40.0).contains(&theta[k]) & terms[0][k].is_finite()
+        })
     }
 
     fn scores(&self, b: &[f64]) -> Vec<f64> {
-        let at = self.indices(b);
         let mut s = Vec::with_capacity(self.n * self.dim());
-        for i in 0..self.n {
-            let (eta, theta) = at(i);
-            let (_, d_eta, d_th, _, _, _) = nb2_obs_derivs(self.y[i], eta, theta);
-            s.extend(self.x.row(i).iter().map(|x| d_eta * x));
-            s.extend(self.z.row(i).iter().map(|z| d_th * z));
-        }
+        // The rows without a likelihood have scores all the same.
+        let compute = |rows: Range<usize>, terms: &mut Block<6>| {
+            self.rows(b, rows.clone(), terms);
+            rows.len()
+        };
+        in_row_order(self.n, self.x.threads(), compute, |rows, terms| {
+            for (k, i) in rows.enumerate() {
+                let (d_eta, d_theta) = (terms[1][k], terms[2][k]);
+                s.extend(self.x.row(i).iter().map(|x| d_eta * x));
+                s.extend(self.z.row(i).iter().map(|z| d_theta * z));
+            }
+        });
         s
     }
 }
@@ -1323,88 +1213,47 @@ impl MlProblem for GnbregMl<'_> {
     }
 
     fn loglik(&self, b: &[f64]) -> f64 {
-        let mut ll = 0.0;
-        let at = self.indices(b);
-        for i in 0..self.n {
-            let (eta, theta) = at(i);
-            if !eta.is_finite() || eta.abs() > 500.0 || !(-60.0..=40.0).contains(&theta) {
-                return f64::NEG_INFINITY;
-            }
-            let (li, _, _, _, _, _) = nb2_obs_derivs(self.y[i], eta, theta);
-            if !li.is_finite() {
-                return f64::NEG_INFINITY;
-            }
-            ll += self.w[i] * li;
-        }
-        ll
+        sum_in_order(self.n, self.x.threads(), |rows, terms| {
+            let good = self.rows(b, rows.clone(), terms);
+            multiply(&mut terms[0], &self.w[rows]);
+            good
+        })
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
+        let (x, z) = (self.x, self.z);
         let (px, p) = (self.px, self.px + self.pz);
         let mut ll = 0.0;
         let mut grad = vec![0.0; p];
         let mut neg_h = vec![0.0; p * p];
-        let (x, z) = (self.x, self.z);
-        let few = px < FEW_COLS && self.pz < FEW_COLS;
-        let mut xx = x.products(x, Cells::Upper);
-        let mut xz = x.products(z, Cells::All);
-        let mut zz = z.products(z, Cells::Upper);
-        let at = self.indices(b);
-        for i in 0..self.n {
-            let (eta, theta) = at(i);
-            if !eta.is_finite() || eta.abs() > 500.0 || !(-60.0..=40.0).contains(&theta) {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad,
-                    neg_h,
-                };
-            }
-            let (li, d_eta, d_th, d2_eta, d2_et, d2_th) = nb2_obs_derivs(self.y[i], eta, theta);
-            if !li.is_finite() {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad,
-                    neg_h,
-                };
-            }
-            let wi = self.w[i];
-            ll += wi * li;
-            if few {
-                let (x, z) = (x.row(i), z.row(i));
-                let (d_eta, d2_eta, d2_et) = (wi * d_eta, -wi * d2_eta, -wi * d2_et);
-                for (a, xa) in x.iter().enumerate() {
-                    grad[a] += d_eta * xa;
-                    let (row, fx, fz) = (&mut neg_h[a * p..][..p], d2_eta * xa, d2_et * xa);
-                    let row = row.split_at_mut(px);
-                    row.0[a..]
-                        .iter_mut()
-                        .zip(&x[a..])
-                        .for_each(|(h, x)| *h += fx * x);
-                    row.1.iter_mut().zip(&*z).for_each(|(h, z)| *h += fz * z);
-                }
-                let (d_th, d2_th) = (wi * d_th, -wi * d2_th);
-                for (a, za) in z.iter().enumerate() {
-                    grad[px + a] += d_th * za;
-                    let (row, fz) = (&mut neg_h[(px + a) * p + px..][..self.pz], d2_th * za);
-                    row[a..]
-                        .iter_mut()
-                        .zip(&z[a..])
-                        .for_each(|(h, z)| *h += fz * z);
-                }
-                continue;
-            }
-            x.add_row(i, wi * d_eta, 1.0, &mut grad[..px]);
-            z.add_row(i, wi * d_th, 1.0, &mut grad[px..]);
-            xx.add(i, -wi * d2_eta);
-            xz.add(i, -wi * d2_et);
-            zz.add(i, -wi * d2_th);
-        }
-        if !few {
-            xx.finish(&mut neg_h, p);
+        let mut xx = x.block_products(x, Cells::Upper);
+        let mut xz = x.block_products(z, Cells::All);
+        let mut zz = z.block_products(z, Cells::Upper);
+        let compute = |rows: Range<usize>, terms: &mut Block<6>| {
+            let good = self.rows(b, rows.clone(), terms);
+            weigh(&self.w[rows], 2, terms);
+            good
+        };
+        let all = in_row_order(self.n, x.threads(), compute, |rows, terms| {
+            let [li, d_eta, d_theta, d2_eta, d2_both, d2_theta] =
+                terms.each_ref().map(|v| &v[..rows.len()]);
+            add_up(&mut ll, li);
+            add_index(x, px, &rows, d_eta, &mut grad);
+            add_index(z, self.pz, &rows, d_theta, &mut grad[px..]);
+            xx.add(rows.start, d2_eta, &mut neg_h, p);
             if self.pz > 0 {
-                xz.finish(&mut neg_h[px..], p);
-                zz.finish(&mut neg_h[px * p + px..], p);
+                xz.add(rows.start, d2_both, &mut neg_h[px..], p);
+                zz.add(rows.start, d2_theta, &mut neg_h[px * p + px..], p);
             }
+        });
+        if !all {
+            ll = f64::NEG_INFINITY;
+            return MlDerivs { ll, grad, neg_h };
+        }
+        xx.finish(&mut neg_h, p);
+        if self.pz > 0 {
+            xz.finish(&mut neg_h[px..], p);
+            zz.finish(&mut neg_h[px * p + px..], p);
         }
         for a in 0..p {
             for c in (a + 1)..p {
@@ -1559,11 +1408,12 @@ fn exec_gnbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     let threads = likelihood_threads(n, session);
     let x = DesignRows::of(x, n, px, threads);
     let z = DesignRows::of(z, n, pz, threads);
+    let counts = Counts::new(&data.y, threads);
     let cancel = session.cancel_token().clone();
 
     let (b_pois, _) = fit_poisson_quick(
         &x,
-        &data.y,
+        &counts,
         &data.w,
         &off_vec,
         n,
@@ -1574,7 +1424,7 @@ fn exec_gnbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     let nb_init_prob = NbregMl {
         disp: NbDispersion::Mean,
         x: &x,
-        y: &data.y,
+        counts: &counts,
         w: &data.w,
         off: &off_vec,
         n,
@@ -1590,7 +1440,7 @@ fn exec_gnbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     let prob = GnbregMl {
         x: &x,
         z: &z,
-        y: &data.y,
+        counts: &counts,
         w: &data.w,
         off: &off_vec,
         n,
@@ -1602,8 +1452,8 @@ fn exec_gnbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     // Null model: constant-only mean equation, full lnalpha equation (matches Stata gnbreg ll_0)
     let ll_0 = if include_constant {
         let ones = vec![1.0; n];
-        let one = DesignRows::all(&ones, n, 1);
-        let (b0_p, _) = fit_poisson_quick(&one, &data.y, &data.w, &off_vec, n, 1, true, &cancel)?;
+        let one = DesignRows::all(&ones, n, 1).with_threads(threads);
+        let (b0_p, _) = fit_poisson_quick(&one, &counts, &data.w, &off_vec, n, 1, true, &cancel)?;
         let mut init0 = b0_p;
         init0.resize(1 + pz, 0.0);
         if pz > 0 {
@@ -1612,7 +1462,7 @@ fn exec_gnbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
         let prob0 = GnbregMl {
             x: &one,
             z: &z,
-            y: &data.y,
+            counts: &counts,
             w: &data.w,
             off: &off_vec,
             n,
@@ -1632,7 +1482,11 @@ fn exec_gnbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
         VceSpec::Cluster(cv) => Some(cluster_groups(session, cv, &data.sample, &all_rows)?),
         _ => None,
     };
-    let scores = prob.scores(&fit.b);
+    let scores = if needs_scores(&vce) {
+        prob.scores(&fit.b)
+    } else {
+        Vec::new()
+    };
     let (v_act, rank_act) = compute_vce(
         &fit.derivs.neg_h,
         &scores,
@@ -1777,8 +1631,8 @@ fn exec_gnbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
 // ---------------------------------------------------------------------------------------------
 
 struct ZtpMl<'a> {
-    x: &'a [f64],
-    y: &'a [f64],
+    x: &'a DesignRows<'a>,
+    counts: &'a Counts<'a>,
     w: &'a [f64],
     off: &'a [f64],
     n: usize,
@@ -1787,21 +1641,47 @@ struct ZtpMl<'a> {
 
 impl ZtpMl<'_> {
     fn scores(&self, b: &[f64]) -> Vec<f64> {
-        let mut s = vec![0.0; self.n * self.p];
+        let mut s = Vec::with_capacity(self.n * self.p);
+        let eta = self.x.dots_from(b);
         for i in 0..self.n {
-            let row = &self.x[i * self.p..(i + 1) * self.p];
-            let mut eta = self.off[i];
-            for j in 0..self.p {
-                eta += row[j] * b[j];
-            }
-            let mu = eta.exp();
+            let mu = eta(i, self.off[i]).exp();
             let q = if mu > 500.0 { 0.0 } else { 1.0 / mu.exp_m1() };
-            let d1 = self.y[i] - mu * (1.0 + q);
-            for j in 0..self.p {
-                s[i * self.p + j] = d1 * row[j];
-            }
+            let d1 = self.counts.y[i] - mu * (1.0 + q);
+            s.extend(self.x.row(i).iter().map(|x| d1 * x));
         }
         s
+    }
+
+    /// The weighted log likelihood of the `rows` in the first of the `terms`, then its derivatives
+    /// by the index, the second one times -1, if there is space for them; and how many rows have
+    /// them.
+    fn rows<const K: usize>(&self, b: &[f64], rows: Range<usize>, terms: &mut Block<K>) -> usize {
+        let (n, w) = (rows.len(), &self.w[rows.clone()]);
+        let eta = index_of(self.x, b, self.off, &rows);
+        let mut mu = [0.0; ROWS];
+        self.counts
+            .poisson(rows.clone(), &eta, &mut mu, &mut terms[0]);
+        // Without a truncation where a zero outcome is nearly impossible.
+        let certain = |k: usize| mu[k] > 50.0;
+        let mut ln_positive = mu.map(|mu| -mu);
+        vmath::exp_m1(&mut ln_positive[..n]);
+        ln_positive[..n].iter_mut().for_each(|v| *v = -*v);
+        vmath::ln(&mut ln_positive[..n]);
+        for k in 0..n {
+            let ln_positive = if certain(k) { 0.0 } else { ln_positive[k] };
+            terms[0][k] = w[k] * (terms[0][k] - ln_positive);
+        }
+        if let [_, slope, curve] = &mut terms[..] {
+            let mut q = mu;
+            vmath::exp_m1(&mut q[..n]);
+            for (k, y) in self.counts.y[rows].iter().enumerate() {
+                let (mu, q) = (mu[k], if certain(k) { 0.0 } else { 1.0 / q[k] });
+                slope[k] = w[k] * (y - mu * (1.0 + q));
+                // d^2 ll / d eta^2 = -mu*(1+q) + mu^2*q*(1+q) = -mu*(1+q)*(1 - mu*q)
+                curve[k] = w[k] * mu * (1.0 + q) * (1.0 - mu * q);
+            }
+        }
+        rows_before(n, |k| (-500.0..=500.0).contains(&eta[k]))
     }
 }
 
@@ -1811,69 +1691,22 @@ impl MlProblem for ZtpMl<'_> {
     }
 
     fn loglik(&self, b: &[f64]) -> f64 {
-        let mut ll = 0.0;
-        for i in 0..self.n {
-            let row = &self.x[i * self.p..(i + 1) * self.p];
-            let mut eta = self.off[i];
-            for j in 0..self.p {
-                eta += row[j] * b[j];
-            }
-            if !(-500.0..=500.0).contains(&eta) {
-                return f64::NEG_INFINITY;
-            }
-            let mu = eta.exp();
-            let ln_1m_em = if mu > 50.0 {
-                0.0
-            } else {
-                (-(-mu).exp_m1()).ln()
-            };
-            ll += self.w[i] * (self.y[i] * eta - mu - ln_gamma(self.y[i] + 1.0) - ln_1m_em);
-        }
-        ll
+        let compute = |rows: Range<usize>, terms: &mut Block<1>| self.rows(b, rows, terms);
+        sum_in_order(self.n, self.x.threads(), compute)
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
-        let mut ll = 0.0;
-        let mut grad = vec![0.0; self.p];
-        let mut neg_h = vec![0.0; self.p * self.p];
-        for i in 0..self.n {
-            let row = &self.x[i * self.p..(i + 1) * self.p];
-            let mut eta = self.off[i];
-            for j in 0..self.p {
-                eta += row[j] * b[j];
-            }
-            if !(-500.0..=500.0).contains(&eta) {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad,
-                    neg_h,
-                };
-            }
-            let mu = eta.exp();
-            let (ln_1m_em, q) = if mu > 50.0 {
-                (0.0, 0.0)
-            } else {
-                ((-(-mu).exp_m1()).ln(), 1.0 / mu.exp_m1())
-            };
-            let wi = self.w[i];
-            ll += wi * (self.y[i] * eta - mu - ln_gamma(self.y[i] + 1.0) - ln_1m_em);
-            let d1 = wi * (self.y[i] - mu * (1.0 + q));
-            // d^2 ll / d eta^2 = -mu*(1+q) + mu^2*q*(1+q) = -mu*(1+q)*(1 - mu*q)
-            let nh = wi * mu * (1.0 + q) * (1.0 - mu * q);
-            for a in 0..self.p {
-                grad[a] += d1 * row[a];
-                let fa = nh * row[a];
-                for c in a..self.p {
-                    neg_h[a * self.p + c] += fa * row[c];
-                }
-            }
-        }
-        for a in 0..self.p {
-            for c in (a + 1)..self.p {
-                neg_h[c * self.p + a] = neg_h[a * self.p + c];
-            }
-        }
-        MlDerivs { ll, grad, neg_h }
+        let compute = |rows: Range<usize>, terms: &mut Block<3>| self.rows(b, rows, terms);
+        let mut sums = IndexSums::new(self.x, self.n, self.p, false);
+        let all = in_row_order(
+            self.n,
+            self.x.threads(),
+            compute,
+            |rows, [ll, slope, curve]| {
+                sums.add(rows, [ll, slope, &[], curve, &[], &[]]);
+            },
+        );
+        if all { sums.finish() } else { sums.refused() }
     }
 }
 
@@ -2004,13 +1837,16 @@ fn exec_ztp_inner(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     let n = data.sample.n_kept();
     let all_rows: Vec<usize> = (0..n).collect();
     let kept_cols = screen_collinear(&mut data.expanded, &all_rows, &data.w, false);
-    let x = gather_x(&data.expanded, &all_rows, &kept_cols);
+    let entries = gather_x(&data.expanded, &all_rows, &kept_cols);
     let px = kept_cols.len();
+    let threads = likelihood_threads(n, session);
+    let x = DesignRows::all(&entries, n, px).with_threads(threads);
     let cancel = session.cancel_token().clone();
 
+    let counts = Counts::new(&data.y, threads);
     let (b_pois, _) = fit_poisson_quick(
-        &DesignRows::all(&x, n, px),
-        &data.y,
+        &x,
+        &counts,
         &data.w,
         &off_vec,
         n,
@@ -2020,7 +1856,7 @@ fn exec_ztp_inner(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     )?;
     let prob = ZtpMl {
         x: &x,
-        y: &data.y,
+        counts: &counts,
         w: &data.w,
         off: &off_vec,
         n,
@@ -2032,11 +1868,11 @@ fn exec_ztp_inner(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     // intercept `ln(sum(w*y) / sum(w*exp(off)))`.
     let ll_0 = if include_constant {
         let ones = vec![1.0; n];
-        let one = DesignRows::all(&ones, n, 1);
-        let (b0_p, _) = fit_poisson_quick(&one, &data.y, &data.w, &off_vec, n, 1, true, &cancel)?;
+        let one = DesignRows::all(&ones, n, 1).with_threads(threads);
+        let (b0_p, _) = fit_poisson_quick(&one, &counts, &data.w, &off_vec, n, 1, true, &cancel)?;
         let prob0 = ZtpMl {
-            x: &ones,
-            y: &data.y,
+            x: &one,
+            counts: &counts,
             w: &data.w,
             off: &off_vec,
             n,
@@ -2053,7 +1889,11 @@ fn exec_ztp_inner(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         VceSpec::Cluster(cv) => Some(cluster_groups(session, cv, &data.sample, &all_rows)?),
         _ => None,
     };
-    let scores = prob.scores(&fit.b);
+    let scores = if needs_scores(&vce) {
+        prob.scores(&fit.b)
+    } else {
+        Vec::new()
+    };
     let (v_act, rank_act) = compute_vce(
         &fit.derivs.neg_h,
         &scores,
@@ -2287,32 +2127,6 @@ fn tnb_surv_and_grad(trunc: usize, eta: f64, theta: f64, disp: NbDispersion) -> 
     }
 }
 
-/// Evaluate truncated NB observation log-likelihood.
-fn tnb_obs_ll(y: f64, trunc: usize, eta: f64, theta: f64, disp: NbDispersion) -> f64 {
-    let (base_ll, _, _, _, _, _) = match disp {
-        NbDispersion::Mean => nb2_obs_derivs(y, eta, theta),
-        NbDispersion::Constant => nb1_obs_derivs(y, eta, theta),
-    };
-    let (ln_surv, _, _) = tnb_surv_and_grad(trunc, eta, theta, disp);
-    base_ll - ln_surv
-}
-
-/// Evaluate truncated NB observation log-likelihood and gradient w.r.t. `(eta, theta)`.
-fn tnb_obs_ll_and_grad(
-    y: f64,
-    trunc: usize,
-    eta: f64,
-    theta: f64,
-    disp: NbDispersion,
-) -> (f64, f64, f64) {
-    let (base_ll, d_eta, d_th, _, _, _) = match disp {
-        NbDispersion::Mean => nb2_obs_derivs(y, eta, theta),
-        NbDispersion::Constant => nb1_obs_derivs(y, eta, theta),
-    };
-    let (ln_surv, ds_eta, ds_th) = tnb_surv_and_grad(trunc, eta, theta, disp);
-    (base_ll - ln_surv, d_eta - ds_eta, d_th - ds_th)
-}
-
 /// General left-truncated Poisson ML (`Y > trunc_i`) used for `tnbreg`'s comparison model `e(ll_c)`
 /// when `trunc_i > 0` for any observation.
 struct TruncPoisMl<'a> {
@@ -2412,8 +2226,8 @@ impl MlProblem for TruncPoisMl<'_> {
 
 struct TnbregMl<'a> {
     disp: NbDispersion,
-    x: &'a [f64],
-    y: &'a [f64],
+    x: &'a DesignRows<'a>,
+    counts: &'a Counts<'a>,
     trunc: &'a [usize],
     w: &'a [f64],
     off: &'a [f64],
@@ -2421,25 +2235,141 @@ struct TnbregMl<'a> {
     px: usize,
 }
 
+/// Steps of the numerical second derivatives of [`tnb_surv_and_grad`].
+const TNB_STEP: f64 = 1e-5;
+const TNB_LONG_STEP: f64 = 1e-4;
+
 impl TnbregMl<'_> {
-    fn scores(&self, b: &[f64]) -> Vec<f64> {
-        let p = self.px + 1;
-        let theta = b[self.px];
-        let mut s = vec![0.0; self.n * p];
-        for i in 0..self.n {
-            let row = &self.x[i * self.px..(i + 1) * self.px];
-            let mut eta = self.off[i];
-            for j in 0..self.px {
-                eta += row[j] * b[j];
+    /// Whether the likelihood is known at `theta`.
+    fn is_inside(theta: f64) -> bool {
+        (-50.0..=40.0).contains(&theta)
+    }
+
+    /// The numbers of [`tnb_surv_and_grad`] for the `rows`, as many as there is space for.
+    fn truncation(&self, rows: &Range<usize>, eta: &Column, theta: f64, out: &mut [Column]) {
+        let mut mu = *eta;
+        let mu = &mut mu[..rows.len()];
+        vmath::exp(mu);
+        let needs_one = ln_positive(self.disp, theta, mu, out);
+        for (k, &trunc) in self.trunc[rows.clone()].iter().enumerate() {
+            if trunc > 0 || needs_one[k] {
+                let (ll, by_eta, by_theta) = tnb_surv_and_grad(trunc, eta[k], theta, self.disp);
+                let row = [ll, by_eta, by_theta];
+                out.iter_mut().zip(row).for_each(|(out, v)| out[k] = v);
             }
-            let (_, d_eta, d_th) =
-                tnb_obs_ll_and_grad(self.y[i], self.trunc[i], eta, theta, self.disp);
-            for j in 0..self.px {
-                s[i * p + j] = d_eta * row[j];
-            }
-            s[i * p + self.px] = d_th;
         }
-        s
+    }
+
+    /// The second derivatives of `ln_surv`, that of [`tnb_surv_and_grad`], by the index, by both and
+    /// by `theta` (without nested differences of differences) for a truncation above 0.
+    fn curvature(&self, trunc: usize, eta: f64, theta: f64, ln_surv: f64) -> [f64; 3] {
+        let (h_e, h_t) = (TNB_STEP, TNB_LONG_STEP);
+        let inv2e = 0.5 / h_e;
+        let inv_h2 = 1.0 / (h_t * h_t);
+        let inv_4h2 = 0.25 / (h_e * h_t);
+        let s_val = |e: f64, t: f64| -> f64 {
+            let a = (trunc + 1) as f64;
+            let par = t.clamp(-35.0, 35.0).exp();
+            let mu = e.exp();
+            let (r, pr) = match self.disp {
+                NbDispersion::Mean => (1.0 / par, (par * mu) / (1.0 + par * mu)),
+                NbDispersion::Constant => (mu / par, par / (1.0 + par)),
+            };
+            ln_reg_beta_i(pr, a, r)
+        };
+        let s_ee = match self.disp {
+            NbDispersion::Mean => {
+                let (_, dse_ep, _) = tnb_surv_and_grad(trunc, eta + h_e, theta, self.disp);
+                let (_, dse_em, _) = tnb_surv_and_grad(trunc, eta - h_e, theta, self.disp);
+                (dse_ep - dse_em) * inv2e
+            }
+            NbDispersion::Constant => {
+                (s_val(eta + h_t, theta) - 2.0 * ln_surv + s_val(eta - h_t, theta)) * inv_h2
+            }
+        };
+        let s_tt = (s_val(eta, theta + h_t) - 2.0 * ln_surv + s_val(eta, theta - h_t)) * inv_h2;
+        let s_et = (s_val(eta + h_e, theta + h_t)
+            - s_val(eta + h_e, theta - h_t)
+            - s_val(eta - h_e, theta + h_t)
+            + s_val(eta - h_e, theta - h_t))
+            * inv_4h2;
+        [s_ee, s_et, s_tt]
+    }
+
+    /// The log likelihood of the `rows`, then its first derivatives by the index and `theta` and
+    /// the second ones, times -1, if there is space for them; and how many rows have a likelihood.
+    /// `untruncated` has the model without the truncation if its dispersion depends on the mean.
+    fn rows<const K: usize>(
+        &self,
+        b: &[f64],
+        untruncated: Option<&MeanDispersion<'_>>,
+        rows: Range<usize>,
+        terms: &mut Block<K>,
+    ) -> usize {
+        let (n, theta) = (rows.len(), b[self.px]);
+        let eta = index_of(self.x, b, self.off, &rows);
+        let mut base = [[0.0; ROWS]; 6];
+        let base = &mut base[..if K > 1 { 6 } else { 1 }];
+        match untruncated {
+            Some(model) => model.rows(rows.clone(), &eta, base),
+            None => (self.counts).constant_dispersion(rows.clone(), &eta, theta, base),
+        }
+        let mut surv = [[0.0; ROWS]; 3];
+        self.truncation(&rows, &eta, theta, &mut surv[..K.min(3)]);
+        for ((term, base), surv) in terms.iter_mut().zip(&*base).zip(&surv) {
+            for k in 0..n {
+                term[k] = base[k] - surv[k];
+            }
+        }
+        if let ([_, _, _, nh_ee, nh_et, nh_tt], [_, _, _, ee, et, tt]) = (&mut terms[..], &*base) {
+            // Analytic first derivatives, and so crisp central differences.
+            let moved = |by: f64, theta: f64| {
+                let mut moved = [[0.0; ROWS]; 3];
+                self.truncation(&rows, &eta.map(|eta| eta + by), theta, &mut moved);
+                moved
+            };
+            let h = TNB_STEP;
+            let inv2 = 0.5 / h;
+            let differs = |k: usize| {
+                self.trunc[rows.start + k] > 0 && theta.clamp(-35.0, 35.0).exp() >= 1e-12
+            };
+            if !(0..n).all(differs) {
+                let [_, ep, tp] = moved(h, theta);
+                let [_, em, tm] = moved(-h, theta);
+                let [_, e_up, t_up] = moved(0.0, theta + h);
+                let [_, e_down, t_down] = moved(0.0, theta - h);
+                for k in 0..n {
+                    nh_ee[k] = (ep[k] - em[k]) * inv2;
+                    nh_et[k] = 0.5 * ((tp[k] - tm[k]) * inv2 + (e_up[k] - e_down[k]) * inv2);
+                    nh_tt[k] = (t_up[k] - t_down[k]) * inv2;
+                }
+            }
+            for k in (0..n).filter(|&k| differs(k)) {
+                let trunc = self.trunc[rows.start + k];
+                [nh_ee[k], nh_et[k], nh_tt[k]] = self.curvature(trunc, eta[k], theta, surv[0][k]);
+            }
+            for (second, base) in [(nh_ee, ee), (nh_et, et), (nh_tt, tt)] {
+                second
+                    .iter_mut()
+                    .zip(base)
+                    .for_each(|(v, base)| *v += -base);
+            }
+        }
+        rows_before(n, |k| {
+            (-500.0..=500.0).contains(&eta[k]) & terms[0][k].is_finite()
+        })
+    }
+
+    fn untruncated(&self, b: &[f64], derivs: bool) -> Option<MeanDispersion<'_>> {
+        matches!(self.disp, NbDispersion::Mean)
+            .then(|| self.counts.mean_dispersion(b[self.px], derivs))
+    }
+
+    fn scores(&self, b: &[f64]) -> Vec<f64> {
+        let model = self.untruncated(b, true);
+        index_scores::<3>(self.x, self.n, self.px, |rows, terms| {
+            self.rows(b, model.as_ref(), rows, terms)
+        })
     }
 }
 
@@ -2449,144 +2379,27 @@ impl MlProblem for TnbregMl<'_> {
     }
 
     fn loglik(&self, b: &[f64]) -> f64 {
-        let theta = b[self.px];
-        if !(-50.0..=40.0).contains(&theta) {
+        if !Self::is_inside(b[self.px]) {
             return f64::NEG_INFINITY;
         }
-        let mut ll = 0.0;
-        for i in 0..self.n {
-            let row = &self.x[i * self.px..(i + 1) * self.px];
-            let mut eta = self.off[i];
-            for j in 0..self.px {
-                eta += row[j] * b[j];
-            }
-            if !eta.is_finite() || eta.abs() > 500.0 {
-                return f64::NEG_INFINITY;
-            }
-            let li = tnb_obs_ll(self.y[i], self.trunc[i], eta, theta, self.disp);
-            if !li.is_finite() {
-                return f64::NEG_INFINITY;
-            }
-            ll += self.w[i] * li;
-        }
-        ll
+        let model = self.untruncated(b, false);
+        sum_in_order(self.n, self.x.threads(), |rows, terms| {
+            let good = self.rows(b, model.as_ref(), rows.clone(), terms);
+            multiply(&mut terms[0], &self.w[rows]);
+            good
+        })
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
-        let p = self.px + 1;
-        let theta = b[self.px];
-        let mut ll = 0.0;
-        let mut grad = vec![0.0; p];
-        let mut neg_h = vec![0.0; p * p];
-        if !(-50.0..=40.0).contains(&theta) {
-            return MlDerivs {
-                ll: f64::NEG_INFINITY,
-                grad,
-                neg_h,
-            };
+        if !Self::is_inside(b[self.px]) {
+            return no_derivs(self.dim());
         }
-        let h_e = 1e-5;
-        let h_t = 1e-4;
-        let inv2e = 0.5 / h_e;
-        let inv_h2 = 1.0 / (h_t * h_t);
-        let inv_4h2 = 0.25 / (h_e * h_t);
-        for i in 0..self.n {
-            let row = &self.x[i * self.px..(i + 1) * self.px];
-            let mut eta = self.off[i];
-            for j in 0..self.px {
-                eta += row[j] * b[j];
-            }
-            if !(-500.0..=500.0).contains(&eta) {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad,
-                    neg_h,
-                };
-            }
-            let yi = self.y[i];
-            let ti = self.trunc[i];
-            let (base_ll, b_de, b_dt, b_h_ee, b_h_et, b_h_tt) = match self.disp {
-                NbDispersion::Mean => nb2_obs_derivs(yi, eta, theta),
-                NbDispersion::Constant => nb1_obs_derivs(yi, eta, theta),
-            };
-            let (ln_s, ds_e, ds_t) = tnb_surv_and_grad(ti, eta, theta, self.disp);
-            let li = base_ll - ln_s;
-            if !li.is_finite() {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad,
-                    neg_h,
-                };
-            }
-            let de = b_de - ds_e;
-            let dt = b_dt - ds_t;
-            // Compute 2nd derivatives of `ln_surv` directly (without nested FD-of-FD):
-            // `ln_ll = base_ll - ln_surv`, so `neg_h = -d^2(base_ll) + d^2(ln_surv)`.
-            let (s_ee, s_et, s_tt) = if ti == 0 || theta.clamp(-35.0, 35.0).exp() < 1e-12 {
-                // Analytic 1st derivatives -> crisp central differences
-                let (_, dse_ep, dst_ep) = tnb_surv_and_grad(ti, eta + h_e, theta, self.disp);
-                let (_, dse_em, dst_em) = tnb_surv_and_grad(ti, eta - h_e, theta, self.disp);
-                let (_, dse_tp, dst_tp) = tnb_surv_and_grad(ti, eta, theta + h_e, self.disp);
-                let (_, dse_tm, dst_tm) = tnb_surv_and_grad(ti, eta, theta - h_e, self.disp);
-                (
-                    (dse_ep - dse_em) * inv2e,
-                    0.5 * ((dst_ep - dst_em) * inv2e + (dse_tp - dse_tm) * inv2e),
-                    (dst_tp - dst_tm) * inv2e,
-                )
-            } else {
-                let s_val = |e: f64, t: f64| -> f64 {
-                    let a = (ti + 1) as f64;
-                    let par = t.clamp(-35.0, 35.0).exp();
-                    let mu = e.exp();
-                    let (r, pr) = match self.disp {
-                        NbDispersion::Mean => (1.0 / par, (par * mu) / (1.0 + par * mu)),
-                        NbDispersion::Constant => (mu / par, par / (1.0 + par)),
-                    };
-                    ln_reg_beta_i(pr, a, r)
-                };
-                let s_ee = match self.disp {
-                    NbDispersion::Mean => {
-                        let (_, dse_ep, _) = tnb_surv_and_grad(ti, eta + h_e, theta, self.disp);
-                        let (_, dse_em, _) = tnb_surv_and_grad(ti, eta - h_e, theta, self.disp);
-                        (dse_ep - dse_em) * inv2e
-                    }
-                    NbDispersion::Constant => {
-                        (s_val(eta + h_t, theta) - 2.0 * ln_s + s_val(eta - h_t, theta)) * inv_h2
-                    }
-                };
-                let s_tt =
-                    (s_val(eta, theta + h_t) - 2.0 * ln_s + s_val(eta, theta - h_t)) * inv_h2;
-                let s_et = (s_val(eta + h_e, theta + h_t)
-                    - s_val(eta + h_e, theta - h_t)
-                    - s_val(eta - h_e, theta + h_t)
-                    + s_val(eta - h_e, theta - h_t))
-                    * inv_4h2;
-                (s_ee, s_et, s_tt)
-            };
-            let nh_ee = -b_h_ee + s_ee;
-            let nh_et = -b_h_et + s_et;
-            let nh_tt = -b_h_tt + s_tt;
-            let wi = self.w[i];
-            ll += wi * li;
-            grad[self.px] += wi * dt;
-            neg_h[self.px * p + self.px] += wi * nh_tt;
-            for a in 0..self.px {
-                let xa = row[a];
-                grad[a] += wi * de * xa;
-                neg_h[a * p + self.px] += wi * nh_et * xa;
-                let fa = wi * nh_ee * xa;
-                for c in a..self.px {
-                    neg_h[a * p + c] += fa * row[c];
-                }
-            }
-        }
-        for a in 0..self.px {
-            neg_h[self.px * p + a] = neg_h[a * p + self.px];
-            for c in (a + 1)..self.px {
-                neg_h[c * p + a] = neg_h[a * p + c];
-            }
-        }
-        MlDerivs { ll, grad, neg_h }
+        let model = self.untruncated(b, true);
+        index_derivs(self.x, self.n, self.px, |rows, terms| {
+            let good = self.rows(b, model.as_ref(), rows.clone(), terms);
+            multiply_all(terms, &self.w[rows]);
+            good
+        })
     }
 }
 
@@ -2762,14 +2575,17 @@ fn exec_tnbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     )?;
     let all_rows: Vec<usize> = (0..n).collect();
     let kept_cols = screen_collinear(&mut data.expanded, &all_rows, &data.w, false);
-    let x = gather_x(&data.expanded, &all_rows, &kept_cols);
+    let entries = gather_x(&data.expanded, &all_rows, &kept_cols);
     let px = kept_cols.len();
+    let threads = likelihood_threads(n, session);
+    let x = DesignRows::all(&entries, n, px).with_threads(threads);
     let cancel = session.cancel_token().clone();
 
     // Comparison truncated Poisson fit (for ll_c and starting beta)
+    let counts = Counts::new(&data.y, threads);
     let (b_pois_raw, _) = fit_poisson_quick(
-        &DesignRows::all(&x, n, px),
-        &data.y,
+        &x,
+        &counts,
         &data.w,
         &off_vec,
         n,
@@ -2780,7 +2596,7 @@ fn exec_tnbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     let (b_tpois, ll_tpois) = if trunc_vec.iter().all(|&t| t == 0) {
         let ztp_prob = ZtpMl {
             x: &x,
-            y: &data.y,
+            counts: &counts,
             w: &data.w,
             off: &off_vec,
             n,
@@ -2791,7 +2607,7 @@ fn exec_tnbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     } else {
         // Fit general truncated Poisson (`Y > trunc_i`) by ML
         let tp_prob = TruncPoisMl {
-            x: &x,
+            x: &entries,
             y: &data.y,
             trunc: &trunc_vec,
             w: &data.w,
@@ -2806,7 +2622,7 @@ fn exec_tnbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     let prob = TnbregMl {
         disp,
         x: &x,
-        y: &data.y,
+        counts: &counts,
         trunc: &trunc_vec,
         w: &data.w,
         off: &off_vec,
@@ -2836,12 +2652,12 @@ fn exec_tnbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
 
     let ll_0 = if include_constant {
         let ones = vec![1.0; n];
-        let one = DesignRows::all(&ones, n, 1);
-        let (b0_p, _) = fit_poisson_quick(&one, &data.y, &data.w, &off_vec, n, 1, true, &cancel)?;
+        let one = DesignRows::all(&ones, n, 1).with_threads(threads);
+        let (b0_p, _) = fit_poisson_quick(&one, &counts, &data.w, &off_vec, n, 1, true, &cancel)?;
         let prob0 = TnbregMl {
             disp,
-            x: &ones,
-            y: &data.y,
+            x: &one,
+            counts: &counts,
             trunc: &trunc_vec,
             w: &data.w,
             off: &off_vec,
@@ -2863,7 +2679,11 @@ fn exec_tnbreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
         VceSpec::Cluster(cv) => Some(cluster_groups(session, cv, &data.sample, &all_rows)?),
         _ => None,
     };
-    let scores = prob.scores(&fit.b);
+    let scores = if needs_scores(&vce) {
+        prob.scores(&fit.b)
+    } else {
+        Vec::new()
+    };
     let (v_act, rank_act) = compute_vce(
         &fit.derivs.neg_h,
         &scores,
@@ -3074,8 +2894,8 @@ pub(crate) fn add_xtx_block(h: &mut faer::Mat<f64>, x: &[f64], w: &[f64], wx_buf
 
 /// Accumulate `sum_{i=0..n} row_weights[i] * x_i * x_i^T` into the zero-initialized leading
 /// `px x px` block of `neg_h` (row stride `p_stride >= px`), mirroring upper to lower triangle.
-/// Uses chunked `faer` triangular GEMM (`Par::Seq`) for `px >= 8` and a tight scalar loop for
-/// small `px < 8`.
+/// Uses chunked `faer` triangular GEMM (`Par::Seq`) for `px >= 8` and [`add_few_squares`] for
+/// fewer columns.
 pub(crate) fn accumulate_weighted_xtx(
     x: &[f64],
     n: usize,
@@ -3091,25 +2911,8 @@ pub(crate) fn accumulate_weighted_xtx(
     if n == 0 || px == 0 {
         return;
     }
-    if px < 8 {
-        for (i, &w) in row_weights.iter().enumerate() {
-            if w == 0.0 {
-                continue;
-            }
-            let row = &x[i * px..(i + 1) * px];
-            for a in 0..px {
-                let fa = w * row[a];
-                for c in a..px {
-                    neg_h[a * p_stride + c] += fa * row[c];
-                }
-            }
-        }
-        for a in 0..px {
-            for c in (a + 1)..px {
-                neg_h[c * p_stride + a] = neg_h[a * p_stride + c];
-            }
-        }
-        return;
+    if px < FEW_SQUARES {
+        return add_few_squares(x, px, row_weights, neg_h, p_stride);
     }
     let mut h_mat = faer::Mat::<f64>::zeros(px, px);
     let mut wx_buf = vec![0.0f64; XTX_BLOCK.min(n) * px];
@@ -3415,7 +3218,9 @@ fn parse_bound_opt(session: &StataSession, t: &str) -> BoundOpt {
 
 /// Execute `tobit depvar [indepvars] [if] [in] [weight] [, ll[(#)] ul[(#)] options]`.
 pub fn exec_tobit(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
-    with_ts_columns(session, true, |session| exec_tobit_inner(session, rest))
+    settle(session, |session| {
+        with_ts_columns(session, true, |session| exec_tobit_inner(session, rest))
+    })
 }
 
 fn exec_tobit_inner(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
@@ -3866,125 +3671,119 @@ fn exec_tobit_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
 // 6. intreg — Interval regression
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-enum IntObs {
-    Point(f64),
-    Left(f64),
-    Right(f64),
-    Interval(f64, f64),
-}
-
-/// Tail-safe `(r1, r2, r3, r4)` moments `(b^k phi(b) - a^k phi(a)) / (Phi(b) - Phi(a))`
-/// for finite `a < b`.
-fn interval_moments(a: f64, b: f64) -> (f64, f64, f64, f64, f64) {
-    let ln_p = ln_norm_interval(a, b);
-    if !ln_p.is_finite() {
-        return (f64::NEG_INFINITY, 0.0, 0.0, 0.0, 0.0);
-    }
-    // phi(z) / P = exp(-LN_SQRT_2PI - 0.5*z^2 - ln_p)
-    let fb = (-LN_SQRT_2PI - 0.5 * b * b - ln_p).exp();
-    let fa = (-LN_SQRT_2PI - 0.5 * a * a - ln_p).exp();
-    let r1 = fb - fa;
-    let r2 = b * fb - a * fa;
-    let r3 = b * b * fb - a * a * fa;
-    let r4 = b * b * b * fb - a * a * a * fa;
-    (ln_p, r1, r2, r3, r4)
-}
-
 struct IntregMl<'a> {
-    x: &'a [f64],
-    /// The regressors of the log of sigma: the constant, or the list of `het()`.
-    z: &'a [f64],
+    x: &'a DesignRows<'a>,
+    /// With `het()` the regressors of the logarithm of sigma, otherwise that is one parameter.
+    het: Option<&'a DesignRows<'a>>,
+    /// The parameters of the logarithm of sigma.
     pz: usize,
-    obs: &'a [IntObs],
+    known: &'a [Known],
     w: &'a [f64],
+    /// The square root of the analytic weight of each row, and its logarithm.
     aw_sqrt: &'a [f64],
+    ln_aw_sqrt: &'a [f64],
     off: &'a [f64],
     n: usize,
     px: usize,
 }
 
 impl IntregMl<'_> {
-    fn obs_eval(&self, i: usize, mu: f64, ln_s: f64) -> (f64, f64, f64, f64, f64, f64) {
-        let a = self.aw_sqrt[i];
-        let ln_s_i = ln_s - a.ln();
-        let s = ln_s.exp() / a;
-        let inv_s = 1.0 / s;
-        let inv_s2 = inv_s * inv_s;
-        match self.obs[i] {
-            IntObs::Point(y) => {
-                let z = (y - mu) * inv_s;
-                let li = -LN_SQRT_2PI - ln_s_i - 0.5 * z * z;
-                let d_mu = z * inv_s;
-                let d_ls = z * z - 1.0;
-                let nh_mm = inv_s2;
-                let nh_ms = 2.0 * z * inv_s;
-                let nh_ss = 2.0 * z * z;
-                (li, d_mu, d_ls, nh_mm, nh_ms, nh_ss)
+    /// The log likelihood of the `rows`, and in a block of six columns the derivatives of
+    /// [`Normals::rows`]; and how many rows have one.
+    fn rows<const K: usize>(&self, b: &[f64], rows: Range<usize>, terms: &mut Block<K>) -> usize {
+        let mut normals = Normals {
+            mu: index_of(self.x, b, self.off, &rows),
+            ln_s: [0.0; ROWS],
+            inv_s: [0.0; ROWS],
+        };
+        let Normals { ln_s, inv_s, .. } = &mut normals;
+        let mut good = [true; ROWS];
+        if let Some(het) = self.het {
+            het.add_dots(rows.clone(), &b[self.px..], &mut ln_s[..rows.len()]);
+            for (k, i) in rows.clone().enumerate() {
+                good[k] = Self::is_inside(ln_s[k]);
+                inv_s[k] = 1.0 / (ln_s[k].exp() / self.aw_sqrt[i]);
+                ln_s[k] -= self.ln_aw_sqrt[i];
             }
-            IntObs::Left(u) => {
-                let z = (u - mu) * inv_s;
-                let li = ln_norm_cdf(z);
-                let lam = inv_mills(z);
-                let d = -inv_mills_deriv(z);
-                let d_mu = -lam * inv_s;
-                let d_ls = -lam * z;
-                let nh_mm = d * inv_s2;
-                let nh_ms = (d * z - lam) * inv_s;
-                let nh_ss = d * z * z - lam * z;
-                (li, d_mu, d_ls, nh_mm, nh_ms, nh_ss)
-            }
-            IntObs::Right(l) => {
-                let z = (mu - l) * inv_s;
-                let li = ln_norm_cdf(z);
-                let lam = inv_mills(z);
-                let d = -inv_mills_deriv(z);
-                let d_mu = lam * inv_s;
-                let d_ls = -lam * z;
-                let nh_mm = d * inv_s2;
-                let nh_ms = -(d * z - lam) * inv_s;
-                let nh_ss = d * z * z - lam * z;
-                (li, d_mu, d_ls, nh_mm, nh_ms, nh_ss)
-            }
-            IntObs::Interval(l, u) => {
-                let a = (l - mu) * inv_s;
-                let b = (u - mu) * inv_s;
-                let (li, r1, r2, r3, r4) = interval_moments(a, b);
-                let d_mu = -r1 * inv_s;
-                let d_ls = -r2;
-                let nh_mm = (r2 + r1 * r1) * inv_s2;
-                let nh_ms = (r3 + r1 * r2 - r1) * inv_s;
-                let nh_ss = r4 + r2 * r2 - r2;
-                (li, d_mu, d_ls, nh_mm, nh_ms, nh_ss)
+        } else {
+            let own = b[self.px];
+            let s = own.exp();
+            for (k, i) in rows.clone().enumerate() {
+                ln_s[k] = own - self.ln_aw_sqrt[i];
+                inv_s[k] = 1.0 / (s / self.aw_sqrt[i]);
             }
         }
-    }
-
-    fn ln_sigma(&self, i: usize, b: &[f64]) -> f64 {
-        let row = &self.z[i * self.pz..(i + 1) * self.pz];
-        let own = row.iter().zip(&b[self.px..]);
-        own.fold(0.0, |sum, (z, g)| sum + z * g)
+        normals.rows(&self.known[rows.clone()], terms);
+        rows_before(rows.len(), |k| good[k] & terms[0][k].is_finite())
     }
 
     fn scores(&self, b: &[f64]) -> Vec<f64> {
-        let p = self.px + self.pz;
-        let mut sc = vec![0.0; self.n * p];
-        for i in 0..self.n {
-            let ln_s = self.ln_sigma(i, b);
-            let row = &self.x[i * self.px..(i + 1) * self.px];
-            let mut mu = self.off[i];
-            for j in 0..self.px {
-                mu += row[j] * b[j];
+        let Some(het) = self.het else {
+            return index_scores::<6>(self.x, self.n, self.px, |rows, terms| {
+                self.rows(b, rows, terms)
+            });
+        };
+        let mut scores = Vec::with_capacity(self.n * self.dim());
+        let compute = |rows: Range<usize>, terms: &mut Block<6>| {
+            self.rows(b, rows.clone(), terms);
+            rows.len()
+        };
+        in_row_order(self.n, self.x.threads(), compute, |rows, terms| {
+            for (k, i) in rows.enumerate() {
+                let (d_mu, d_ls) = (terms[1][k], terms[2][k]);
+                scores.extend(self.x.row(i).iter().map(|x| d_mu * x));
+                scores.extend(het.row(i).iter().map(|z| d_ls * z));
             }
-            let (_, d_mu, d_ls, _, _, _) = self.obs_eval(i, mu, ln_s);
-            for j in 0..self.px {
-                sc[i * p + j] = d_mu * row[j];
+        });
+        scores
+    }
+
+    /// [`MlProblem::derivs`] with the regressors `het`.
+    fn het_derivs(&self, b: &[f64], het: &DesignRows<'_>) -> MlDerivs {
+        let (px, p) = (self.px, self.dim());
+        let mut sums = MlDerivs {
+            ll: 0.0,
+            ..no_derivs(p)
+        };
+        let compute = |rows: Range<usize>, terms: &mut Block<6>| {
+            let good = self.rows(b, rows.clone(), terms);
+            multiply_all(terms, &self.w[rows]);
+            good
+        };
+        let add = |cells: &mut [f64], f: f64, row: &[f64]| {
+            cells
+                .iter_mut()
+                .zip(row)
+                .for_each(|(cell, v)| *cell += f * v);
+        };
+        let all = in_row_order(self.n, self.x.threads(), compute, |rows, terms| {
+            for (k, i) in rows.enumerate() {
+                let [ll, d_mu, d_ls, h_mm, h_ms, h_ss] = terms.each_ref().map(|v| v[k]);
+                let (x, z) = (self.x.row(i), het.row(i));
+                sums.ll += ll;
+                add(&mut sums.grad[..px], d_mu, &x);
+                add(&mut sums.grad[px..], d_ls, &z);
+                for (a, xa) in x.iter().enumerate() {
+                    let cells = &mut sums.neg_h[a * p..(a + 1) * p];
+                    add(&mut cells[a..px], h_mm * xa, &x[a..]);
+                    add(&mut cells[px..], h_ms * xa, &z);
+                }
+                for (a, za) in z.iter().enumerate() {
+                    let cells = &mut sums.neg_h[(px + a) * p..(px + a + 1) * p];
+                    add(&mut cells[px + a..], h_ss * za, &z[a..]);
+                }
             }
-            for (j, z) in self.z[i * self.pz..(i + 1) * self.pz].iter().enumerate() {
-                sc[i * p + self.px + j] = d_ls * z;
-            }
+        });
+        if !all {
+            return no_derivs(p);
         }
-        sc
+        mirror_upper(&mut sums.neg_h, p);
+        sums
+    }
+
+    /// Whether the likelihood is known at the logarithm `ln_s` of the standard deviation.
+    fn is_inside(ln_s: f64) -> bool {
+        ln_s.is_finite() && ln_s.abs() <= 30.0
     }
 }
 
@@ -3994,75 +3793,28 @@ impl MlProblem for IntregMl<'_> {
     }
 
     fn loglik(&self, b: &[f64]) -> f64 {
-        let mut ll = 0.0;
-        for i in 0..self.n {
-            let ln_s = self.ln_sigma(i, b);
-            if !ln_s.is_finite() || ln_s.abs() > 30.0 {
-                return f64::NEG_INFINITY;
-            }
-            let row = &self.x[i * self.px..(i + 1) * self.px];
-            let mut mu = self.off[i];
-            for j in 0..self.px {
-                mu += row[j] * b[j];
-            }
-            let (li, _, _, _, _, _) = self.obs_eval(i, mu, ln_s);
-            if !li.is_finite() {
-                return f64::NEG_INFINITY;
-            }
-            ll += self.w[i] * li;
+        if self.het.is_none() && !Self::is_inside(b[self.px]) {
+            return f64::NEG_INFINITY;
         }
-        ll
+        sum_in_order(self.n, self.x.threads(), |rows, terms| {
+            let good = self.rows(b, rows.clone(), terms);
+            multiply(&mut terms[0], &self.w[rows]);
+            good
+        })
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
-        let p = self.px + self.pz;
-        let mut ll = 0.0;
-        let mut grad = vec![0.0; p];
-        let mut neg_h = vec![0.0; p * p];
-        for i in 0..self.n {
-            let row = &self.x[i * self.px..(i + 1) * self.px];
-            let own = &self.z[i * self.pz..(i + 1) * self.pz];
-            let ln_s = self.ln_sigma(i, b);
-            let mut mu = self.off[i];
-            for j in 0..self.px {
-                mu += row[j] * b[j];
-            }
-            let (li, d_mu, d_ls, nh_mm, nh_ms, nh_ss) = self.obs_eval(i, mu, ln_s);
-            if !li.is_finite() || ln_s.abs() > 30.0 {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad,
-                    neg_h,
-                };
-            }
-            let wi = self.w[i];
-            ll += wi * li;
-            for (a, za) in own.iter().enumerate() {
-                grad[self.px + a] += wi * d_ls * za;
-                let fa = wi * nh_ss * za;
-                for (c, zc) in own.iter().enumerate().skip(a) {
-                    neg_h[(self.px + a) * p + self.px + c] += fa * zc;
-                }
-            }
-            for a in 0..self.px {
-                let xa = row[a];
-                grad[a] += wi * d_mu * xa;
-                let fa = wi * nh_ms * xa;
-                for (c, zc) in own.iter().enumerate() {
-                    neg_h[a * p + self.px + c] += fa * zc;
-                }
-                let fa = wi * nh_mm * xa;
-                for c in a..self.px {
-                    neg_h[a * p + c] += fa * row[c];
-                }
-            }
+        if let Some(het) = self.het {
+            return self.het_derivs(b, het);
         }
-        for a in 0..p {
-            for c in (a + 1)..p {
-                neg_h[c * p + a] = neg_h[a * p + c];
-            }
+        if !Self::is_inside(b[self.px]) {
+            return no_derivs(self.dim());
         }
-        MlDerivs { ll, grad, neg_h }
+        index_derivs(self.x, self.n, self.px, |rows, terms| {
+            let good = self.rows(b, rows.clone(), terms);
+            multiply_all(terms, &self.w[rows]);
+            good
+        })
     }
 }
 
@@ -4206,7 +3958,7 @@ fn exec_intreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     let col1 = session.dataset().variable(&dep1).unwrap().data();
     let col2 = session.dataset().variable(&dep2).unwrap().data();
     let mut dropped = Vec::new();
-    let mut obs = Vec::new();
+    let mut known = Vec::new();
     let mut y_mid = Vec::new();
     let mut n_unc = 0.0;
     let mut n_lc = 0.0;
@@ -4232,12 +3984,12 @@ fn exec_intreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
         match (v1, v2) {
             (None, None) => dropped.push(ki),
             (None, Some(u)) => {
-                obs.push(IntObs::Left(u));
+                known.push(Known::Left(u));
                 y_mid.push(u);
                 n_lc += wi;
             }
             (Some(l), None) => {
-                obs.push(IntObs::Right(l));
+                known.push(Known::Right(l));
                 y_mid.push(l);
                 n_rc += wi;
             }
@@ -4249,11 +4001,11 @@ fn exec_intreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
                     ));
                 }
                 if (u - l).abs() == 0.0 {
-                    obs.push(IntObs::Point(l));
+                    known.push(Known::Point(l));
                     y_mid.push(l);
                     n_unc += wi;
                 } else {
-                    obs.push(IntObs::Interval(l, u));
+                    known.push(Known::Interval(l, u));
                     y_mid.push(0.5 * (l + u));
                     n_int += wi;
                 }
@@ -4293,8 +4045,10 @@ fn exec_intreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     let (off_vec, offset_macro) = build_offset_vec(session, &sample, offset.as_deref(), None)?;
     let all_rows: Vec<usize> = (0..n).collect();
     let kept_cols = screen_collinear(&mut expanded, &all_rows, &w, false);
-    let x = gather_x(&expanded, &all_rows, &kept_cols);
+    let entries = gather_x(&expanded, &all_rows, &kept_cols);
     let px = kept_cols.len();
+    let threads = likelihood_threads(n, session);
+    let x = DesignRows::all(&entries, n, px).with_threads(threads);
     let het = match &parsed_het {
         Some(terms) => {
             let data = session.dataset();
@@ -4304,21 +4058,18 @@ fn exec_intreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
         }
         None => None,
     };
-    let ones = vec![1.0; n];
-    let (z, pz) = match &het {
-        Some((z, kept, _)) => (z.as_slice(), kept.len()),
-        None => (ones.as_slice(), 1),
-    };
+    let pz = het.as_ref().map_or(1, |(_, kept, _)| kept.len());
+    let het_rows = het.as_ref().map(|(z, ..)| DesignRows::all(z, n, pz));
     let cancel = session.cancel_token().clone();
 
     let y_adj: Vec<f64> = y_mid.iter().zip(&off_vec).map(|(yi, oi)| yi - oi).collect();
-    let b_ols = weighted_ols(&x, &y_adj, &w, n, px).unwrap_or_else(|| vec![0.0; px]);
+    let b_ols = weighted_ols(&entries, &y_adj, &w, n, px).unwrap_or_else(|| vec![0.0; px]);
     let wsum: f64 = w.iter().sum();
     let rss: f64 = (0..n)
         .map(|i| {
             let mut pr = off_vec[i];
             for j in 0..px {
-                pr += x[i * px + j] * b_ols[j];
+                pr += entries[i * px + j] * b_ols[j];
             }
             w[i] * (y_mid[i] - pr).powi(2)
         })
@@ -4333,7 +4084,7 @@ fn exec_intreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
                 false => 0.0,
             }));
         }
-        Some(_) => {
+        Some((z, ..)) => {
             let target = vec![s0.ln(); n];
             b0.extend(weighted_ols(z, &target, &w, n, pz).unwrap_or_else(|| vec![0.0; pz]));
         }
@@ -4347,15 +4098,17 @@ fn exec_intreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     } else {
         vec![1.0; n]
     };
+    let ln_aw_sqrt: Vec<f64> = aw_sqrt.iter().map(|a| a.ln()).collect();
     let vce_w_kind = if is_aw { None } else { w_kind };
 
     let prob = IntregMl {
         x: &x,
-        z,
+        het: het_rows.as_ref(),
         pz,
-        obs: &obs,
+        known: &known,
         w: &w_like,
         aw_sqrt: &aw_sqrt,
+        ln_aw_sqrt: &ln_aw_sqrt,
         off: &off_vec,
         n,
         px,
@@ -4364,16 +4117,11 @@ fn exec_intreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
 
     let ll_0 = if include_constant && het.is_none() {
         let mean_y = y_mid.iter().zip(&w).map(|(yi, wi)| yi * wi).sum::<f64>() / wsum.max(1.0);
+        let ones = vec![1.0; n];
         let prob0 = IntregMl {
-            x: &ones,
-            z: &ones,
-            pz: 1,
-            obs: &obs,
-            w: &w_like,
-            aw_sqrt: &aw_sqrt,
-            off: &off_vec,
-            n,
+            x: &DesignRows::all(&ones, n, 1).with_threads(threads),
             px: 1,
+            ..prob
         };
         let fit0 = maximize_damped(&prob0, vec![mean_y, s0.ln()], max_iter, &cancel)?;
         Some(fit0.derivs.ll)
@@ -4387,7 +4135,11 @@ fn exec_intreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
         VceSpec::Cluster(cv) => Some(cluster_groups(session, cv, &sample, &all_rows)?),
         _ => None,
     };
-    let scores = prob.scores(&fit.b);
+    let scores = if needs_scores(&vce) {
+        prob.scores(&fit.b)
+    } else {
+        Vec::new()
+    };
     let (v_act, rank_act) = compute_vce(
         &fit.derivs.neg_h,
         &scores,
@@ -4551,8 +4303,8 @@ fn exec_intreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
 struct TruncregMl<'a> {
     x: DesignRows<'a>,
     y: &'a [f64],
-    lo: &'a [f64], // NEG_INFINITY when unbounded below
-    hi: &'a [f64], // INFINITY when unbounded above
+    /// Where the outcomes that would not be in the data are not.
+    limits: &'a [Known],
     w: &'a [f64],
     off: &'a [f64],
     n: usize,
@@ -4560,64 +4312,31 @@ struct TruncregMl<'a> {
 }
 
 impl TruncregMl<'_> {
-    /// Evaluate observation in `(mu, ln_s)` coordinates: returns `(ll, d_mu, d_lns, nh_mm, nh_ms, nh_ss)`.
-    fn obs_eval(&self, i: usize, mu: f64, ln_s: f64) -> (f64, f64, f64, f64, f64, f64) {
-        let s = ln_s.exp();
-        let inv_s = 1.0 / s;
-        let inv_s2 = inv_s * inv_s;
-        let z = (self.y[i] - mu) * inv_s;
-        // Normal density term
-        let mut li = -LN_SQRT_2PI - ln_s - 0.5 * z * z;
-        let mut d_mu = z * inv_s;
-        let mut d_ls = z * z - 1.0;
-        let mut nh_mm = inv_s2;
-        let mut nh_ms = 2.0 * z * inv_s;
-        let mut nh_ss = 2.0 * z * z;
-
-        // Subtract truncation log-prob ln(Phi(b) - Phi(a))
-        let has_lo = self.lo[i].is_finite();
-        let has_hi = self.hi[i].is_finite();
-        match (has_lo, has_hi) {
-            (false, false) => {}
-            (true, false) => {
-                // ln(1 - Phi(a)) = ln Phi(-a), where -a = (mu - lo)/s
-                let zm = (mu - self.lo[i]) * inv_s;
-                let lp = ln_norm_cdf(zm);
-                let lam = inv_mills(zm);
-                let d = -inv_mills_deriv(zm);
-                li -= lp;
-                d_mu -= lam * inv_s;
-                d_ls -= -lam * zm;
-                nh_mm -= d * inv_s2;
-                nh_ms -= -(d * zm - lam) * inv_s;
-                nh_ss -= d * zm * zm - lam * zm;
-            }
-            (false, true) => {
-                // ln Phi(b), where b = (hi - mu)/s
-                let zb = (self.hi[i] - mu) * inv_s;
-                let lp = ln_norm_cdf(zb);
-                let lam = inv_mills(zb);
-                let d = -inv_mills_deriv(zb);
-                li -= lp;
-                d_mu -= -lam * inv_s;
-                d_ls -= -lam * zb;
-                nh_mm -= d * inv_s2;
-                nh_ms -= (d * zb - lam) * inv_s;
-                nh_ss -= d * zb * zb - lam * zb;
-            }
-            (true, true) => {
-                let a = (self.lo[i] - mu) * inv_s;
-                let b = (self.hi[i] - mu) * inv_s;
-                let (lp, r1, r2, r3, r4) = interval_moments(a, b);
-                li -= lp;
-                d_mu -= -r1 * inv_s;
-                d_ls -= -r2;
-                nh_mm -= (r2 + r1 * r1) * inv_s2;
-                nh_ms -= (r3 + r1 * r2 - r1) * inv_s;
-                nh_ss -= r4 + r2 * r2 - r2;
+    /// The log likelihood of the `rows`, and in a block of six columns the derivatives of
+    /// [`Normals::rows`]; and how many rows have one.
+    fn rows<const K: usize>(
+        &self,
+        beta: &[f64],
+        ln_s: f64,
+        rows: Range<usize>,
+        terms: &mut Block<K>,
+    ) -> usize {
+        let inv_s = 1.0 / ln_s.exp();
+        let normals = Normals {
+            mu: index_of(&self.x, beta, self.off, &rows),
+            ln_s: [ln_s; ROWS],
+            inv_s: [inv_s; ROWS],
+        };
+        // The logarithm of the density less that of the probability to be within the limits.
+        let mut within = [[0.0; ROWS]; K];
+        normals.rows(&self.limits[rows.clone()], &mut within);
+        for (k, y) in self.y[rows.clone()].iter().enumerate() {
+            let density = point(*y, normals.mu[k], ln_s, inv_s);
+            for ((term, density), within) in terms.iter_mut().zip(density).zip(&within) {
+                term[k] = density - within[k];
             }
         }
-        (li, d_mu, d_ls, nh_mm, nh_ms, nh_ss)
+        rows_before(rows.len(), |k| terms[0][k].is_finite())
     }
 
     /// Per-obs scores and negative Hessian in Stata's `(beta, sigma)` coordinates!
@@ -4626,26 +4345,31 @@ impl TruncregMl<'_> {
         let ln_s = sigma.ln();
         let inv_s = 1.0 / sigma;
         let inv_s2 = inv_s * inv_s;
-        let index = self.x.index(beta);
         let mut scores = Vec::with_capacity(self.n * p);
         let mut neg_h = vec![0.0; p * p];
         let mut products = self.x.products(&self.x, Cells::Upper);
         // The cells of `sigma`.
         let mut last = vec![0.0; p];
-        for i in 0..self.n {
-            let mu = index.at(i, self.off[i]);
-            let (_, d_mu, d_ls, nh_mm, nh_ms, nh_ss) = self.obs_eval(i, mu, ln_s);
-            let wi = self.w[i];
-            // Chain rule: d/d sigma = (1/s) d/d(ln s), d^2/d sigma^2 = (1/s^2)(d^2/d(ln s)^2 - d/d(ln s))
-            let d_s = d_ls * inv_s;
-            let nh_ms_s = nh_ms * inv_s;
-            let nh_ss_s = (nh_ss + d_ls) * inv_s2;
-            scores.extend(self.x.row(i).iter().map(|x| d_mu * x));
-            scores.push(d_s);
-            self.x.add_row(i, wi * nh_ms_s, 1.0, &mut last[..px]);
-            last[px] += wi * nh_ss_s;
-            products.add(i, wi * nh_mm);
-        }
+        // All rows, also those without a likelihood.
+        let compute = |own: Range<usize>, terms: &mut Block<6>| {
+            self.rows(beta, ln_s, own.clone(), terms);
+            own.len()
+        };
+        in_row_order(self.n, self.x.threads(), compute, |own, terms| {
+            for (k, i) in own.enumerate() {
+                let [_, d_mu, d_ls, nh_mm, nh_ms, nh_ss] = terms.each_ref().map(|v| v[k]);
+                let wi = self.w[i];
+                // Chain rule: d/d sigma = (1/s) d/d(ln s), d^2/d sigma^2 = (1/s^2)(d^2/d(ln s)^2 - d/d(ln s))
+                let d_s = d_ls * inv_s;
+                let nh_ms_s = nh_ms * inv_s;
+                let nh_ss_s = (nh_ss + d_ls) * inv_s2;
+                scores.extend(self.x.row(i).iter().map(|x| d_mu * x));
+                scores.push(d_s);
+                self.x.add_row(i, wi * nh_ms_s, 1.0, &mut last[..px]);
+                last[px] += wi * nh_ss_s;
+                products.add(i, wi * nh_mm);
+            }
+        });
         products.finish(&mut neg_h, p);
         complete(&mut neg_h, &last);
         symmetrize(&mut neg_h, p);
@@ -4678,28 +4402,18 @@ impl MlProblem for TruncregMl<'_> {
         if !ln_s.is_finite() || ln_s.abs() > 25.0 {
             return f64::NEG_INFINITY;
         }
-        let mut ll = 0.0;
-        let index = self.x.index(&b[..self.px]);
-        for i in 0..self.n {
-            let (li, ..) = self.obs_eval(i, index.at(i, self.off[i]), ln_s);
-            if !li.is_finite() {
-                return f64::NEG_INFINITY;
-            }
-            ll += self.w[i] * li;
-        }
-        ll
+        sum_in_order(self.n, self.x.threads(), |rows, terms| {
+            let good = self.rows(b, ln_s, rows.clone(), terms);
+            multiply(&mut terms[0], &self.w[rows]);
+            good
+        })
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
         let (px, p) = (self.px, self.px + 1);
         let ln_s = b[px];
-        let infeasible = || MlDerivs {
-            ll: f64::NEG_INFINITY,
-            grad: vec![0.0; p],
-            neg_h: vec![0.0; p * p],
-        };
         if !ln_s.is_finite() || ln_s.abs() > 25.0 {
-            return infeasible();
+            return no_derivs(p);
         }
         let mut ll = 0.0;
         let mut grad = vec![0.0; p];
@@ -4707,20 +4421,24 @@ impl MlProblem for TruncregMl<'_> {
         let mut products = self.x.products(&self.x, Cells::Upper);
         // The cells of `ln_s`.
         let mut last = vec![0.0; p];
-        let index = self.x.index(&b[..px]);
-        for i in 0..self.n {
-            let row = self.obs_eval(i, index.at(i, self.off[i]), ln_s);
-            let (li, d_mu, d_ls, nh_mm, nh_ms, nh_ss) = row;
-            if !li.is_finite() {
-                return infeasible();
+        let compute = |rows: Range<usize>, terms: &mut Block<6>| {
+            let good = self.rows(b, ln_s, rows.clone(), terms);
+            multiply_all(terms, &self.w[rows]);
+            good
+        };
+        let all = in_row_order(self.n, self.x.threads(), compute, |own, terms| {
+            let [li, d_mu, d_ls, nh_mm, nh_ms, nh_ss] = terms.each_ref().map(|v| &v[..own.len()]);
+            add_up(&mut ll, li);
+            add_up(&mut grad[px], d_ls);
+            add_up(&mut last[px], nh_ss);
+            for (k, i) in own.enumerate() {
+                self.x.add_row(i, d_mu[k], 1.0, &mut grad[..px]);
+                self.x.add_row(i, nh_ms[k], 1.0, &mut last[..px]);
+                products.add(i, nh_mm[k]);
             }
-            let wi = self.w[i];
-            ll += wi * li;
-            self.x.add_row(i, wi * d_mu, 1.0, &mut grad[..px]);
-            grad[px] += wi * d_ls;
-            self.x.add_row(i, wi * nh_ms, 1.0, &mut last[..px]);
-            last[px] += wi * nh_ss;
-            products.add(i, wi * nh_mm);
+        });
+        if !all {
+            return no_derivs(p);
         }
         products.finish(&mut neg_h, p);
         complete(&mut neg_h, &last);
@@ -4940,11 +4658,18 @@ fn exec_truncreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Ses
     let mut b0 = b_ols;
     b0.push(s0.ln());
 
+    let limits: Vec<Known> = (lo.iter().zip(&hi))
+        .map(|(&lo, &hi)| match (lo.is_finite(), hi.is_finite()) {
+            (false, false) => Known::Nothing,
+            (true, false) => Known::Right(lo),
+            (false, true) => Known::Left(hi),
+            (true, true) => Known::Interval(lo, hi),
+        })
+        .collect();
     let prob = TruncregMl {
         x: DesignRows::of(&x, n, px, likelihood_threads(n, session)),
         y: &y,
-        lo: &lo,
-        hi: &hi,
+        limits: &limits,
         w: &w,
         off: &off_vec,
         n,
@@ -5339,6 +5064,131 @@ pub(crate) fn normal_ystar(mu: f64, sigma: f64, a: Option<f64>, b: Option<f64>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::estimation::count_rows::{nb1_obs_derivs, nb2_obs_derivs};
+
+    /// The log likelihood of one row above `trunc` and its derivatives by `eta` and `theta`.
+    fn tnb_obs_ll_and_grad(
+        y: f64,
+        trunc: usize,
+        eta: f64,
+        theta: f64,
+        disp: NbDispersion,
+    ) -> (f64, f64, f64) {
+        let (base_ll, d_eta, d_th, _, _, _) = match disp {
+            NbDispersion::Mean => nb2_obs_derivs(y, eta, theta),
+            NbDispersion::Constant => nb1_obs_derivs(y, eta, theta),
+        };
+        let (ln_surv, ds_eta, ds_th) = tnb_surv_and_grad(trunc, eta, theta, disp);
+        (base_ll - ln_surv, d_eta - ds_eta, d_th - ds_th)
+    }
+
+    fn tnb_obs_ll(y: f64, trunc: usize, eta: f64, theta: f64, disp: NbDispersion) -> f64 {
+        tnb_obs_ll_and_grad(y, trunc, eta, theta, disp).0
+    }
+
+    #[test]
+    fn truncated_blocks_have_the_bits_of_single_rows() {
+        let n = 3 * ROWS + 7;
+        let trunc: Vec<usize> = (0..n).map(|i| [0, 0, 3, 0, 1][i % 5]).collect();
+        let y: Vec<f64> = (0..n)
+            .map(|i| (trunc[i] + 1 + (i * 7) % 11) as f64)
+            .collect();
+        let x: Vec<f64> = (0..n).map(|i| (i % 29) as f64 / 7.0 - 2.0).collect();
+        let off: Vec<f64> = (0..n)
+            .map(|i| [0.0, -1.5, 6.0, -30.0, 9.0, 0.25][i % 6])
+            .collect();
+        let w: Vec<f64> = (0..n).map(|i| 1.0 + (i % 3) as f64 / 3.0).collect();
+        let counts = Counts::new(&y, 1);
+        let x = DesignRows::all(&x, n, 1);
+        for disp in [NbDispersion::Mean, NbDispersion::Constant] {
+            let model = TnbregMl {
+                disp,
+                x: &x,
+                counts: &counts,
+                trunc: &trunc,
+                w: &w,
+                off: &off,
+                n,
+                px: 1,
+            };
+            for theta in [-40.0, -28.0, -12.0, -0.7, 0.0, 1.9, 8.0, 36.0] {
+                let b = [0.8, theta];
+                let untruncated = model.untruncated(&b, true);
+                for start in (0..n).step_by(ROWS) {
+                    let rows = start..n.min(start + ROWS);
+                    let mut terms = [[0.0; ROWS]; 6];
+                    model.rows(&b, untruncated.as_ref(), rows.clone(), &mut terms);
+                    let mut firsts = [[0.0; ROWS]; 3];
+                    model.rows(&b, untruncated.as_ref(), rows.clone(), &mut firsts);
+                    let mut alone = [[0.0; ROWS]; 1];
+                    model.rows(&b, untruncated.as_ref(), rows.clone(), &mut alone);
+                    for (k, i) in rows.enumerate() {
+                        let eta = off[i] + x.row(i)[0] * b[0];
+                        let (ll, d_eta, d_theta) =
+                            tnb_obs_ll_and_grad(y[i], trunc[i], eta, theta, disp);
+                        let second = second_derivatives(y[i], trunc[i], eta, theta, disp);
+                        let case = format!("{disp:?} y {} above {} {eta} {theta}", y[i], trunc[i]);
+                        let expected = [ll, d_eta, d_theta, second[0], second[1], second[2]];
+                        for (term, expected) in expected.iter().enumerate() {
+                            let same = |got: f64| {
+                                got.to_bits() == expected.to_bits()
+                                    || got.is_nan() && expected.is_nan()
+                            };
+                            let got = terms[term][k];
+                            assert!(same(got), "{case}: term {term} {got} not {expected}");
+                            assert!(term > 2 || same(firsts[term][k]), "{case}: first {term}");
+                            assert!(term > 0 || same(alone[term][k]), "{case}: alone");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The second derivatives of one row, times -1, as differences of the exact first ones or, with
+    /// a truncation above 0, of the probability.
+    fn second_derivatives(
+        y: f64,
+        trunc: usize,
+        eta: f64,
+        theta: f64,
+        disp: NbDispersion,
+    ) -> [f64; 3] {
+        let surv = |eta: f64, theta: f64| tnb_surv_and_grad(trunc, eta, theta, disp);
+        let (_, _, _, ee, et, tt) = match disp {
+            NbDispersion::Mean => nb2_obs_derivs(y, eta, theta),
+            NbDispersion::Constant => nb1_obs_derivs(y, eta, theta),
+        };
+        let (h, h_t) = (1e-5, 1e-4);
+        let inv2 = 0.5 / h;
+        if trunc == 0 || theta.clamp(-35.0, 35.0).exp() < 1e-12 {
+            let (_, ep, tp) = surv(eta + h, theta);
+            let (_, em, tm) = surv(eta - h, theta);
+            let (_, e_up, t_up) = surv(eta, theta + h);
+            let (_, e_down, t_down) = surv(eta, theta - h);
+            let s_ee = (ep - em) * inv2;
+            let s_et = 0.5 * ((tp - tm) * inv2 + (e_up - e_down) * inv2);
+            let s_tt = (t_up - t_down) * inv2;
+            return [s_ee - ee, s_et - et, s_tt - tt];
+        }
+        let inv_h2 = 1.0 / (h_t * h_t);
+        let inv_4h2 = 0.25 / (h * h_t);
+        let (ln_s, _, _) = surv(eta, theta);
+        let value = |eta: f64, theta: f64| surv(eta, theta).0;
+        let s_ee = match disp {
+            NbDispersion::Mean => (surv(eta + h, theta).1 - surv(eta - h, theta).1) * inv2,
+            NbDispersion::Constant => {
+                (value(eta + h_t, theta) - 2.0 * ln_s + value(eta - h_t, theta)) * inv_h2
+            }
+        };
+        let s_tt = (value(eta, theta + h_t) - 2.0 * ln_s + value(eta, theta - h_t)) * inv_h2;
+        let s_et = (value(eta + h, theta + h_t)
+            - value(eta + h, theta - h_t)
+            - value(eta - h, theta + h_t)
+            + value(eta - h, theta - h_t))
+            * inv_4h2;
+        [s_ee - ee, s_et - et, s_tt - tt]
+    }
 
     #[test]
     fn tnb_upper_tail_survival_and_grad_exact() {

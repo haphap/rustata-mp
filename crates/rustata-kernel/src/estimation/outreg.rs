@@ -28,7 +28,7 @@ use std::sync::Mutex;
 use crate::commands::community_helpers::write_confined;
 use crate::commands::data_glue::detail_percentile;
 use crate::commands::inspect::SummaryStats;
-use crate::commands::vars_egen::{DetailStats, Need, detail_stats};
+use crate::commands::vars_egen::{DetailStats, Need, Numbers, detail_stats};
 use crate::commands::{ParsedOption, parse_options, split_options, unquote_stata_string};
 use crate::dataset::{ColumnData, StataDataset, StataValue, StataVariable};
 use crate::estimation::fvcmd::{expand_tildes, join_range_spacing, separate_groups};
@@ -8415,11 +8415,12 @@ fn outreg2_summary_table(
         }
         let weighted = kind.map(|kind| {
             let need = if o.sum_detail {
-                Need::Percentiles
+                Need::DETAIL
             } else {
-                Need::Variance
+                Need::VARIANCE
             };
-            (kind, detail_stats(&mut values, Some(kind), need, false))
+            let numbers = Numbers::Weighted(&mut values, kind);
+            (kind, detail_stats(numbers, need, false))
         });
         let moments = crate::commands::inspect::compute_summary_stats(var.data(), mask);
         let plain: Vec<f64> = values.iter().map(|(value, _)| *value).collect();

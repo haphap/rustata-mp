@@ -10,6 +10,7 @@
 
 use crate::commands::{parse_options, split_options};
 use crate::dataset::StataNum;
+use crate::estimation::estpost::tabstat_stats;
 use crate::estimation::sample::WeightKind;
 use crate::session::{
     MatrixCell, SessionError, StataMatrix, StataMissing, StataScalar, StataSession,
@@ -811,9 +812,11 @@ fn exec_estadd_ysumm(
     for &(out_name, _) in &stats {
         ensure_new(session, &format!("{prefix}{out_name}"), replace)?;
     }
-    for &(out_name, calc_name) in &stats {
+    let names: Vec<&str> = stats.iter().map(|stat| stat.1).collect();
+    let values = tabstat_stats(&names, &pairs, kind);
+    for (&(out_name, _), value) in stats.iter().zip(values) {
         let full_name = format!("{prefix}{out_name}");
-        let val = match crate::estimation::estpost::tabstat_stat(calc_name, &pairs, kind) {
+        let val = match value {
             Some(v) if v.is_finite() => StataScalar::from_f64(v),
             _ => StataScalar::Missing(StataMissing::Dot),
         };
@@ -944,18 +947,21 @@ fn exec_estadd_summ(
         .map(|&(n, _)| n)
         .filter(|&n| stats.len() > 1 && Some(n) != y1_name)
         .collect();
-    for &(out_name, calc_name) in &stats {
+    let names: Vec<&str> = stats.iter().map(|stat| stat.1).collect();
+    let per_col: Vec<Option<Vec<Option<f64>>>> = per_col_pairs
+        .into_iter()
+        .map(|pairs| pairs.map(|pairs| tabstat_stats(&names, &pairs, kind)))
+        .collect();
+    for (at, &(out_name, _)) in stats.iter().enumerate() {
         let full_name = format!("{prefix}{out_name}");
-        let values: Vec<MatrixCell> = per_col_pairs
+        let values: Vec<MatrixCell> = per_col
             .iter()
-            .map(|opt_pairs| match opt_pairs {
+            .map(|values| match values {
                 None => MatrixCell::Missing(StataMissing::Z),
-                Some(pairs) => {
-                    match crate::estimation::estpost::tabstat_stat(calc_name, pairs, kind) {
-                        Some(v) if v.is_finite() => MatrixCell::Finite(v),
-                        _ => MatrixCell::Missing(StataMissing::Dot),
-                    }
-                }
+                Some(values) => match values[at] {
+                    Some(v) if v.is_finite() => MatrixCell::Finite(v),
+                    _ => MatrixCell::Missing(StataMissing::Dot),
+                },
             })
             .collect();
         let row_stripe = if stats.len() == 1 || Some(out_name) == y1_name {

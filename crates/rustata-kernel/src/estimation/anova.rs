@@ -35,7 +35,11 @@ use crate::estimation::sample::{
 use crate::runtime::ado_loader::split_option_tokens;
 use crate::session::{SessionError, StataScalar, StataSession};
 
+mod covariates;
 mod wide;
+
+use covariates::{FewRows, UsedColumn};
+use rustata_mata::elimination::{self, Pivot, Wanted};
 
 /// From this many steps (rows times squared columns) on, the design is fitted by [`wide`]. Below it
 /// a fit takes a few hundredths of a second.
@@ -914,56 +918,31 @@ fn parse_anova_termlist(session: &StataSession, raw: &str) -> Result<Vec<AnovaTe
     Ok(terms)
 }
 
-/// Row-reduced echelon form of dense matrix `m` (`rows x cols`) using per-column pivot tolerances
-/// `col_tols`; returns `(rref_rows, pivot_cols)`.
-fn rref_dense_col_tol(m: &[Vec<f64>], col_tols: &[f64]) -> (Vec<Vec<f64>>, Vec<usize>) {
-    if m.is_empty() || m[0].is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let rows = m.len();
-    let cols = m[0].len();
-    let mut a: Vec<Vec<f64>> = m.to_vec();
-    let mut pivots = Vec::new();
-    let mut r = 0usize;
-    for c in 0..cols {
-        if r >= rows {
-            break;
-        }
-        let mut piv = r;
-        let mut best = a[r][c].abs();
-        for (i, row) in a.iter().enumerate().skip(r + 1) {
-            let v = row[c].abs();
-            if v > best {
-                best = v;
-                piv = i;
-            }
-        }
+/// Row-reduced echelon form of the matrix `m` with `cols` columns, stored by row, using per-column
+/// pivot tolerances `col_tols`; returns `(rref_rows, pivot_cols)`. The rows with a pivot before column
+/// `from` are left unfinished.
+fn rref_dense_col_tol(
+    mut m: Vec<f64>,
+    cols: usize,
+    col_tols: &[f64],
+    from: usize,
+) -> (Vec<f64>, Vec<usize>) {
+    let judge = |c: usize, best: f64| {
         let tol = col_tols.get(c).copied().unwrap_or(1e-11);
         if !best.is_finite() || best <= tol {
-            continue;
+            Pivot::Skip
+        } else {
+            Pivot::Use
         }
-        a.swap(r, piv);
-        let pv = a[r][c];
-        for v in &mut a[r] {
-            *v /= pv;
-        }
-        let piv_row = a[r].clone();
-        for (i, row) in a.iter_mut().enumerate() {
-            if i == r {
-                continue;
-            }
-            let f = row[c];
-            if f.abs() > 0.0 {
-                for (dst, &src) in row.iter_mut().zip(&piv_row) {
-                    *dst -= f * src;
-                }
-            }
-        }
-        pivots.push(c);
-        r += 1;
-    }
-    a.truncate(r);
-    (a, pivots)
+    };
+    let wanted = Wanted {
+        among: cols,
+        from,
+        spreads: false,
+    };
+    let pivots = elimination::eliminate(&mut m, cols, wanted, judge).unwrap_or_default();
+    m.truncate(pivots.len() * cols);
+    (m, pivots)
 }
 
 /// Invert a small symmetric positive-definite matrix (`n x n`) via symmetrically diagonally scaled
@@ -996,40 +975,19 @@ fn invert_small_sym(a: &[f64], n: usize) -> Option<Vec<f64>> {
         }
         m[i * 2 * n + n + i] = 1.0;
     }
-    for c in 0..n {
-        let mut piv = c;
-        let mut best = m[c * 2 * n + c].abs();
-        for r in (c + 1)..n {
-            let v = m[r * 2 * n + c].abs();
-            if v > best {
-                best = v;
-                piv = r;
-            }
-        }
+    let judge = |_, best: f64| {
         if !best.is_finite() || best <= 1e-12 {
-            return None;
+            Pivot::Stop
+        } else {
+            Pivot::Use
         }
-        if piv != c {
-            for k in 0..(2 * n) {
-                m.swap(c * 2 * n + k, piv * 2 * n + k);
-            }
-        }
-        let d = m[c * 2 * n + c];
-        for k in 0..(2 * n) {
-            m[c * 2 * n + k] /= d;
-        }
-        // The columns before `c` are done.
-        let pivot_row = m[c * 2 * n + c..(c + 1) * 2 * n].to_vec();
-        for (r, row) in m.chunks_exact_mut(2 * n).enumerate() {
-            let f = row[c];
-            if r == c || f == 0.0 {
-                continue;
-            }
-            for (v, p) in row[c..].iter_mut().zip(&pivot_row) {
-                *v -= f * p;
-            }
-        }
-    }
+    };
+    let wanted = Wanted {
+        among: n,
+        from: 0,
+        spreads: true,
+    };
+    elimination::eliminate(&mut m, 2 * n, wanted, judge)?;
     let mut inv = vec![0.0; n * n];
     for i in 0..n {
         for j in 0..n {
@@ -1191,20 +1149,24 @@ fn solve_weighted_ols_qr(
         let vals = &raw_cols[raw_idx].values;
         let mut mean = 0.0_f64;
         let mut rms_sq = 0.0_f64;
+        let mut values = Vec::with_capacity(n);
         if has_const {
-            for (&wi, &x) in w.iter().zip(vals) {
-                mean += wi * x;
+            let constant = &raw_cols[candidates[0]].values;
+            for ((&wi, &x), one) in w.iter().zip(vals).zip(constant) {
+                mean += wi * one * x;
                 rms_sq += wi * x * x;
             }
             mean /= n_eff;
+            let cells = sqrt_w.iter().zip(vals).zip(constant);
+            values.extend(cells.map(|((sw, x), one)| sw * (x - mean * one)));
+        } else {
+            values.extend(sqrt_w.iter().zip(vals).map(|(sw, x)| sw * (x - mean)));
         }
-        let mut norm_sq = 0.0_f64;
-        let mut values = Vec::with_capacity(n);
-        for (&sw, &x) in sqrt_w.iter().zip(vals) {
-            let c_val = sw * (x - mean);
-            values.push(c_val);
-            norm_sq += c_val * c_val;
+        let rounded_off = sqrt_w.iter().zip(&raw_cols[raw_idx].rounded_off);
+        for (v, (sw, x)) in values.iter_mut().zip(rounded_off) {
+            *v += sw * x;
         }
+        let norm_sq = values.iter().fold(0.0, |sum, v| sum + v * v);
         let norm = norm_sq.sqrt();
         let rms = rms_sq.sqrt();
         if !norm.is_finite() || norm <= 1e-7 * rms.max(1e-15) || norm <= 1e-15 {
@@ -1359,14 +1321,22 @@ fn build_scaled_qr_r0(
             let mut means = Vec::with_capacity(panel.len());
             for &j in panel {
                 let vals = &raw_cols[j].values;
-                let sum: f64 = w.iter().zip(vals).map(|(wi, x)| wi * x).sum();
-                let mean = if has_const { sum / n_eff } else { 0.0 };
-                x.extend(
-                    sqrt_w
-                        .iter()
-                        .zip(vals)
-                        .map(|(sw, x)| sw * ((x - mean) / raw_scales[j])),
-                );
+                let cells = sqrt_w.iter().zip(vals);
+                let first = x.len();
+                let mut mean = 0.0;
+                if has_const {
+                    let constant = &raw_cols[0].values;
+                    let sum = w.iter().zip(vals).zip(constant);
+                    mean = sum.map(|((wi, x), one)| wi * one * x).sum::<f64>() / n_eff;
+                    let cells = cells.zip(constant);
+                    x.extend(cells.map(|((sw, x), one)| sw * ((x - mean * one) / raw_scales[j])));
+                } else {
+                    x.extend(cells.map(|(sw, x)| sw * ((x - mean) / raw_scales[j])));
+                }
+                let rounded_off = sqrt_w.iter().zip(&raw_cols[j].rounded_off);
+                for (v, (sw, x)) in x[first..].iter_mut().zip(rounded_off) {
+                    *v += sw * (x / raw_scales[j]);
+                }
                 means.push(mean);
             }
             let coords = wide::coordinates(&basis.q, x, n);
@@ -1410,11 +1380,10 @@ fn build_scaled_qr_r0(
     (r0, col_norms)
 }
 
-/// The matrix with these rows, stored by column.
-fn columns_of(rows: &[Vec<f64>]) -> Vec<f64> {
-    let width = rows.first().map_or(0, Vec::len);
-    (0..width)
-        .flat_map(|column| rows.iter().map(move |row| row[column]))
+/// The matrix with these rows of `cols` cells, stored by column.
+fn columns_of(rows: &[f64], cols: usize) -> Vec<f64> {
+    (0..cols)
+        .flat_map(|column| rows.iter().skip(column).step_by(cols).copied())
         .collect()
 }
 
@@ -1450,41 +1419,29 @@ fn eval_goodnight_block(
         return Ok((0, 0.0));
     }
 
-    let mut r_perm: Vec<Vec<f64>> = Vec::with_capacity(r0.len());
+    let mut r_perm: Vec<f64> = Vec::with_capacity(r0.len() * m_cols);
     for row in r0 {
-        let mut prow = Vec::with_capacity(m_cols);
-        for &ci in &perm {
-            prow.push(row[ci]);
-        }
-        r_perm.push(prow);
+        r_perm.extend(perm.iter().map(|&ci| row[ci]));
     }
     let col_tols: Vec<f64> = perm
         .iter()
         .map(|&ci| 1e-10 * col_norms[ci].max(1e-15))
         .collect();
-    let (mut r_rows, pivots) = rref_dense_col_tol(&r_perm, &col_tols);
+    let (mut r_rows, pivots) = rref_dense_col_tol(r_perm, m_cols, &col_tols, k_start);
     // Unscale RREF rows back to original `X_raw` units BEFORE Goodnight `HH`/`KH` projection so
     // mixed factor+continuous `noconstant` terms (e.g. `anova y a c.age a#c.age, noconstant`)
     // preserve exact unscaled inner-product weights while keeping RREF pivot detection scale-free.
-    for row in &mut r_rows {
-        for (pos, &orig_c) in perm.iter().enumerate() {
-            row[pos] *= raw_scales[orig_c];
+    for row in r_rows.chunks_exact_mut(m_cols) {
+        for (v, &orig_c) in row.iter_mut().zip(&perm) {
+            *v *= raw_scales[orig_c];
         }
     }
-    let rows_k: Vec<Vec<f64>> = pivots
-        .iter()
-        .enumerate()
-        .filter(|&(_, &piv)| piv >= k_start && piv < k_end)
-        .map(|(ri, _)| r_rows[ri].clone())
-        .collect();
-    let mut rows_h: Vec<Vec<f64>> = pivots
-        .iter()
-        .enumerate()
-        .filter(|&(_, &piv)| piv >= h_start)
-        .map(|(ri, _)| r_rows[ri].clone())
-        .collect();
+    // The pivots are in ascending order.
+    let rows_before = |c: usize| m_cols * pivots.partition_point(|&piv| piv < c);
+    let rows_k = &r_rows[rows_before(k_start)..rows_before(k_end)];
+    let mut rows_h = r_rows[rows_before(h_start)..].to_vec();
 
-    let df_k = rows_k.len();
+    let df_k = rows_k.len() / m_cols;
     if df_k == 0 {
         return Ok((0, 0.0));
     }
@@ -1492,10 +1449,9 @@ fn eval_goodnight_block(
     // Project `rows_k` orthogonal to `rows_h` so higher-order interactions receive balanced
     // Type III weights. Normalize each `rows_h` row to unit L2 norm first so `HH` has unit
     // diagonal and never overflows even for covariates at `1e9` scale.
-    let l_perm: Vec<Vec<f64>> = if rows_h.is_empty() {
-        rows_k
-    } else {
-        for rh in &mut rows_h {
+    let mut l_perm = rows_k.to_vec();
+    if !rows_h.is_empty() {
+        for rh in rows_h.chunks_exact_mut(m_cols) {
             let nm = rh.iter().map(|x| x * x).sum::<f64>().sqrt();
             if nm.is_finite() && nm > 1e-30 {
                 for x in rh.iter_mut() {
@@ -1503,39 +1459,32 @@ fn eval_goodnight_block(
                 }
             }
         }
-        let nh = rows_h.len();
-        let h_columns = columns_of(&rows_h);
+        let nh = rows_h.len() / m_cols;
+        let h_columns = columns_of(&rows_h, m_cols);
         let hh = transposed_times(&h_columns, &h_columns, m_cols);
         let hh_inv = invert_small_sym(&hh, nh).ok_or_else(|| {
             SessionError::runtime(498, "singular higher-order projection in anova Type III SS")
         })?;
-        let hk = transposed_times(&h_columns, &columns_of(&rows_k), m_cols);
+        let hk = transposed_times(&h_columns, &columns_of(&l_perm, m_cols), m_cols);
         let coeff = transposed_times(&hk, &hh_inv, nh);
-        let mut out = rows_k;
-        for (row, coeff) in out.iter_mut().zip(coeff.chunks_exact(nh)) {
-            for (&c, row_h) in coeff.iter().zip(&rows_h) {
-                if c != 0.0 {
-                    for (v, h) in row.iter_mut().zip(row_h) {
-                        *v -= c * h;
-                    }
-                }
-            }
-        }
-        out
-    };
+        elimination::take_multiples(&mut l_perm, m_cols, &coeff, &rows_h);
+    }
 
     // Unpermute `l_perm` (already in original unscaled `X_raw` parameterization) into `l_mat`.
-    let mut l_mat = vec![vec![0.0; p_raw]; df_k];
-    for i in 0..df_k {
-        for (pos, &orig_c) in perm.iter().enumerate() {
-            l_mat[i][orig_c] = l_perm[i][pos];
+    let mut l_mat = vec![0.0; p_raw * df_k];
+    for (l, row) in l_mat
+        .chunks_exact_mut(p_raw)
+        .zip(l_perm.chunks_exact(m_cols))
+    {
+        for (v, &orig_c) in row.iter().zip(&perm) {
+            l[orig_c] = *v;
         }
     }
-    let lb: Vec<f64> = (0..df_k)
-        .map(|i| l_mat[i].iter().zip(b_raw).map(|(x, y)| x * y).sum::<f64>())
-        .collect();
+    let lb = l_mat.chunks_exact(p_raw);
+    let lb = lb.map(|l| l.iter().zip(b_raw).map(|(x, y)| x * y).sum::<f64>());
+    let lb: Vec<f64> = lb.collect();
     // `M = L * G^- * L'` (`df_k x df_k`).
-    let l_columns = columns_of(&l_mat);
+    let l_columns = columns_of(&l_mat, p_raw);
     let gl = transposed_times(ginv, &l_columns, p_raw);
     let mut m_mat = transposed_times(&gl, &l_columns, p_raw);
     for i in 0..df_k {
@@ -1743,6 +1692,8 @@ struct AnovaColMeta {
     is_base_combo: bool,
     components: Vec<FittedComponent>,
     values: Vec<f64>,
+    /// What rounding took from `values`, see `CellRows`. Empty if they are values of the data.
+    rounded_off: Vec<f64>,
 }
 
 struct AnovaParsedCmd {
@@ -1873,8 +1824,8 @@ struct AnovaFitSystem {
     w: Vec<f64>,
     y_mean: f64,
     yty: f64,
-    /// The place of every row in the columns of `raw_cols`.
-    cell_of_row: Vec<usize>,
+    /// `X b` in every row.
+    fitted: Vec<f64>,
     /// Type I `(df, ss)` per term under `sequential`.
     type1_ss: Vec<(usize, f64)>,
     factor_levels: BTreeMap<String, Vec<i64>>,
@@ -2064,6 +2015,9 @@ fn build_anova_fit_system(
     // Rows with equal values of all variables of the model have the same design. A wide design has
     // one row for all of them, with the sum of their weights and their mean of `y`. With a constant,
     // `y` is fitted as deviations, so the mean of a cell keeps the digits of large values.
+    //
+    // A covariate has another value in every row. Then rows with equal levels of all factors are a
+    // cell, and `FewRows` has a few rows for each, with the products of its covariates.
     let has_const = !noconstant;
     let center = if has_const { y_mean } else { 0.0 };
     let width = terms.iter().fold(usize::from(has_const), |width, term| {
@@ -2075,7 +2029,15 @@ fn build_anova_fit_system(
     });
     let steps = n.saturating_mul(width).saturating_mul(width);
     let is_wide = width >= WIDE_COLUMNS && steps >= WIDE_STEPS;
-    let (cell_of_row, y_fit, w_fit) = if is_wide {
+    let few_rows = is_wide.then(|| FewRows::of(&terms, &col_data, width, &w, &y, center));
+    let mut few_rows = few_rows.flatten();
+    let (cell_of_row, y_fit, w_fit) = if let Some(few) = &mut few_rows {
+        for vals in col_data.values_mut() {
+            *vals = few.first_rows.iter().map(|&row| vals[row]).collect();
+        }
+        let (y_fit, w_fit) = (&mut few.cells.y, &mut few.cells.weights);
+        (Vec::new(), std::mem::take(y_fit), std::mem::take(w_fit))
+    } else if is_wide {
         let columns: Vec<&[f64]> = col_data.values().map(Vec::as_slice).collect();
         let (first_rows, cell_of_row) = wide::cells(&columns, n);
         for vals in col_data.values_mut() {
@@ -2108,7 +2070,11 @@ fn build_anova_fit_system(
             base_levels: Vec::new(),
             is_base_combo: false,
             components: vec![FittedComponent::Constant],
-            values: vec![1.0; n_fit],
+            values: match &few_rows {
+                Some(few) => few.cells.constant.clone(),
+                None => vec![1.0; n_fit],
+            },
+            rounded_off: Vec::new(),
         });
         raw_scales.push(1.0);
     }
@@ -2139,15 +2105,28 @@ fn build_anova_fit_system(
         // Term-uniform scale for continuous product (preserves balanced Type III equal weighting
         // across factor levels of mixed terms like `a#c.income` while bringing `income`/`year^2`
         // to O(1) scale).
-        let has_cont_atom = term.atoms.iter().any(|a| a.is_continuous);
-        let term_cont_scale = if has_cont_atom {
+        //
+        // The factors of a term come first, then its continuous variables, or their product in rows
+        // that stand for a cell.
+        let mut rounded_off: &[f64] = &[];
+        let in_few_rows = few_rows
+            .as_ref()
+            .and_then(|few| Some((few, few.place(term)?)));
+        let continuous: Vec<&[f64]> = match in_few_rows {
+            Some((few, at)) => {
+                rounded_off = &few.cells.rounded_off[at];
+                vec![&few.cells.columns[at]]
+            }
+            _ => {
+                let atoms = term.atoms.iter().filter(|a| a.is_continuous);
+                atoms.map(|a| col_data[&a.var].as_slice()).collect()
+            }
+        };
+        let term_cont_scale = if !continuous.is_empty() {
             let mut prod = vec![1.0_f64; n_fit];
-            for a in &term.atoms {
-                if a.is_continuous {
-                    let vc = &col_data[&a.var];
-                    for i in 0..n_fit {
-                        prod[i] *= vc[i];
-                    }
+            for vc in &continuous {
+                for i in 0..n_fit {
+                    prod[i] *= vc[i];
                 }
             }
             let rms = (prod
@@ -2181,15 +2160,16 @@ fn build_anova_fit_system(
 
         let mut idxs = Vec::with_capacity(combos.len());
         for combo in combos {
-            let mut vals = vec![1.0_f64; n_fit];
+            // Without a covariate a column is a multiple of the constant in each cell.
+            let mut vals = match &few_rows {
+                Some(few) if continuous.is_empty() => few.cells.constant.clone(),
+                _ => vec![1.0_f64; n_fit],
+            };
             let mut comps = Vec::with_capacity(term.atoms.len());
             let mut is_base_combo = false;
             for (ai, a) in term.atoms.iter().enumerate() {
                 let vcol = &col_data[&a.var];
                 if a.is_continuous {
-                    for (dst, &xv) in vals.iter_mut().zip(vcol) {
-                        *dst *= xv;
-                    }
                     comps.push(FittedComponent::Continuous {
                         var: a.var.clone(),
                         omitted_tag: false,
@@ -2224,6 +2204,13 @@ fn build_anova_fit_system(
                     });
                 }
             }
+            let rounded_off = vals.iter().zip(rounded_off).map(|(is_here, x)| is_here * x);
+            let rounded_off = rounded_off.collect();
+            for column in &continuous {
+                for (dst, &xv) in vals.iter_mut().zip(*column) {
+                    *dst *= xv;
+                }
+            }
             let idx = raw_cols.len();
             raw_cols.push(AnovaColMeta {
                 term_idx: Some(ti),
@@ -2232,6 +2219,7 @@ fn build_anova_fit_system(
                 is_base_combo,
                 components: comps,
                 values: vals,
+                rounded_off,
             });
             raw_scales.push(term_cont_scale);
             idxs.push(idx);
@@ -2437,6 +2425,29 @@ fn build_anova_fit_system(
         is_wide,
     );
 
+    // The columns of `e(b)` add up in this order.
+    let used = b_kept.iter().zip(&kept_reg_pos);
+    let used = used.map(|(b, &pa)| (*b, &raw_cols[reg_order[pa]]));
+    let fitted = match &few_rows {
+        Some(few) => {
+            let used = used.map(|(b, col)| UsedColumn {
+                b,
+                term: col.term_idx.map(|ti| &terms[ti]),
+                levels: &col.levels,
+            });
+            few.fitted(&used.collect::<Vec<_>>(), &col_data)
+        }
+        None => {
+            let mut of_cells = vec![0.0; n_fit];
+            for (b, col) in used {
+                for (fit, x) in of_cells.iter_mut().zip(&col.values) {
+                    *fit += b * x;
+                }
+            }
+            cell_of_row.iter().map(|&cell| of_cells[cell]).collect()
+        }
+    };
+
     Ok(AnovaFitSystem {
         depvar,
         varnames,
@@ -2455,7 +2466,7 @@ fn build_anova_fit_system(
         w,
         y_mean,
         yty,
-        cell_of_row,
+        fitted,
         type1_ss,
         factor_levels,
         raw_cols,
@@ -2611,19 +2622,10 @@ fn exec_anova_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     }
 
     // Compute exact RSS, TSS, MSS, df_m, df_r, RMSE, F, R2, R2_a, ll, ll_0.
-    let mut fitted = vec![0.0; n];
-    for (b, &pa) in sys.b_kept.iter().zip(&sys.kept_reg_pos) {
-        for (fit, x) in fitted
-            .iter_mut()
-            .zip(&sys.raw_cols[sys.reg_order[pa]].values)
-        {
-            *fit += b * x;
-        }
-    }
     let mut rss = 0.0_f64;
     let mut tss_centered = 0.0_f64;
     for i in 0..n {
-        let r_i = sys.y[i] - fitted[sys.cell_of_row[i]];
+        let r_i = sys.y[i] - sys.fitted[i];
         rss += sys.w[i] * r_i * r_i;
         let dy = sys.y[i] - sys.y_mean;
         tss_centered += sys.w[i] * dy * dy;

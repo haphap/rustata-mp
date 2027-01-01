@@ -2758,7 +2758,7 @@ fn run_vm(session: &mut StataSession, src: &str, opts: &RunOptions) -> Result<()
     // Mata has files, globals and views of its own, all of which end the matter for repetitions of
     // a program on several threads.
     session
-        .fs_may_change()
+        .mata_may_change()
         .map_err(|err| MataError::host(1, err.to_string()))?;
     let bytes = crate::byte_text::text_to_bytes(src);
     let parsed = rustata_mata::parser::parse_program_recovering(&*bytes);
@@ -3108,6 +3108,9 @@ impl IndexedMember {
     }
 }
 
+/// Source files by name, and the library that they give.
+type BuiltLibrary = (Vec<(String, Vec<u8>)>, Option<LibraryFile>);
+
 /// A synthesized `.rustata-mlib` on disk created by an older generator version whose companion
 /// `.mata` sources may contain definitions now extractable by the current generator.
 #[derive(Debug, Clone)]
@@ -3124,9 +3127,58 @@ pub(crate) struct LibraryIndex {
     members: BTreeMap<String, IndexedMember>,
     libraries: Vec<PathBuf>,
     stale_libraries: Vec<StaleSourceLibrary>,
+    /// Libraries of the folders read so far. Black-box Stata 19.5: another one of the same name
+    /// further back does not count at all.
+    names: BTreeSet<String>,
+    /// Compiled libraries without usable sources. They hide other compiled ones of their name.
+    opaque: BTreeSet<String>,
 }
 
 impl LibraryIndex {
+    /// Index the compiled library `lib_name` by its companion sources under `root`.
+    fn add_compiled_library(
+        &mut self,
+        session: &StataSession,
+        root: &WalkedDir,
+        file: PathBuf,
+        lib_name: &str,
+    ) {
+        if lib_name.len() < 2 || self.opaque.contains(lib_name) {
+            return;
+        }
+        let sources = collect_stale_companion_sources(session, root, &lib_name[1..]);
+        let mut builds = session.mata_libraries().builds.borrow_mut();
+        if builds.get(&file).is_none_or(|(built, _)| *built != sources) {
+            let refs: Vec<(&str, &[u8])> = (sources.iter())
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+                .collect();
+            let build = build_source_library_bytes(lib_name, &refs, session.cancel_token()).ok();
+            let library = build.and_then(|build| LibraryFile::parse(&build.bytes?));
+            builds.insert(file.clone(), (sources, library));
+        }
+        match builds[&file].1.clone() {
+            Some(library) => self.add_library(library, file, None),
+            None => _ = self.opaque.insert(lib_name.to_string()),
+        }
+    }
+
+    /// Index the members of `library` that no library before it has.
+    fn add_library(&mut self, library: LibraryFile, file: PathBuf, stale_lib_idx: Option<usize>) {
+        self.libraries.push(file);
+        let support_table = (!library.support.is_empty()).then(|| Arc::new(library.support));
+        for member in library.members {
+            self.members
+                .entry(member.name)
+                .or_insert_with(|| IndexedMember {
+                    kind: member.kind,
+                    source: member.source,
+                    support_refs: member.support,
+                    support_table: support_table.clone(),
+                    stale_lib_idx,
+                });
+        }
+    }
+
     fn has_aggregates(&self) -> bool {
         self.members
             .values()
@@ -3149,6 +3201,8 @@ pub struct MataLibraryState {
     refreshed_members: RefCell<BTreeMap<String, (usize, IndexedMember)>>,
     /// `(ado_root_key, lib_name)` pairs already re-synthesized for the current index epoch.
     refreshed_libraries: RefCell<BTreeSet<(PathBuf, String)>>,
+    /// The sources of each compiled library and what they give, kept for the next index.
+    builds: RefCell<BTreeMap<PathBuf, BuiltLibrary>>,
     /// SHA-256 of every library file this session wrote: under a restricted execution policy
     /// these (and admitted sources) are the only libraries that load.
     written: BTreeSet<String>,
@@ -3461,28 +3515,39 @@ fn library_search_dirs(session: &StataSession, letter: &str) -> Vec<WalkedDir> {
 
 /// Build the library index: the source-backed `l*.mlib` and `l*.rustata-mlib` libraries of
 /// every ado-path directory and its `l/` subdirectory (alphabetically within a directory).
-/// Compiled libraries are never indexed.
+/// A compiled library counts as the readable sources of its package in the same ado-path entry,
+/// unless a source-backed one of its name lies beside it. The library itself is never read.
 fn build_index(session: &StataSession) -> LibraryIndex {
     let mut index = LibraryIndex::default();
     let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for root in open_ado_search_dirs(session) {
         let ado_root_key = walked_dir_key(&root);
         let nested = root.walk(Path::new("l"), &clean_room_dir_check).ok();
-        for dir in std::iter::once(root).chain(nested) {
-            if !seen_dirs.insert(walked_dir_key(&dir)) {
+        for dir in std::iter::once(&root).chain(&nested) {
+            if !seen_dirs.insert(walked_dir_key(dir)) {
                 continue;
             }
-            for file in directory_entries(&dir) {
+            let files = directory_entries(dir);
+            for file in &files {
                 let ext = Path::new(&file).extension().and_then(|ext| ext.to_str());
                 let is_source_ext = ext == Some(SOURCE_LIBRARY_EXT);
                 let is_library = file.starts_with('l') && (ext == Some("mlib") || is_source_ext);
                 if !is_library {
                     continue;
                 }
-                if let LibraryRead::Source(lib) = read_library(session, &dir, &file)
+                let stem = Path::new(file).file_stem().and_then(|stem| stem.to_str());
+                let Some(stem) = stem.filter(|stem| !index.names.contains(*stem)) else {
+                    continue;
+                };
+                let read = read_library(session, dir, file);
+                if let LibraryRead::Opaque(_) = read {
+                    if !files.contains(&format!("{stem}.{SOURCE_LIBRARY_EXT}")) {
+                        let path = dir.display().join(file);
+                        index.add_compiled_library(session, &root, path, stem);
+                    }
+                } else if let LibraryRead::Source(lib) = read
                     && lib.kind == "mlib"
                 {
-                    index.libraries.push(dir.display().join(&file));
                     let stale_lib_idx = if is_source_ext
                         && lib.generator_version.unwrap_or(0) < SOURCE_LIBRARY_GENERATOR_VERSION
                         && let Some(pkg_stem) = lib.name.strip_prefix('l')
@@ -3498,21 +3563,12 @@ fn build_index(session: &StataSession) -> LibraryIndex {
                     } else {
                         None
                     };
-                    let support_table = (!lib.support.is_empty()).then(|| Arc::new(lib.support));
-                    for member in lib.members {
-                        index
-                            .members
-                            .entry(member.name)
-                            .or_insert_with(|| IndexedMember {
-                                kind: member.kind,
-                                source: member.source,
-                                support_refs: member.support,
-                                support_table: support_table.clone(),
-                                stale_lib_idx,
-                            });
-                    }
+                    index.add_library(lib, dir.display().join(file), stale_lib_idx);
                 }
             }
+            let paths = index.libraries.iter();
+            let stems = paths.filter_map(|path| path.file_stem()?.to_str().map(str::to_string));
+            index.names = stems.collect();
         }
     }
     index
@@ -7648,6 +7704,11 @@ fn library_index(session: &StataSession) -> Arc<LibraryIndex> {
         return index;
     }
     let built = Arc::new(build_index(session));
+    if session.cancel_token().is_cancelled() {
+        // Interrupted builds of sources say nothing.
+        session.mata_libraries().builds.borrow_mut().clear();
+        return built;
+    }
     *session.mata_libraries().index.borrow_mut() = Some(Arc::clone(&built));
     built
 }
@@ -7724,6 +7785,7 @@ fn collect_stale_companion_sources(
     for seed in [
         format!("{pkg_stem}.mata"),
         format!("{pkg_stem}_source.sthlp"),
+        format!("{pkg_stem}_source.hlp"),
     ] {
         if queued.insert(seed.to_ascii_lowercase()) {
             queue.push_back(seed);
@@ -8277,11 +8339,11 @@ fn exec_library_directive(session: &mut StataSession, text: &str) -> Result<(), 
             if !args.is_empty() || !opts.trim().is_empty() {
                 return Err(library_syntax("mata mlib index: nothing allowed"));
             }
-            let index = Arc::new(build_index(session));
             let libs = session.mata_libraries();
-            *libs.index.borrow_mut() = Some(Arc::clone(&index));
+            *libs.index.borrow_mut() = None;
             libs.refreshed_members.borrow_mut().clear();
             libs.refreshed_libraries.borrow_mut().clear();
+            let index = library_index(session);
             session.write_output_line(".mlib libraries to be searched are now");
             for lib in &index.libraries {
                 session.write_output_line(&format!("    {}", lib.display()));
@@ -10299,6 +10361,159 @@ end
             stale_bytes,
             "stale .rustata-mlib must remain strictly read-only"
         );
+    }
+
+    /// A compiled library counts as the sources beside it: functions, structures and classes that
+    /// ado code uses before any function of the library.
+    #[test]
+    fn sources_stand_in_for_a_compiled_library() {
+        let root = tempfile::tempdir().unwrap();
+        let (plus, work) = (root.path().join("plus"), root.path().join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        let write = |file: &str, text: &str| {
+            let path = plus.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let compiled = "\0\0compiled only_compiled half_known";
+        for library in ["lpairs", "lhalves", "lother", "lnosource"] {
+            write(&format!("l/{library}.mlib"), compiled);
+        }
+        write(
+            "p/pairs.mata",
+            "* class pairs_sum is a function\nmata:\nstruct pair {\n    real scalar a, b\n}\n\
+             class Pair {\n    public real scalar a\n    real scalar twice()\n}\n\
+             real scalar Pair::twice() return(2 * a)\n\
+             real scalar pairs_sum(struct pair scalar p) return(p.a + p.b)\n\
+             real scalar pairs_make() {\n    struct pair scalar p\n    p.a = 1\n    p.b = 2\n    \
+             return(pairs_sum(p))\n}\nend\n",
+        );
+        write(
+            "h/halves_source.hlp",
+            "mata:\nreal scalar halve(real scalar x) return(x / 2)\nend\n",
+        );
+        // The source-backed library beside a compiled one counts, not the source.
+        write(
+            "o/other.mata",
+            "mata:\nreal scalar other() return(1)\nend\n",
+        );
+        let backed = LibraryFile {
+            format: LIBRARY_FORMAT.to_string(),
+            version: LIBRARY_VERSION,
+            generator_version: Some(SOURCE_LIBRARY_GENERATOR_VERSION),
+            kind: "mlib".to_string(),
+            name: "lother".to_string(),
+            support: BTreeMap::new(),
+            members: vec![LibraryMember {
+                name: "other".to_string(),
+                kind: MemberKind::Function,
+                support: Vec::new(),
+                source: "real scalar other() return(2)".to_string(),
+            }],
+        };
+        let file = plus.join("l").join(format!("lother.{SOURCE_LIBRARY_EXT}"));
+        std::fs::write(file, backed.to_compact_bytes()).unwrap();
+        write(
+            "u/usepair.ado",
+            "program usepair\n    version 14\n    mata: use_pair()\nend\nmata:\nvoid use_pair() {\n    \
+             class Pair scalar p\n    p.a = 21\n    st_numscalar(\"twice\", p.twice())\n}\nend\n",
+        );
+        let mut session = StataSession::new(&work);
+        session.set_ado_sysdirs(crate::session::AdoSysdirs {
+            personal: None,
+            plus: Some(plus.clone()),
+            oldplace: None,
+        });
+        session.eval("usepair").unwrap();
+        session
+            .eval("mata: st_numscalar(\"n\", pairs_make() + 10 * halve(4) + 100 * other())")
+            .unwrap();
+        assert_eq!(scalar(&session, "twice"), Some(42.0));
+        assert_eq!(scalar(&session, "n"), Some(223.0));
+        assert_eq!(
+            session.eval("mata: only_compiled()").unwrap_err().rc(),
+            3499
+        );
+        assert_eq!(
+            std::fs::read_to_string(plus.join("l/lpairs.mlib")).unwrap(),
+            compiled
+        );
+    }
+
+    /// The first folder wins, whatever kind its library is, and a compiled library without
+    /// sources hides the sources of an older copy.
+    #[test]
+    fn compiled_libraries_follow_the_order_of_the_ado_path() {
+        let root = tempfile::tempdir().unwrap();
+        let (own, plus) = (root.path().join("own"), root.path().join("plus"));
+        let write = |path: PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        for library in [
+            "own/l/lprio",
+            "own/l/lbinary",
+            "own/l/ldoc",
+            "plus/l/lbinary",
+        ] {
+            write(root.path().join(format!("{library}.mlib")), "\0\0");
+        }
+        write(
+            own.join("p/prio.mata"),
+            "mata:\nreal scalar prio() return(100)\nreal scalar other() return(1)\n\
+             class Base { // with a comment\n    real scalar get()\n}\n\
+             real scalar Base::get() return(5)\nend\n",
+        );
+        write(
+            plus.join("b/binary.mata"),
+            "mata:\nreal scalar binary() return(2)\nend\n",
+        );
+        write(
+            own.join("d/doc_source.sthlp"),
+            "{p}The\nclass documented\nis only described.\n{asis}\nmata:\n\
+             real scalar doc() return(3)\nend\n",
+        );
+        let backed = |library: &str, names: [&str; 2]| LibraryFile {
+            format: LIBRARY_FORMAT.to_string(),
+            version: LIBRARY_VERSION,
+            generator_version: Some(SOURCE_LIBRARY_GENERATOR_VERSION),
+            kind: "mlib".to_string(),
+            name: library.to_string(),
+            support: BTreeMap::new(),
+            members: names
+                .map(|name| LibraryMember {
+                    name: name.to_string(),
+                    kind: MemberKind::Function,
+                    support: Vec::new(),
+                    source: format!("real scalar {name}() return(7)"),
+                })
+                .to_vec(),
+        };
+        for (library, names) in [
+            ("lprio", ["prio", "older"]),
+            ("lzlast", ["prio", "documented"]),
+        ] {
+            let file = plus.join(format!("l/{library}.{SOURCE_LIBRARY_EXT}"));
+            std::fs::write(file, backed(library, names).to_compact_bytes()).unwrap();
+        }
+        let mut session = StataSession::new(root.path());
+        session.set_ado_sysdirs(crate::session::AdoSysdirs {
+            personal: Some(own),
+            plus: Some(plus),
+            oldplace: None,
+        });
+        let sum = "other() + 10 * doc() + prio() + 1000 * documented()";
+        let code = format!(
+            "mata:\nclass Sub extends Base {{\n}}\ns = Sub()\nst_numscalar(\"n\", {sum})\n\
+             st_numscalar(\"sub\", s.get())\nend"
+        );
+        session.eval(&code).unwrap();
+        assert_eq!(scalar(&session, "n"), Some(7131.0));
+        assert_eq!(scalar(&session, "sub"), Some(5.0));
+        for hidden in ["binary", "older"] {
+            let error = session.eval(&format!("mata: {hidden}()")).unwrap_err();
+            assert_eq!(error.rc(), 3499);
+        }
     }
 
     #[cfg(unix)]

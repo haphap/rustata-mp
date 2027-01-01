@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "case_id": "notes_drop_counts_what_is_left",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 2,
+      "variables": [
+        {
+          "name": "x",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": null,
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            }
+          ]
+        },
+        {
+          "name": "y",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": null,
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [
+        {
+          "target": "_dta",
+          "name": "note0",
+          "value": "4"
+        },
+        {
+          "target": "_dta",
+          "name": "note1",
+          "value": "first"
+        },
+        {
+          "target": "_dta",
+          "name": "note2",
+          "value": "second"
+        },
+        {
+          "target": "_dta",
+          "name": "note3",
+          "value": "third"
+        },
+        {
+          "target": "_dta",
+          "name": "note4",
+          "value": "next"
+        },
+        {
+          "target": "x",
+          "name": "note0",
+          "value": "3"
+        },
+        {
+          "target": "x",
+          "name": "note1",
+          "value": "first"
+        },
+        {
+          "target": "x",
+          "name": "note2",
+          "value": "second"
+        },
+        {
+          "target": "x",
+          "name": "note3",
+          "value": "third"
+        },
+        {
+          "target": "y",
+          "name": "note0",
+          "value": "1"
+        },
+        {
+          "target": "y",
+          "name": "note1",
+          "value": "only"
+        }
+      ],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "notes drop _all\n  rc 0, labels: \n  1\nnotes drop _dta\n  rc 0, labels: \n  x[note0] = 3\n  x[note1] = first\n  x[note2] = second\n  x[note3] = third\n  y[note0] = 1\n  y[note1] = only\n  1\nnotes drop x\n  rc 0, labels: \n  _dta[note0] = 3\n  _dta[note1] = first\n  _dta[note2] = second\n  _dta[note3] = third\n  y[note0] = 1\n  y[note1] = only\n  4\nnotes drop _dta x\n  rc 0, labels: \n  y[note0] = 1\n  y[note1] = only\n  1\nnotes drop x _all\n  rc 0, labels: \n  _dta[note0] = 3\n  _dta[note1] = first\n  _dta[note2] = second\n  _dta[note3] = third\n  4\nnotes drop _all in 1\n  rc 0, labels: \n  _dta[note0] = 3\n  _dta[note2] = second\n  _dta[note3] = third\n  x[note0] = 3\n  x[note2] = second\n  x[note3] = third\n  4\nnotes drop _all in 2/3\n  rc 0, labels: \n  _dta[note0] = 1\n  _dta[note1] = first\n  x[note0] = 1\n  x[note1] = first\n  y[note0] = 1\n  y[note1] = only\n  2\nnotes drop x-y\n  rc 0, labels: \n  _dta[note0] = 3\n  _dta[note1] = first\n  _dta[note2] = second\n  _dta[note3] = third\n  4\nnotes drop\n  rc 198, labels: \n  _dta[note0] = 3\n  _dta[note1] = first\n  _dta[note2] = second\n  _dta[note3] = third\n  x[note0] = 3\n  x[note1] = first\n  x[note2] = second\n  x[note3] = third\n  y[note0] = 1\n  y[note1] = only\n  4\nnotes drop in 1\n  rc 198, labels: \n  _dta[note0] = 3\n  _dta[note1] = first\n  _dta[note2] = second\n  _dta[note3] = third\n  x[note0] = 3\n  x[note1] = first\n  x[note2] = second\n  x[note3] = third\n  y[note0] = 1\n  y[note1] = only\n  4\nnotes drop nosuch\n  rc 111, labels: \n  _dta[note0] = 3\n  _dta[note1] = first\n  _dta[note2] = second\n  _dta[note3] = third\n  x[note0] = 3\n  x[note1] = first\n  x[note2] = second\n  x[note3] = third\n  y[note0] = 1\n  y[note1] = only\n  4\n",
+    "output_files": {},
+    "completed": true
+  }
+}

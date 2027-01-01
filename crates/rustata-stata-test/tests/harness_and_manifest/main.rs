@@ -6,6 +6,7 @@ mod core_self_tests;
 mod doc_fuzz_tier2;
 mod live_driver;
 mod one_feature_graph;
+mod pending_goldens;
 mod replication_cache_tests;
 mod replication_w2;
 mod rustata_adapter_smoke;

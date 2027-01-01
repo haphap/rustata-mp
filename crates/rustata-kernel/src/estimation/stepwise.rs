@@ -45,8 +45,9 @@ fn expand_unparenthesized_token(
             };
             if let Ok(sample) =
                 crate::estimation::sample::build_estimation_sample(session, &role_spec)
-                && let Ok(expanded) =
-                    crate::estimation::factor::expand_design_matrix(ds, &sample, &parsed, "", false)
+                && let Ok(expanded) = crate::estimation::factor::expand_design_matrix_of_regress(
+                    ds, &sample, &parsed, false,
+                )
             {
                 let mut out = Vec::new();
                 for col in &expanded.spec.columns {
@@ -375,7 +376,7 @@ fn parse_stepwise_terms(
             .join(" ");
         let parsed = crate::estimation::factor::parse_factor_varlist(&item_rhs)?;
         let expanded =
-            crate::estimation::factor::expand_design_matrix(ds, sample, &parsed, "", false)?;
+            crate::estimation::factor::expand_design_matrix_of_regress(ds, sample, &parsed, false)?;
 
         for col in &expanded.spec.columns {
             if col.is_duplicate
@@ -457,8 +458,9 @@ fn parse_stepwise_terms(
         let stage2_rhs = stage2_toks.join(" ");
         if !stage2_rhs.is_empty() {
             let parsed = crate::estimation::factor::parse_factor_varlist(&stage2_rhs)?;
-            let expanded =
-                crate::estimation::factor::expand_design_matrix(ds, sample, &parsed, "", true)?;
+            let expanded = crate::estimation::factor::expand_design_matrix_of_regress(
+                ds, sample, &parsed, true,
+            )?;
             for col in &expanded.spec.columns {
                 if col.is_duplicate
                     && col.components.len() == 1
@@ -1063,6 +1065,9 @@ pub fn exec_stepwise(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     if terms.is_empty() {
         return Err(SessionError::runtime(102, "too few variables specified"));
     }
+
+    // Black-box Stata 19.5: the fits do not get the base of `fvset base #`. The terms lost its level.
+    let _guard = crate::estimation::factor::WithoutFvsetBase::new();
 
     // Fix the estimation sample once on the full model (matching Stata's common-sample rule for
     // stepwise selection: all variables in the full model must be non-missing).

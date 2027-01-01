@@ -15,8 +15,10 @@ extern crate self as fixreg_core;
 pub mod absorber;
 pub mod api;
 pub mod cg;
+mod columns;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod cores;
+mod digest;
 pub mod dof;
 pub mod error;
 pub mod factor;
@@ -26,6 +28,7 @@ pub mod gather;
 pub mod glm;
 pub mod hac;
 pub mod iv;
+pub mod memory;
 pub mod ols;
 pub mod operator;
 pub mod par;

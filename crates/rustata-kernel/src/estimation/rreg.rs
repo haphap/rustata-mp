@@ -664,8 +664,11 @@ fn exec_rreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Session
         extra_matrices.insert("beta".to_string(), beta_matrix);
     }
 
-    let keep_set: std::collections::BTreeSet<usize> = keep.iter().copied().collect();
-    let dropped_rows: Vec<usize> = (0..n_all).filter(|i| !keep_set.contains(i)).collect();
+    let mut kept = keep.iter().copied().peekable();
+    // Both are in ascending order.
+    let dropped_rows: Vec<usize> = (0..n_all)
+        .filter(|&i| kept.next_if_eq(&i).is_none())
+        .collect();
     let solver_map = sample.project_solver_drops(&dropped_rows)?;
 
     if let Some(name) = &opts.genwt {

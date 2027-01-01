@@ -2,7 +2,7 @@
 name = "rustata-app"
 # Keep in step with `[workspace.package] version` in the root Cargo.toml and `version` in
 # tauri.conf.json (tests/ipc_wire_fixtures.rs checks all three).
-version = "0.2.0-beta.10"
+version = "0.2.0-beta.11"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"

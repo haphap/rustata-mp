@@ -20,25 +20,31 @@
 //!   empty field, extended missing values as `.a` ..., value-labelled values as their quoted
 //!   label, and every string quoted.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use crate::byte_text::display_text;
+use crate::commands::column_numbers::{WeightedRows, Work, in_turn};
 use crate::commands::data_glue::{eval_numeric, numeric_as_listed};
 use crate::commands::inspect::{first_columns, screen_width};
 use crate::commands::result_tables::{Interval, interval};
 use crate::commands::tabdisp::{centered, title, wrapped};
 use crate::commands::vars_egen::{
-    DetailStats, Need, detail_stats, lookup_value_label, value_is_missing,
+    DetailStats, Moments, Need, Numbers, detail_stats, lookup_value_label, value_is_missing,
 };
 use crate::commands::{
-    ParsedOption, eval_row_mask, extract_if_in, parse_options, quoted_len, resolve_varlist,
-    resolve_varlist_repeats, split_options, split_options_relocated, split_quoted_tokens,
-    unquote_stata_string,
+    ParsedOption, RowSelection, eval_row_mask, eval_row_selection, extract_if_in, parse_options,
+    quoted_len, resolve_varlist, resolve_varlist_repeats, split_options, split_options_relocated,
+    split_quoted_tokens, unquote_stata_string,
 };
 use crate::dataset::{
-    ColumnData, PackedLong, RowGroups, StataDataset, StataNum, StataStorageType, StataValue,
-    StataVariable, StrLValue,
+    ColumnData, ColumnLevels, FxBuildHasher, PackedLong, RowGroups, StataDataset, StataNum,
+    StataStorageType, StataValue, StataVariable, StrLValue,
 };
 use crate::estimation::estout::abbrev_row_label;
 use crate::estimation::mi::counter;
+use crate::estimation::multiple_comparisons::{Compared, LargestDifference};
+use crate::estimation::pairwise::{numbers_of_columns, sums_of_pairs};
 use crate::estimation::sample::{
     WeightKind, WeightSpec, extract_raw_weight_clause, extract_weight_clause,
     extract_weight_clause_with_default,
@@ -51,6 +57,7 @@ use crate::session::inner_sorts::sort_keys;
 use crate::session::{
     MatrixCell, SessionError, StataMatrix, StataMissing, StataScalar, StataSession,
 };
+use rustata_mata::pairwise::place_of_pair;
 
 /// [`resolve_varlist`] for a command that works through its list one variable at a time: `x y x`
 /// is three variables, and `r()` keeps the results of the last (Stata 19.5).
@@ -146,11 +153,119 @@ fn require_numeric(session: &StataSession, vars: &[String]) -> Result<(), Sessio
 // correlate
 // ---------------------------------------------------------------------------------------------
 
+/// The rows that a command uses: a flag for each row of the data, or for each of a few chosen rows.
+///
+/// A place is a row of the data, or the place among the chosen rows. Both stand in the order of the
+/// data, so that sums over the places take the same numbers one after the other.
+pub(crate) struct UsedRows {
+    few: Option<Vec<usize>>,
+    used: Vec<bool>,
+}
+
+impl UsedRows {
+    pub(crate) fn new(selection: RowSelection, n_obs: usize) -> Self {
+        let few = selection.few_rows(n_obs);
+        let used = match (&few, selection) {
+            (Some(rows), _) => vec![true; rows.len()],
+            (None, RowSelection::Mask(mask)) => mask,
+            (None, selection) => selection.to_mask(n_obs),
+        };
+        Self { few, used }
+    }
+
+    /// The row of the data at a place.
+    fn row(&self, place: usize) -> usize {
+        self.few.as_ref().map_or(place, |rows| rows[place])
+    }
+
+    /// Leaves out the rows without `keeps`.
+    pub(crate) fn keep_where(&mut self, keeps: impl Fn(usize) -> bool) {
+        for place in 0..self.used.len() {
+            self.used[place] = self.used[place] && keeps(self.row(place));
+        }
+    }
+
+    /// Something of the row at each place.
+    pub(crate) fn map<T>(&self, of_row: impl Fn(usize) -> T) -> Vec<T> {
+        (0..self.used.len())
+            .map(|place| of_row(self.row(place)))
+            .collect()
+    }
+
+    /// The cells of `column` at the places, and which of the places are used.
+    fn cells<'a>(&'a self, column: &'a ColumnData) -> (Cow<'a, ColumnData>, &'a [bool]) {
+        let cells = match &self.few {
+            None => Cow::Borrowed(column),
+            Some(rows) => Cow::Owned(column.gather_rows(rows)),
+        };
+        (cells, &self.used)
+    }
+
+    /// Leaves out the rows without a value in `column`.
+    pub(crate) fn unselect_missing(&mut self, column: &ColumnData) {
+        let Some(rows) = &self.few else {
+            return column.unselect_missing(&mut self.used);
+        };
+        column.gather_rows(rows).unselect_missing(&mut self.used);
+    }
+
+    /// Leaves out the places whose number in `values` is NaN.
+    pub(crate) fn unselect_nan(&mut self, values: &[f64]) {
+        for (used, value) in self.used.iter_mut().zip(values) {
+            *used &= !value.is_nan();
+        }
+    }
+
+    /// Whether any row is used.
+    pub(crate) fn any(&self) -> bool {
+        self.used.contains(&true)
+    }
+
+    /// The used places, each with its row of the data.
+    pub(crate) fn places(&self) -> impl Iterator<Item = (usize, usize)> + Clone + '_ {
+        let used = self.used.iter().enumerate().filter(|(_, used)| **used);
+        used.map(|(place, _)| (place, self.row(place)))
+    }
+
+    /// The distinct values of variable number `column` in the used rows, with a code for each place.
+    pub(crate) fn levels(
+        &self,
+        data: &StataDataset,
+        column: usize,
+        threads: usize,
+    ) -> ColumnLevels {
+        match &self.few {
+            None => data.column_levels(column, &self.used, threads),
+            Some(rows) => data.variables()[column].data().levels_in(rows, &self.used),
+        }
+    }
+
+    /// [`Self::values_or_nan`] of each column.
+    pub(super) fn values_of(&self, threads: usize, columns: &[&ColumnData]) -> Vec<Vec<f64>> {
+        match &self.few {
+            Some(_) => columns.iter().map(|c| self.values_or_nan(c)).collect(),
+            None => numbers_of_columns(threads, columns, &self.used),
+        }
+    }
+
+    /// The numbers of the numeric `column` at all places; NaN if there is none or the row is not used.
+    pub(crate) fn values_or_nan(&self, column: &ColumnData) -> Vec<f64> {
+        let Some(rows) = &self.few else {
+            return column.values_or_nan(&self.used);
+        };
+        let number = |(&row, &used): (&usize, &bool)| {
+            let cell = column.get_num(row).filter(|_| used);
+            cell.and_then(StataNum::finite).unwrap_or(f64::NAN)
+        };
+        rows.iter().zip(&self.used).map(number).collect()
+    }
+}
+
 /// `correlate [varlist] [if] [in] [weight] [, covariance]` (casewise deletion; supports
 /// time-series operators and `aweight`/`fweight`).
 fn exec_correlate(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
     use crate::estimation::sample::{WeightKind, extract_weight_clause};
-    use crate::runtime::expr::{eval_expr, parse_expr};
+    use crate::runtime::expr::{Expr, eval_expr, parse_expr};
 
     let (main, opts_raw) = split_options(rest);
     let mut given = std::collections::HashSet::new();
@@ -187,32 +302,46 @@ fn exec_correlate(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     if vars.is_empty() {
         return Err(SessionError::runtime(102, "too few variables specified"));
     }
-    let mut mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
+    let selection = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
     let weight_ast = match &weight_spec {
         Some(wt) => Some((wt.kind, parse_expr(&wt.expr)?)),
         None => None,
     };
+    let mut rows = UsedRows::new(selection, session.dataset().n_obs());
 
     let k = vars.len();
-    let columns: Vec<&ColumnData> = vars
+    let mut columns: Vec<&ColumnData> = vars
         .iter()
         .filter_map(|v| Some(session.dataset().variable(v)?.data()))
         .collect();
     for column in &columns {
-        column.unselect_missing(&mut mask);
+        rows.unselect_missing(column);
     }
     let mut weights: Option<Vec<f64>> = None;
     if let Some((kind, ast)) = &weight_ast {
-        let weights = weights.insert(vec![0.0; mask.len()]);
-        for (row, on) in mask.iter_mut().enumerate().filter(|(_, on)| **on) {
-            match eval_expr(ast, session, Some(row))?.as_num()? {
-                StataNum::Missing(_) => *on = false,
+        // Mostly a variable.
+        let of_variable = match ast {
+            Expr::Ident(name) => session.dataset().variable(name).map(StataVariable::data),
+            _ => None,
+        };
+        let of_variable = of_variable.filter(|column| column.storage_type().is_numeric());
+        let weight_of_row = |row: usize| match of_variable.and_then(|c| c.get_num(row)) {
+            Some(weight) => Ok(weight),
+            None => eval_expr(ast, session, Some(row))?.as_num(),
+        };
+        let weights = weights.insert(vec![0.0; rows.used.len()]);
+        for (place, weight) in weights.iter_mut().enumerate() {
+            if !rows.used[place] {
+                continue;
+            }
+            match weight_of_row(rows.row(place))? {
+                StataNum::Missing(_) => rows.used[place] = false,
                 StataNum::Finite(v) => {
                     if v < 0.0 {
                         return Err(SessionError::runtime(402, "negative weights encountered"));
                     }
                     if v == 0.0 {
-                        *on = false;
+                        rows.used[place] = false;
                         continue;
                     }
                     if *kind == WeightKind::Frequency && (v.fract().abs() > 1e-9 || v < 1.0) {
@@ -221,13 +350,12 @@ fn exec_correlate(session: &mut StataSession, rest: &str) -> Result<(), SessionE
                             "may not use noninteger frequency weights",
                         ));
                     }
-                    weights[row] = v;
+                    *weight = v;
                 }
             }
         }
     }
-    let values: Vec<Vec<f64>> = columns.iter().map(|c| c.values_or_nan(&mask)).collect();
-    let used = || (0..mask.len()).filter(|&row| mask[row]);
+    let used = || (0..rows.used.len()).filter(|&place| rows.used[place]);
     let weight_at = |row: usize| weights.as_ref().map_or(1.0, |w| w[row]);
     let n_obs = used().count();
     let sum_w: f64 = used().map(weight_at).sum();
@@ -252,23 +380,11 @@ fn exec_correlate(session: &mut StataSession, rest: &str) -> Result<(), SessionE
             SessionError::runtime(2001, "insufficient observations")
         });
     }
-    let means: Vec<f64> = values
-        .iter()
-        .map(|x| used().map(|row| weight_at(row) * x[row]).sum::<f64>() / sum_w)
-        .collect();
-    let mut cov = vec![0.0; k * k];
-    let mut from_mean = vec![0.0; k];
-    for row in used() {
-        for ((d, column), mean) in from_mean.iter_mut().zip(&values).zip(&means) {
-            *d = column[row] - mean;
-        }
-        for (a, sums) in cov.chunks_exact_mut(k).enumerate() {
-            let da = weight_at(row) * from_mean[a];
-            for (sum, db) in sums[a..].iter_mut().zip(&from_mean[a..]) {
-                *sum += da * db;
-            }
-        }
-    }
+    // The weight goes to the first variable of a pair, in `sums_of_pairs` to the later column.
+    columns.reverse();
+    let values = rows.values_of(session.processors(), &columns);
+    let sums = sums_of_pairs(session.processors(), &values, weights.as_deref());
+    let cov = |a: usize, b: usize| sums[place_of_pair(k - 1 - a, k - 1 - b)].xy;
     // Denominator matching Stata 19.5:
     // - unweighted / fweight: `sum_w - 1` (`n - 1` for unweighted)
     // - aweight: normalized weights `w_i * (n / sum_w)` -> divisor `sum_w * (n - 1) / n`
@@ -280,13 +396,13 @@ fn exec_correlate(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     let mut corr = vec![MatrixCell::Missing(StataMissing::Dot); k * k];
     for a in 0..k {
         for b in a..k {
-            let denom = (cov[a * k + a] * cov[b * k + b]).sqrt();
+            let denom = (cov(a, a) * cov(b, b)).sqrt();
             let value = if covariance {
-                MatrixCell::Finite(cov[a * k + b] / cov_denom)
-            } else if a == b && cov[a * k + a] > 0.0 {
+                MatrixCell::Finite(cov(a, b) / cov_denom)
+            } else if a == b && cov(a, a) > 0.0 {
                 MatrixCell::Finite(1.0)
             } else if denom > 0.0 {
-                MatrixCell::Finite(cov[a * k + b] / denom)
+                MatrixCell::Finite(cov(a, b) / denom)
             } else {
                 MatrixCell::Missing(StataMissing::Dot)
             };
@@ -314,7 +430,8 @@ fn exec_correlate(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         .collect();
     session.write_output_line(&format!("{:>width$} |{header}", ""));
     session.write_output_line(&format!("{}-+-{}", "-".repeat(width), "-".repeat(9 * k)));
-    for a in 0..k {
+    let rows_shown = if session.output_enabled() { k } else { 0 };
+    for a in 0..rows_shown {
         let cells: String = (0..=a)
             .map(|b| match &corr[a * k + b] {
                 MatrixCell::Finite(v) => format!(" {v:>8.4}"),
@@ -478,17 +595,93 @@ fn tabstat_weights(
         .collect()
 }
 
+/// The statistics of each of `columns` in each of `samples`, which are lists of rows.
+fn summaries_of(
+    threads: usize,
+    columns: &[&ColumnData],
+    samples: &[&[usize]],
+    weights: Option<(&[Option<f64>], WeightKind)>,
+    need: Need<'_>,
+) -> Vec<Vec<DetailStats>> {
+    /// Small samples are taken together until they have this many rows.
+    const ROWS_AT_ONCE: usize = 1 << 14;
+    let mut parts: Vec<&[&[usize]]> = Vec::new();
+    let (mut first, mut rows, mut all, mut longest) = (0, 0, 0, 0);
+    for (place, sample) in samples.iter().enumerate() {
+        rows += sample.len();
+        all += sample.len();
+        longest = longest.max(sample.len());
+        if rows >= ROWS_AT_ONCE || place + 1 == samples.len() {
+            parts.push(&samples[first..=place]);
+            (first, rows) = (place + 1, 0);
+        }
+    }
+    let work = Work {
+        numbers: columns.len() * all,
+        shared_from: 1 << 18,
+        held: longest,
+    };
+    let count = columns.len() * parts.len();
+    let mut found = in_turn(threads, count, &work, |lists, k| -> Vec<DetailStats> {
+        let column = columns[k / parts.len()];
+        let summary = |&rows: &&[usize]| {
+            let numbers = match weights {
+                Some((weights, kind)) => {
+                    let rows = WeightedRows { rows, weights };
+                    Numbers::Weighted(lists.weighted(column, &rows), kind)
+                }
+                None => Numbers::Plain(lists.plain(column, rows)),
+            };
+            detail_stats(numbers, need, false)
+        };
+        parts[k % parts.len()].iter().map(summary).collect()
+    })
+    .into_iter();
+    (columns.iter())
+        .map(|_| found.by_ref().take(parts.len()).flatten().collect())
+        .collect()
+}
+
 /// `tabstat varlist [if] [in] [aweight|fweight] [, statistics() by() save casewise ...]`: every
 /// variable uses its own non-missing observations.
 /// `tabstat` sorts by the groups, and for percentiles the values of each group and of all.
 fn count_tabstat_sorts(
     session: &StataSession,
+    by: Option<&String>,
     groups: Option<&RowGroups>,
     kept: &[usize],
     columns: Option<&Vec<&ColumnData>>,
     with_total: bool,
 ) {
+    let Some(columns) = columns else {
+        if let Some(by) = by.filter(|_| groups.is_some()) {
+            // The groups are the values of `by` in rising order.
+            let (rows, by) = (session.dataset().n_obs(), std::slice::from_ref(by));
+            session.inner_sort_of_rows(rows, kept.iter().copied(), by);
+        }
+        return;
+    };
+    if groups.is_none() {
+        for column in columns {
+            let numbers = kept.iter().filter_map(|&row| column.get_num(row));
+            session.inner_value_sort(numbers.filter_map(StataNum::finite));
+        }
+        return;
+    }
     let rows = session.dataset().n_obs();
+    let members = || groups.into_iter().flatten();
+    let in_order = (members().flatten().enumerate()).all(|(place, &row)| place == row);
+    if !in_order && let Some(counts) = counts_of_mixed_groups(members(), columns) {
+        session.skip_sort(rows);
+        for numbers in &counts {
+            session.skip_sort(numbers / 2);
+        }
+        for column in (0..columns.len()).filter(|_| with_total) {
+            let numbers = counts.iter().skip(column).step_by(columns.len());
+            session.skip_sort(numbers.sum::<usize>() / 2);
+        }
+        return;
+    }
     let mut number = vec![PackedLong::MISSING_DOT; rows];
     for (group, members) in groups.into_iter().flatten().enumerate() {
         for &row in members {
@@ -497,13 +690,7 @@ fn count_tabstat_sorts(
     }
     let number = StataVariable::new("group", ColumnData::Long(number.into()));
     let by_group = sort_keys(rows, [number]);
-    let Some(columns) = columns else {
-        if groups.is_some() {
-            session.inner_sort_of(&by_group, &[0]);
-        }
-        return;
-    };
-    let sorted = groups.and_then(|_| session.sort_order_of(&by_group, &[0], 0, rows, false));
+    let sorted = session.sort_order_of(&by_group, &[0], 0, rows, false);
     let sorted = sorted.as_deref();
     let mut start = 0;
     let sizes = groups.into_iter().flatten().map(<[usize]>::len);
@@ -511,20 +698,40 @@ fn count_tabstat_sorts(
         start += size;
         start - size..start
     });
-    let parts: Vec<std::ops::Range<usize>> = parts
-        .chain((with_total || groups.is_none()).then_some(0..kept.len()))
-        .collect();
+    let parts: Vec<std::ops::Range<usize>> =
+        parts.chain(with_total.then_some(0..kept.len())).collect();
     for part in parts {
         for column in columns {
-            let values = part.clone().map(|place| match sorted {
-                Some(sorted) => sorted[place],
-                None if groups.is_some() => place,
-                None => kept[place],
-            });
+            let values = (part.clone()).map(|place| sorted.map_or(place, |sorted| sorted[place]));
             let finite = values.filter_map(|row| column.get_num(row).and_then(StataNum::finite));
             session.inner_value_sort(finite);
         }
     }
+}
+
+/// How many numbers each of `columns` has in each group, if in all of them so many pairs of rows
+/// differ that an order by chance neither rises nor falls (less than one time in 10^12).
+fn counts_of_mixed_groups<'a>(
+    groups: impl Iterator<Item = &'a [usize]>,
+    columns: &[&ColumnData],
+) -> Option<Vec<usize>> {
+    const ENOUGH: usize = 41;
+    let mut counts = Vec::new();
+    for group in groups {
+        for column in columns {
+            let number = |row: &usize| column.get_num(*row).and_then(StataNum::finite);
+            let differ = |pair: &&[usize]| match (number(&pair[0]), number(&pair[1])) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            };
+            let mixed = group.chunks_exact(2).filter(differ).take(ENOUGH).count();
+            if mixed < ENOUGH {
+                return None;
+            }
+            counts.push(group.iter().filter_map(number).count());
+        }
+    }
+    Some(counts)
 }
 
 fn exec_tabstat(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
@@ -653,83 +860,99 @@ fn exec_tabstat(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
     }
     let vars = resolve_varlist_repeats(session.dataset(), &varlist)?;
     require_numeric(session, &vars)?;
-    let mut sample = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
+    let selection = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
+    let ds = session.dataset();
     let weights = match &weight {
-        Some(spec) => Some(tabstat_weights(session, spec, &sample)?),
+        Some(spec) => Some(tabstat_weights(
+            session,
+            spec,
+            &selection.to_mask(ds.n_obs()),
+        )?),
         None => None,
     };
-    let ds = session.dataset();
     let by_var = by.as_deref().and_then(|name| ds.variable(name));
     let casewise = enabled("casewise") || enabled("same");
     // Black-box Stata 19.5: a missing `by()` value (`.`, each extended code separately, or `""`)
     // is a group of its own only under `missing`; otherwise it is not in `r(StatTotal)` either.
-    for (row, keep) in sample.iter_mut().enumerate() {
-        *keep = *keep
-            && weights.as_ref().is_none_or(|w| w[row].is_some())
-            && (!casewise || vars.iter().all(|v| finite(session, v, row).is_some()));
-        let Some(level) = by_var.filter(|_| *keep).and_then(|v| v.data().get(row)) else {
-            continue;
-        };
-        *keep = enabled("missing") || !value_is_missing(&level);
-    }
-    let kept: Vec<usize> = (0..sample.len()).filter(|&row| sample[row]).collect();
+    let with_missing = enabled("missing");
+    let is_kept = |row: usize| {
+        weights.as_ref().is_none_or(|w| w[row].is_some())
+            && (!casewise || vars.iter().all(|v| finite(session, v, row).is_some()))
+            && by_var
+                .and_then(|v| v.data().get(row))
+                .is_none_or(|level| with_missing || !value_is_missing(&level))
+    };
+    let mut kept = Vec::with_capacity(selection.count());
+    selection.for_each_row(|row| {
+        if is_kept(row) {
+            kept.push(row);
+        }
+    });
     if kept.is_empty() {
         return Err(SessionError::runtime(2000, "no observations"));
     }
     let kind = weight.as_ref().map(|w| w.kind);
     let any = |wanted: fn(&str) -> bool| stats.iter().any(|row| wanted(row));
-    let need = if any(|row| row.starts_with('p') || row == "IQR") {
-        Need::Percentiles
-    } else if any(|row| matches!(row, "Skewness" | "Kurtosis")) {
-        Need::Moments
-    } else {
-        Need::Variance
+    let mut wanted: Vec<u32> = Vec::new();
+    for row in &stats {
+        if *row == "IQR" {
+            wanted.extend([25, 75]);
+        } else {
+            wanted.extend(row.strip_prefix('p').and_then(|p| p.parse::<u32>().ok()));
+        }
+    }
+    let need = Need {
+        moments: if any(|row| matches!(row, "Skewness" | "Kurtosis")) {
+            Moments::Shape
+        } else {
+            Moments::Variance
+        },
+        percentiles: &wanted,
     };
     let k = vars.len();
     let columns: Vec<&ColumnData> = vars
         .iter()
         .filter_map(|v| Some(ds.variable(v)?.data()))
         .collect();
-    let compute = |rows: &[usize]| -> Vec<MatrixCell> {
-        let weight_at = |row: usize| weights.as_ref().map_or(Some(1.0), |w| w[row]);
-        let summaries: Vec<DetailStats> = columns
-            .iter()
-            .map(|column| {
-                let value_at = |row: usize| column.get_num(row).and_then(StataNum::finite);
-                let mut pairs: Vec<(f64, f64)> = rows
-                    .iter()
-                    .filter_map(|&row| value_at(row).zip(weight_at(row)))
-                    .collect();
-                detail_stats(&mut pairs, kind, need, false)
-            })
-            .collect();
-        stats
-            .iter()
-            .flat_map(|row| summaries.iter().map(|summary| tabstat_cell(summary, row)))
-            .collect()
-    };
     // `r(name#)` is the value label of the group, else its value; it is undefined for `""`.
     let by_column = by.as_deref().and_then(|name| ds.variable_index(name));
     let by_groups = by_column.map(|column| ds.group_rows_sorted(&[column], &kept));
-    let groups: Vec<(String, Vec<MatrixCell>)> = by_groups
-        .iter()
-        .flat_map(|groups| groups.iter())
-        .filter_map(|rows| {
-            let name = match by_var?.data().get(rows[0])? {
-                StataValue::Numeric(num) => match (lookup_value_label(ds, by_var?, num), num) {
-                    (Some(label), _) => label.to_string(),
-                    (None, StataNum::Finite(v)) => crate::session::format_macro_number(v),
-                    (None, StataNum::Missing(m)) => m.to_string(),
-                },
-                text => crate::byte_text::bytes_to_text(text.as_bytes_if_string()?).into_owned(),
-            };
-            Some((name, compute(rows)))
-        })
+    let name_of = |rows: &[usize]| {
+        let name = match by_var?.data().get(rows[0])? {
+            StataValue::Numeric(num) => match (lookup_value_label(ds, by_var?, num), num) {
+                (Some(label), _) => label.to_string(),
+                (None, StataNum::Finite(v)) => crate::session::format_macro_number(v),
+                (None, StataNum::Missing(m)) => m.to_string(),
+            },
+            text => crate::byte_text::bytes_to_text(text.as_bytes_if_string()?).into_owned(),
+        };
+        Some(name)
+    };
+    let names: Vec<Option<String>> = by_groups.iter().flatten().map(name_of).collect();
+    // The groups and all of them together.
+    let samples: Vec<&[usize]> = by_groups.iter().flatten().chain([&kept[..]]).collect();
+    let summaries = summaries_of(
+        session.processors(),
+        &columns,
+        &samples,
+        weights.as_deref().zip(kind),
+        need,
+    );
+    let cells_of = |sample: usize| -> Vec<MatrixCell> {
+        let mut cells = Vec::with_capacity(stats.len() * k);
+        for row in &stats {
+            cells.extend(summaries.iter().map(|of| tabstat_cell(&of[sample], row)));
+        }
+        cells
+    };
+    let groups: Vec<(String, Vec<MatrixCell>)> = (names.into_iter().enumerate())
+        .filter_map(|(group, name)| Some((name?, cells_of(group))))
         .collect();
-    let cells = compute(&kept);
-    let percentiles = need == Need::Percentiles;
+    let cells = cells_of(samples.len() - 1);
+    let percentiles = !wanted.is_empty();
     count_tabstat_sorts(
         session,
+        by.as_ref(),
         by_groups.as_ref(),
         &kept,
         percentiles.then_some(&columns),
@@ -1020,12 +1243,30 @@ fn tabstat_groups(
 // codebook
 // ---------------------------------------------------------------------------------------------
 
+/// Whether a look at some of the rows already finds ten different values.
+fn has_ten_values(column: &ColumnData, rows: &[usize]) -> bool {
+    const LOOKS: usize = 1000;
+    let mut found: Vec<usize> = Vec::new();
+    for &row in rows.iter().step_by(rows.len() / LOOKS + 1) {
+        if !found
+            .iter()
+            .any(|&other| column.cmp_rows(other, row).is_eq())
+        {
+            found.push(row);
+            if found.len() == 10 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// `codebook [varlist] [if] [in] [, options]`: a short description per variable; `r()` is cleared.
 /// `codebook` sorts by each variable, one after the other, and once more to tabulate up to 9 values.
-fn count_codebook_sorts(session: &StataSession, mask: &[bool], names: &[String]) {
-    let rows = mask.len();
+fn count_codebook_sorts(session: &StataSession, sample: &RowSelection, names: &[String]) {
     let data = session.dataset();
-    let in_sample: Vec<usize> = (0..rows).filter(|&row| mask[row]).collect();
+    let rows = data.n_obs();
+    let in_sample: Vec<usize> = sample.rows().collect();
     let all = in_sample.len() == rows;
     let mut is_shuffled = false;
     for key in names.iter().filter_map(|name| data.variable_index(name)) {
@@ -1033,16 +1274,18 @@ fn count_codebook_sorts(session: &StataSession, mask: &[bool], names: &[String])
         let is_sorted = if is_shuffled {
             all && (1..rows).all(|row| column.cmp_rows(0, row).is_eq())
         } else {
-            (1..rows).all(|row| match (mask[row - 1], mask[row]) {
-                (true, true) => column.cmp_rows(row - 1, row).is_le(),
-                (before, on) => before || !on,
+            // The rows of the sample stand in front of the others.
+            in_sample.iter().enumerate().all(|(place, &row)| {
+                row == place && (row == 0 || column.cmp_rows(row - 1, row).is_le())
             })
         };
         if !is_sorted {
             session.skip_sort(rows);
             is_shuffled = true;
         }
-        if (2..=9).contains(&data.group_rows_sorted(&[key], &in_sample).len()) {
+        if !has_ten_values(column, &in_sample)
+            && (2..=9).contains(&data.group_rows_sorted(&[key], &in_sample).len())
+        {
             session.skip_sort(rows);
         }
     }
@@ -1190,7 +1433,7 @@ fn exec_codebook(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
             }
         }
     }
-    let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
+    let sample = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
     // Black-box Stata 19.5: non-`compact` `codebook` initializes `_dta[_lang_c]` and
     // `_dta[_lang_list]` to `"default"` when absent (even when `_N == 0`, before `r(2000)`),
     // without marking the dataset dirty (`c(changed)`).
@@ -1207,11 +1450,16 @@ fn exec_codebook(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
             ds.mark_clean();
         }
     }
-    if !mask.iter().any(|&on| on) {
+    if sample.is_empty() {
         return Err(SessionError::runtime(2000, "no observations"));
     }
     if !compact {
-        count_codebook_sorts(session, &mask, &vars);
+        count_codebook_sorts(session, &sample, &vars);
+    }
+    // Nothing but the text needs the values.
+    if !session.output_enabled() {
+        session.r_returns_mut().clear();
+        return Ok(());
     }
     let mut lines = Vec::new();
     for v in &vars {
@@ -1222,12 +1470,7 @@ fn exec_codebook(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
         let mut texts: std::collections::HashSet<(bool, &[u8])> = Default::default();
         let mut missing = 0usize;
         let mut total = 0usize;
-        for (row, _) in mask
-            .iter()
-            .enumerate()
-            .take(data.len())
-            .filter(|(_, on)| **on)
-        {
+        sample.for_each_row(|row| {
             total += 1;
             match data {
                 ColumnData::Str(col) => {
@@ -1245,7 +1488,7 @@ fn exec_codebook(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
                     None => {}
                 },
             }
-        }
+        });
         lines.push(format!("{v}  {}", var.label.clone().unwrap_or_default()));
         lines.push(format!(
             "    unique values: {}    missing .: {missing}/{total}",
@@ -1970,7 +2213,7 @@ fn exec_misstable_patterns(session: &mut StataSession, rest: &str) -> Result<(),
             "misstable patterns with r() in the condition",
         ));
     }
-    let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
+    let sample = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
     let names = [
         ("asis", 4),
         ("frequency", 4),
@@ -2008,18 +2251,11 @@ fn exec_misstable_patterns(session: &mut StataSession, rest: &str) -> Result<(),
     }
 
     let data = session.dataset();
-    let rows: Vec<usize> = (0..data.n_obs()).filter(|&row| mask[row]).collect();
-    let is_missing = |column: &ColumnData, row: usize| match column.get_num(row) {
-        Some(StataNum::Missing(value)) => !exok || value == StataMissing::Dot,
-        _ => false,
-    };
+    let rows: Vec<usize> = sample.rows().collect();
     let columns = vars.iter().filter_map(|name| data.variable(name));
     let columns = columns.filter(|var| !var.storage_type().is_string());
     let columns = columns.map(|var| {
-        let mut bits = vec![0; rows.len().div_ceil(64)];
-        for (at, &row) in rows.iter().enumerate() {
-            bits[at / 64] |= u64::from(is_missing(var.data(), row)) << (at % 64);
-        }
+        let bits = var.data().missing_bits(&rows, exok);
         let count = bits.iter().map(|word: &u64| word.count_ones()).sum();
         Gaps {
             var,
@@ -2040,7 +2276,7 @@ fn exec_misstable_patterns(session: &mut StataSession, rest: &str) -> Result<(),
             key[at / 64] ^= (gaps.rows[row / 64] >> (row % 64) & 1) << (63 - at % 64);
         }
     }
-    let mut counts = std::collections::HashMap::<&[u64], usize>::new();
+    let mut counts = HashMap::<&[u64], usize, FxBuildHasher>::default();
     for key in keys.chunks_exact(width.max(1)) {
         *counts.entry(key).or_default() += 1;
     }
@@ -2210,8 +2446,14 @@ fn exec_misstable_summarize(session: &mut StataSession, rest: &str) -> Result<()
 
     let (varlist_raw, if_expr, in_range) = extract_if_in(main)?;
     let vars = resolve_varlist_as_listed(session.dataset(), &varlist_raw, true)?;
-    let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
+    let sample = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
     let n_obs = session.dataset().n_obs();
+    // `generate()` asks for each row of the data.
+    let mask = match gen_stub {
+        Some(_) => sample.to_mask(n_obs),
+        None => Vec::new(),
+    };
+    let used = UsedRows::new(sample, n_obs);
 
     struct MissRow {
         name: String,
@@ -2236,41 +2478,9 @@ fn exec_misstable_summarize(session: &mut StataSession, rest: &str) -> Result<()
         if var.storage_type().is_string() {
             continue;
         }
-        let mut n_eq_dot = 0usize;
-        let mut n_gt_dot = 0usize;
-        let mut n_lt_dot = 0usize;
-        let mut min_v = f64::INFINITY;
-        let mut max_v = f64::NEG_INFINITY;
-        let mut uniq = std::collections::BTreeSet::new();
-        let mut uniq_overflow = false;
-        for (row, &on) in mask.iter().enumerate() {
-            if !on {
-                continue;
-            }
-            match var.data().get_num(row) {
-                Some(StataNum::Finite(v)) => {
-                    n_lt_dot += 1;
-                    if v < min_v {
-                        min_v = v;
-                    }
-                    if v > max_v {
-                        max_v = v;
-                    }
-                    if !uniq_overflow {
-                        let norm = if v == 0.0 { 0.0f64 } else { v };
-                        uniq.insert(norm.to_bits());
-                        if uniq.len() > 500 {
-                            uniq_overflow = true;
-                        }
-                    }
-                }
-                Some(StataNum::Missing(StataMissing::Dot)) => n_eq_dot += 1,
-                Some(StataNum::Missing(_)) => n_gt_dot += 1,
-                None => {}
-            }
-        }
-        let has_missing = n_eq_dot + n_gt_dot > 0;
-        if show_all || has_missing {
+        let (cells, used) = used.cells(var.data());
+        if show_all || cells.any_missing(used) {
+            let counts = cells.missing_counts(used);
             if let Some((stub, exok)) = &gen_stub {
                 let new_name = format!("{stub}{name}");
                 if session.dataset().variable(&new_name).is_some() {
@@ -2305,12 +2515,12 @@ fn exec_misstable_summarize(session: &mut StataSession, rest: &str) -> Result<()
             }
             displayed.push(MissRow {
                 name: name.clone(),
-                n_eq_dot,
-                n_gt_dot,
-                n_lt_dot,
-                k_uniq: (!uniq_overflow).then_some(uniq.len()),
-                min: (n_lt_dot > 0).then_some(min_v),
-                max: (n_lt_dot > 0).then_some(max_v),
+                n_eq_dot: counts.dot,
+                n_gt_dot: counts.extended,
+                n_lt_dot: counts.finite,
+                k_uniq: cells.count_distinct_numbers(used, 500),
+                min: (counts.finite > 0).then_some(counts.lowest),
+                max: (counts.finite > 0).then_some(counts.highest),
             });
         }
     }
@@ -5482,150 +5692,6 @@ impl PwmeanMethod {
     }
 }
 
-fn pwmean_ln_gamma(x: f64) -> f64 {
-    // Lanczos approximation (g = 7, n = 9), accurate to ~1e-15 for x > 0.
-    const COEFFS: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    let z = x - 1.0;
-    let mut acc = COEFFS[0];
-    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
-        acc += c / (z + i as f64);
-    }
-    let t = z + 7.5;
-    0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + acc.ln()
-}
-
-fn pwmean_norm_pdf(z: f64) -> f64 {
-    (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt()
-}
-
-/// Studentized range CDF `P(Q(k, df) <= q)` via midpoint quadrature over `z` and `s = sqrt(chi2/df)`.
-pub(crate) fn studentized_range_cdf(q: f64, k: usize, df: f64) -> f64 {
-    if q <= 0.0 || k < 2 {
-        return 0.0;
-    }
-    let norm_cdf = crate::estimation::heavy_math::norm_cdf;
-    let inner = |qs: f64| -> f64 {
-        const N_Z: usize = 80;
-        let a = -8.0_f64;
-        let b = 8.0_f64;
-        let h = (b - a) / (N_Z as f64);
-        let kf = k as f64;
-        let exp_pow = (k - 1) as i32;
-        let mut tot = 0.0;
-        for i in 0..N_Z {
-            let z = a + (i as f64 + 0.5) * h;
-            let diff = (norm_cdf(z + qs) - norm_cdf(z)).max(0.0);
-            tot += pwmean_norm_pdf(z) * diff.powi(exp_pow);
-        }
-        kf * tot * h
-    };
-    if !df.is_finite() || df > 1e6 {
-        return inner(q).clamp(0.0, 1.0);
-    }
-    let log_c = (1.0 - 0.5 * df) * 2.0_f64.ln() + 0.5 * df * df.ln() - pwmean_ln_gamma(0.5 * df);
-    let s_lo = (1.0 - 7.0 / df.sqrt()).max(1e-7);
-    let s_hi = 1.0 + 7.0 / df.sqrt() + 3.0 / df.max(1.0);
-    const N_S: usize = 160;
-    let hs = (s_hi - s_lo) / (N_S as f64);
-    let mut tot = 0.0;
-    for i in 0..N_S {
-        let s = s_lo + (i as f64 + 0.5) * hs;
-        let lf = log_c + (df - 1.0) * s.ln() - 0.5 * df * s * s;
-        if lf > -700.0 {
-            tot += lf.exp() * inner(q * s);
-        }
-    }
-    (tot * hs).clamp(0.0, 1.0)
-}
-
-pub(crate) fn studentized_range_crit(level_prob: f64, k: usize, df: f64) -> f64 {
-    let mut lo = 0.0_f64;
-    let mut hi = 40.0_f64;
-    while studentized_range_cdf(hi * std::f64::consts::SQRT_2, k, df) < level_prob && hi < 1e4 {
-        hi *= 2.0;
-    }
-    for _ in 0..60 {
-        let mid = 0.5 * (lo + hi);
-        if studentized_range_cdf(mid * std::f64::consts::SQRT_2, k, df) < level_prob {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    0.5 * (lo + hi)
-}
-
-/// Two-sided Dunnett CDF `P(max_j |T_j| <= d)` with `rho_j = n_j / (n_0 + n_j)` and `df`.
-fn dunnett_cdf(d: f64, rhos: &[f64], df: f64) -> f64 {
-    if d <= 0.0 || rhos.is_empty() {
-        return 0.0;
-    }
-    let norm_cdf = crate::estimation::heavy_math::norm_cdf;
-    let inner = |ds: f64| -> f64 {
-        const N_Z: usize = 80;
-        let a = -8.0_f64;
-        let b = 8.0_f64;
-        let h = (b - a) / (N_Z as f64);
-        let mut tot = 0.0;
-        for i in 0..N_Z {
-            let z = a + (i as f64 + 0.5) * h;
-            let mut prod = 1.0;
-            for &rho in rhos {
-                let sr = rho.sqrt();
-                let den = (1.0 - rho).sqrt();
-                let p = (norm_cdf((ds + sr * z) / den) - norm_cdf((-ds + sr * z) / den)).max(0.0);
-                prod *= p;
-            }
-            tot += pwmean_norm_pdf(z) * prod;
-        }
-        tot * h
-    };
-    if !df.is_finite() || df > 1e6 {
-        return inner(d).clamp(0.0, 1.0);
-    }
-    let log_c = (1.0 - 0.5 * df) * 2.0_f64.ln() + 0.5 * df * df.ln() - pwmean_ln_gamma(0.5 * df);
-    let s_lo = (1.0 - 7.0 / df.sqrt()).max(1e-7);
-    let s_hi = 1.0 + 7.0 / df.sqrt() + 3.0 / df.max(1.0);
-    const N_S: usize = 160;
-    let hs = (s_hi - s_lo) / (N_S as f64);
-    let mut tot = 0.0;
-    for i in 0..N_S {
-        let s = s_lo + (i as f64 + 0.5) * hs;
-        let lf = log_c + (df - 1.0) * s.ln() - 0.5 * df * s * s;
-        if lf > -700.0 {
-            tot += lf.exp() * inner(d * s);
-        }
-    }
-    (tot * hs).clamp(0.0, 1.0)
-}
-
-fn dunnett_crit(level_prob: f64, rhos: &[f64], df: f64) -> f64 {
-    let mut lo = 0.0_f64;
-    let mut hi = 40.0_f64;
-    while dunnett_cdf(hi, rhos, df) < level_prob && hi < 1e4 {
-        hi *= 2.0;
-    }
-    for _ in 0..60 {
-        let mid = 0.5 * (lo + hi);
-        if dunnett_cdf(mid, rhos, df) < level_prob {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    0.5 * (lo + hi)
-}
-
 fn format_level_int(v: f64) -> String {
     if (v - v.round()).abs() < 1e-12 {
         format!("{}", v.round() as i64)
@@ -5924,11 +5990,7 @@ fn exec_pwmean(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
     let m_pairs = pairs.len();
     // Black-box Stata 19.5: `pwmean, mcompare(dunnett)` uses the balanced equal-correlation
     // Dunnett distribution (rho = 0.5) even when group sizes are unbalanced.
-    let dunnett_rhos: Vec<f64> = if method == PwmeanMethod::Dunnett {
-        vec![0.5; g_count.saturating_sub(1)]
-    } else {
-        Vec::new()
-    };
+    let with_control = Compared::WithControl(g_count - 1);
 
     // Rank order of group means for SNK / Duncan step-down spans.
     let mut rank_order: Vec<usize> = (0..g_count).collect();
@@ -5938,6 +6000,8 @@ fn exec_pwmean(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
         rank_of[g_idx] = r;
     }
 
+    let threads = session.processors();
+    let largest_difference = || LargestDifference::new(df, threads);
     let crit_vs_common: f64 = match method {
         PwmeanMethod::Noadjust => t_crit_mean,
         PwmeanMethod::Bonferroni => {
@@ -5955,16 +6019,53 @@ fn exec_pwmean(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
                 crate::runtime::expr_ext::eval_inv_f_tail_pub(d1, df, alpha).unwrap_or(1.0);
             (d1 * f_crit).sqrt()
         }
-        PwmeanMethod::Tukey => studentized_range_crit(1.0 - alpha, g_count, df),
-        PwmeanMethod::Dunnett => dunnett_crit(1.0 - alpha, &dunnett_rhos, df),
+        PwmeanMethod::Tukey => {
+            largest_difference().critical_value(Compared::Pairs(g_count), 1.0 - alpha)
+        }
+        PwmeanMethod::Dunnett => largest_difference().critical_value(with_control, 1.0 - alpha),
         PwmeanMethod::Snk | PwmeanMethod::Duncan => f64::NAN,
     };
+
+    let difference = |&(j, i): &(usize, usize)| {
+        let diff = mean_vec[j] - mean_vec[i];
+        let se = (mse * (1.0 / n_eff_vec[j] + 1.0 / n_eff_vec[i])).sqrt();
+        let t = if se > 0.0 { diff / se } else { f64::NAN };
+        (diff, se, t)
+    };
+    let span_of = |&(j, i): &(usize, usize)| (rank_of[j].abs_diff(rank_of[i]) + 1).max(2);
+
+    // The probabilities that are integrals, of all pairs with a finite `t`, and for SNK and Duncan
+    // the critical value of each span.
+    let is_by_span = matches!(method, PwmeanMethod::Snk | PwmeanMethod::Duncan);
+    let compared_as = |pair: &(usize, usize)| match method {
+        PwmeanMethod::Dunnett => with_control,
+        _ if is_by_span => Compared::Pairs(span_of(pair)),
+        _ => Compared::Pairs(g_count),
+    };
+    let mut integrals = Vec::new();
+    let mut span_crits = std::collections::BTreeMap::new();
+    if is_by_span || matches!(method, PwmeanMethod::Tukey | PwmeanMethod::Dunnett) {
+        let tested = pairs.iter().map(|pair| (pair, difference(pair).2.abs()));
+        let tested: Vec<_> = tested.filter(|(_, t)| t.is_finite()).collect();
+        let asked: Vec<_> = tested.iter().map(|(p, t)| (compared_as(p), *t)).collect();
+        integrals = largest_difference().probabilities(&asked);
+        if is_by_span {
+            let spans = tested.iter().map(|(pair, _)| span_of(pair));
+            let spans: std::collections::BTreeSet<usize> = spans.collect();
+            let level_of = |span: usize| match method {
+                PwmeanMethod::Snk => 1.0 - alpha,
+                _ => 1.0 - (1.0 - (1.0 - alpha).powi((span - 1) as i32)),
+            };
+            let asked = spans.iter().map(|&k| (Compared::Pairs(k), level_of(k)));
+            let crits = largest_difference().critical_values(&asked.collect::<Vec<_>>());
+            span_crits = spans.into_iter().zip(crits).collect();
+        }
+    }
+    let mut integrals = integrals.into_iter();
 
     let mut vs_col_stripes: Vec<(String, String)> = Vec::with_capacity(m_pairs);
     let mut vs_vals = vec![MatrixCell::Missing(StataMissing::Dot); 9 * m_pairs];
     let mut seen_base_vs = vec![false; over_vars.len()];
-    let mut span_crit_cache: std::collections::BTreeMap<usize, f64> =
-        std::collections::BTreeMap::new();
 
     for (col_idx, &(j, i)) in pairs.iter().enumerate() {
         let mut parts = Vec::with_capacity(over_vars.len());
@@ -5983,10 +6084,8 @@ fn exec_pwmean(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
         }
         vs_col_stripes.push((String::new(), parts.join("#")));
 
-        let diff = mean_vec[j] - mean_vec[i];
-        let se = (mse * (1.0 / n_eff_vec[j] + 1.0 / n_eff_vec[i])).sqrt();
-        let t = if se > 0.0 { diff / se } else { f64::NAN };
-        let abs_t = t.abs();
+        let (diff, se, t) = difference(&(j, i));
+        let mut integral = || integrals.next().expect("one for each finite t");
 
         let (p, crit) = if !t.is_finite() {
             (f64::NAN, crit_vs_common)
@@ -6012,33 +6111,22 @@ fn exec_pwmean(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
                     (ps.clamp(0.0, 1.0), crit_vs_common)
                 }
                 PwmeanMethod::Tukey => {
-                    let pt =
-                        1.0 - studentized_range_cdf(abs_t * std::f64::consts::SQRT_2, g_count, df);
+                    let pt = 1.0 - integral();
                     (pt.clamp(0.0, 1.0), crit_vs_common)
                 }
                 PwmeanMethod::Dunnett => {
-                    let pd = 1.0 - dunnett_cdf(abs_t, &dunnett_rhos, df);
+                    let pd = 1.0 - integral();
                     (pd.clamp(0.0, 1.0), crit_vs_common)
                 }
                 PwmeanMethod::Snk => {
-                    let span = (rank_of[j].abs_diff(rank_of[i]) + 1).max(2);
-                    let c = *span_crit_cache
-                        .entry(span)
-                        .or_insert_with(|| studentized_range_crit(1.0 - alpha, span, df));
-                    let ps =
-                        1.0 - studentized_range_cdf(abs_t * std::f64::consts::SQRT_2, span, df);
-                    (ps.clamp(0.0, 1.0), c)
+                    let ps = 1.0 - integral();
+                    (ps.clamp(0.0, 1.0), span_crits[&span_of(&(j, i))])
                 }
                 PwmeanMethod::Duncan => {
-                    let span = (rank_of[j].abs_diff(rank_of[i]) + 1).max(2);
-                    let c = *span_crit_cache.entry(span).or_insert_with(|| {
-                        let alpha_r = 1.0 - (1.0 - alpha).powi((span - 1) as i32);
-                        studentized_range_crit(1.0 - alpha_r, span, df)
-                    });
-                    let p0 =
-                        1.0 - studentized_range_cdf(abs_t * std::f64::consts::SQRT_2, span, df);
+                    let span = span_of(&(j, i));
+                    let p0 = 1.0 - integral();
                     let pd = 1.0 - (1.0 - p0).powf(1.0 / ((span - 1) as f64));
-                    (pd.clamp(0.0, 1.0), c)
+                    (pd.clamp(0.0, 1.0), span_crits[&span])
                 }
             }
         };
@@ -6445,7 +6533,7 @@ fn exec_sktest(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
     if vars.is_empty() {
         return Err(SessionError::runtime(100, "varlist required"));
     }
-    let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
+    let selection = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
     let weights = weight_values(
         session,
         weight_spec.as_ref(),
@@ -6467,10 +6555,7 @@ fn exec_sktest(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
     let mut rows_out: Vec<SktestRow> = Vec::with_capacity(vars.len());
     for vname in &vars {
         let mut pts: Vec<(f64, f64)> = Vec::new();
-        for (row, &on) in mask.iter().enumerate() {
-            if !on {
-                continue;
-            }
+        for row in selection.rows() {
             let Some(xv) = finite(session, vname, row) else {
                 continue;
             };
@@ -6879,6 +6964,143 @@ fn cornfield_or_ci(a: f64, b: f64, c: f64, d: f64, z: f64) -> (Option<f64>, Opti
     (lb, ub)
 }
 
+/// The tails of the noncentral hypergeometric distribution at `observed`, whose counts from `low` to
+/// `high` have the weights `exp(log_weight(k) + k log(psi))`.
+struct OddsTails<W> {
+    low: u128,
+    high: u128,
+    observed: u128,
+    log_weight: W,
+    /// Whether every sum takes all counts.
+    whole: bool,
+    /// The logarithms of the counts from `first` on, as far as they were needed.
+    known: Vec<f64>,
+    first: u128,
+    /// The count with the largest weight of the last sum.
+    top: u128,
+    weights: Vec<f64>,
+}
+
+impl<W: Fn(u128) -> f64> OddsTails<W> {
+    /// `total`: the sum of the four cells.
+    fn new(low: u128, high: u128, observed: u128, total: u128, log_weight: W) -> Self {
+        Self {
+            low,
+            high,
+            observed,
+            log_weight,
+            // Looking for the ends does not pay for a short list, and the logarithms of huge cells
+            // are too rough for it.
+            whole: high - low < 256 || total > 1_000_000_000_000,
+            known: Vec::new(),
+            first: low,
+            top: observed,
+            weights: Vec::new(),
+        }
+    }
+
+    /// The first and the last count that can change a sum. The weights rise to one top and fall
+    /// behind it.
+    fn ends(&self, log_psi: f64, upper: bool) -> (u128, u128) {
+        /// `exp(-ZERO)` is zero, with some room for the rounding of the logarithms.
+        const ZERO: f64 = 760.0;
+        /// Adding `x * exp(-NOTHING)` to a sum that holds `x` does not change it.
+        const NOTHING: f64 = 40.0;
+        if self.whole {
+            return (self.low, self.high);
+        }
+        let at = |k: u128| {
+            let known = k.checked_sub(self.first);
+            let known = known.and_then(|place| self.known.get(place as usize));
+            known.copied().unwrap_or_else(|| (self.log_weight)(k)) + (k as f64) * log_psi
+        };
+        let top = at(self.top);
+        let down = last_step(self.top - self.low, |n| at(self.top - n) >= top - ZERO);
+        // The sum of an upper tail may begin behind the top.
+        let least = if upper && self.observed > self.top {
+            top.min(at(self.observed))
+        } else {
+            top
+        };
+        let up = last_step(self.high - self.top, |n| {
+            at(self.top + n) >= least - NOTHING
+        });
+        (self.top - down, self.top + up)
+    }
+
+    /// `P(X >= observed)`, or `P(X <= observed)`, for the odds ratio `exp(log_psi)`.
+    fn probability(&mut self, log_psi: f64, upper: bool) -> f64 {
+        let (first, last) = self.ends(log_psi, upper);
+        if self.known.is_empty() {
+            self.first = first;
+        }
+        if first < self.first {
+            let mut known: Vec<f64> = (first..self.first).map(&self.log_weight).collect();
+            known.append(&mut self.known);
+            self.known = known;
+            self.first = first;
+        }
+        let end = self.first + self.known.len() as u128;
+        self.known.extend((end..=last).map(&self.log_weight));
+
+        let known = &self.known[(first - self.first) as usize..=(last - self.first) as usize];
+        let low = first as f64;
+        self.weights.clear();
+        self.weights.extend(
+            (0_u32..)
+                .zip(known)
+                .map(|(i, v)| v + (low + f64::from(i)) * log_psi),
+        );
+        let mut most = [f64::NEG_INFINITY; 8];
+        for eight in self.weights.chunks(8) {
+            for (most, &v) in most.iter_mut().zip(eight) {
+                *most = if v > *most { v } else { *most };
+            }
+        }
+        let most = most.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        let top = self.weights.iter().position(|&v| v == most);
+        self.top = first + top.unwrap_or(0) as u128;
+        for v in &mut self.weights {
+            *v -= most;
+        }
+        rustata_mata::vmath::exp(&mut self.weights);
+
+        let add = |(all, part): (f64, f64), w: &f64| (all + w, part + w);
+        let before = self.observed + u128::from(!upper);
+        let before = before.clamp(first, last + 1) - first;
+        let (lower, higher) = self.weights.split_at(before as usize);
+        let (all, part) = if upper {
+            higher
+                .iter()
+                .fold((lower.iter().fold(0.0, |all, w| all + w), 0.0), add)
+        } else {
+            let (all, part) = lower.iter().fold((0.0, 0.0), add);
+            (higher.iter().fold(all, |all, w| all + w), part)
+        };
+        part / all
+    }
+}
+
+/// The largest step up to `limit` for which `holds` is true. It is true up to some step and false
+/// behind it.
+fn last_step(limit: u128, holds: impl Fn(u128) -> bool) -> u128 {
+    let (mut yes, mut no) = (0, 1);
+    while no <= limit && holds(no) {
+        yes = no;
+        no *= 2;
+    }
+    no = no.min(limit + 1);
+    while no - yes > 1 {
+        let step = yes + (no - yes) / 2;
+        if holds(step) {
+            yes = step;
+        } else {
+            no = step;
+        }
+    }
+    yes
+}
+
 /// Exact Fisher noncentral hypergeometric odds-ratio confidence interval (when all 4 cells > 0);
 /// falls back to Cornfield when any cell is 0 (matching black-box StataNow/SE 19.5 `cci`).
 fn exact_or_ci(a: f64, b: f64, c: f64, d: f64, alpha: f64, z: f64) -> (Option<f64>, Option<f64>) {
@@ -6904,35 +7126,13 @@ fn exact_or_ci(a: f64, b: f64, c: f64, d: f64, alpha: f64, z: f64) -> (Option<f6
     }
     let log_m1 = ln_gamma_lanczos((m1 + 1) as f64);
     let log_m0 = ln_gamma_lanczos((m0 + 1) as f64);
-    let base_lw: Vec<(u128, f64)> = (lo_k..=hi_k)
-        .map(|k| {
-            let d_k = (m0 + k - n1) as f64;
-            let lw = (log_m1
-                - ln_gamma_lanczos((k + 1) as f64)
-                - ln_gamma_lanczos((m1 - k + 1) as f64))
-                + (log_m0 - ln_gamma_lanczos((n1 - k + 1) as f64) - ln_gamma_lanczos(d_k + 1.0));
-            (k, lw)
-        })
-        .collect();
-    let tail_prob = |log_psi: f64, upper: bool| -> f64 {
-        let mut max_lw = f64::NEG_INFINITY;
-        for &(k, b_lw) in &base_lw {
-            let v = b_lw + (k as f64) * log_psi;
-            if v > max_lw {
-                max_lw = v;
-            }
-        }
-        let mut tot = 0.0_f64;
-        let mut part = 0.0_f64;
-        for &(k, b_lw) in &base_lw {
-            let w = (b_lw + (k as f64) * log_psi - max_lw).exp();
-            tot += w;
-            if (upper && k >= au) || (!upper && k <= au) {
-                part += w;
-            }
-        }
-        part / tot
+    let log_weight = |k: u128| {
+        let d_k = (m0 + k - n1) as f64;
+        (log_m1 - ln_gamma_lanczos((k + 1) as f64) - ln_gamma_lanczos((m1 - k + 1) as f64))
+            + (log_m0 - ln_gamma_lanczos((n1 - k + 1) as f64) - ln_gamma_lanczos(d_k + 1.0))
     };
+    let mut tails = OddsTails::new(lo_k, hi_k, au, m1 + m0, log_weight);
+    let mut tail_prob = |log_psi: f64, upper: bool| tails.probability(log_psi, upper);
     let target = 0.5 * alpha;
     let log_or = ((a * d) / (b * c)).ln();
 
@@ -6944,10 +7144,14 @@ fn exact_or_ci(a: f64, b: f64, c: f64, d: f64, alpha: f64, z: f64) -> (Option<f6
     let mut hi = log_or;
     for _ in 0..90 {
         let mid = 0.5 * (lo + hi);
-        if tail_prob(mid, true) < target {
-            lo = mid;
+        let end = if tail_prob(mid, true) < target {
+            &mut lo
         } else {
-            hi = mid;
+            &mut hi
+        };
+        // Every further step would be the same one.
+        if std::mem::replace(end, mid) == mid {
+            break;
         }
     }
     let lb = (0.5 * (lo + hi)).exp();
@@ -6960,10 +7164,13 @@ fn exact_or_ci(a: f64, b: f64, c: f64, d: f64, alpha: f64, z: f64) -> (Option<f6
     }
     for _ in 0..90 {
         let mid = 0.5 * (lo_u + hi_u);
-        if tail_prob(mid, false) > target {
-            lo_u = mid;
+        let end = if tail_prob(mid, false) > target {
+            &mut lo_u
         } else {
-            hi_u = mid;
+            &mut hi_u
+        };
+        if std::mem::replace(end, mid) == mid {
+            break;
         }
     }
     let ub = (0.5 * (lo_u + hi_u)).exp();
@@ -9191,4 +9398,180 @@ fn exec_cii(session: &mut StataSession, rest: &str) -> Result<(), SessionError> 
         198,
         format!("invalid cii syntax near '{sub}'"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn random(mut state: u64) -> impl FnMut(usize) -> usize {
+        move |n| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % n
+        }
+    }
+
+    fn long(name: &str, cells: impl Iterator<Item = Option<usize>>) -> StataVariable {
+        let cell =
+            |x: Option<usize>| x.map_or(PackedLong::MISSING_DOT, |x| PackedLong::finite(x as i32));
+        StataVariable::new(
+            name,
+            ColumnData::Long(cells.map(cell).collect::<Vec<_>>().into()),
+        )
+    }
+
+    /// Whether the groups are mixed enough or not, the numbers behind `sort` have to be those after
+    /// a real sort by the groups and one of the values of each group.
+    #[test]
+    fn tabstat_counts_the_sorts_of_mixed_groups() {
+        let mut below = random(5);
+        let mut found_mixed = 0;
+        for case in 0..400 {
+            let rows = 1 + below(600);
+            let (levels, values) = (1 + below(4), 1 + below(50));
+            let rising = below(4) == 0;
+            let by: Vec<usize> = (0..rows).map(|_| below(levels)).collect();
+            let mut data = StataDataset::with_obs(rows);
+            data.add_variable(long("g", by.iter().map(|&g| Some(g))))
+                .unwrap();
+            for name in ["x", "z"] {
+                let cells: Vec<Option<usize>> = (0..rows)
+                    .map(|row| match below(9) {
+                        0 => None,
+                        _ if rising => Some(row),
+                        _ => Some(below(values)),
+                    })
+                    .collect();
+                data.add_variable(long(name, cells.into_iter())).unwrap();
+            }
+            let mut session = StataSession::new(".");
+            session.set_dataset(data);
+            let data = session.dataset();
+            let kept: Vec<usize> = (0..rows).filter(|_| below(10) > 0).collect();
+            if kept.is_empty() {
+                continue;
+            }
+            let groups = data.group_rows_sorted(&[0], &kept);
+            let columns = vec![data.variables()[1].data(), data.variables()[2].data()];
+            let start = session.sort_stream();
+
+            let mut number = vec![None; rows];
+            for (group, members) in groups.iter().enumerate() {
+                members.iter().for_each(|&row| number[row] = Some(group));
+            }
+            let keys = sort_keys(rows, [long("group", number.into_iter())]);
+            let order = session.sort_order_of(&keys, &[0], 0, rows, false);
+            let order = order.unwrap_or_else(|| (0..rows).collect());
+            let mut first = 0;
+            for size in groups.iter().map(<[usize]>::len).chain([kept.len()]) {
+                // The last part is all of them.
+                let part = if first == kept.len() {
+                    0..size
+                } else {
+                    first..first + size
+                };
+                first = part.end;
+                for column in &columns {
+                    let values = order[part.clone()]
+                        .iter()
+                        .filter_map(|&row| column.get_num(row));
+                    session.inner_value_sort(values.filter_map(StataNum::finite));
+                }
+            }
+            let expected = session.sort_stream();
+
+            session.set_sort_stream(start);
+            let by = "g".to_string();
+            count_tabstat_sorts(
+                &session,
+                Some(&by),
+                Some(&groups),
+                &kept,
+                Some(&columns),
+                true,
+            );
+            assert_eq!(session.sort_stream(), expected, "case {case}");
+            found_mixed += usize::from(counts_of_mixed_groups(groups.iter(), &columns).is_some());
+        }
+        assert!((40..360).contains(&found_mixed), "{found_mixed}");
+    }
+
+    #[test]
+    fn a_look_at_some_rows_never_finds_too_many_values() {
+        let mut below = random(6);
+        let mut found = [0; 2];
+        for _ in 0..200 {
+            let (rows, levels) = (1 + below(5000), 1 + below(20));
+            let cells: Vec<usize> = (0..rows).map(|_| below(levels)).collect();
+            let kept: Vec<usize> = (0..rows).filter(|_| below(3) > 0).collect();
+            let values: std::collections::BTreeSet<usize> =
+                kept.iter().map(|&row| cells[row]).collect();
+            let column = long("x", cells.into_iter().map(Some));
+            let many = has_ten_values(column.data(), &kept);
+            assert!(!many || values.len() >= 10);
+            found[usize::from(many)] += 1;
+        }
+        assert!(found.iter().all(|&n| n > 40), "{found:?}");
+    }
+}
+
+#[cfg(test)]
+mod odds_tails {
+    use super::{OddsTails, ln_gamma_lanczos};
+
+    /// Leaving out what is zero gives the bits of a sum over all counts.
+    #[test]
+    fn tails_have_the_bits_of_all_counts() {
+        let mut state = 88_172_645_463_325_252_u64;
+        let mut draw = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 9) % n
+        };
+        let (mut left_out, mut zero) = (0, 0);
+        for round in 0..200 {
+            let size = [4, 60, 900, 5000][round % 4];
+            let mut cell = || 1 + u128::from(draw(size));
+            let (a, b, c, d) = (cell(), cell(), cell(), cell());
+            let big = [0, 0, 0, 0, 1_000_000, 100_000_000_000, 4_000_000_000_000][draw(7) as usize];
+            let (m1, m0, n1) = (a + b, c + d + big, a + c);
+            let (low, high) = (n1.saturating_sub(m0), m1.min(n1));
+            let log_weight = |k: u128| {
+                -ln_gamma_lanczos((k + 1) as f64)
+                    - ln_gamma_lanczos((m1 - k + 1) as f64)
+                    - ln_gamma_lanczos((n1 - k + 1) as f64)
+                    - ln_gamma_lanczos((m0 + k - n1) as f64 + 1.0)
+            };
+            let mut tails = OddsTails::new(low, high, a, m0 + m1, log_weight);
+            let log_or = ((a * (d + big)) as f64 / (b * c) as f64).ln();
+            for _ in 0..8 {
+                let log_psi =
+                    log_or + (draw(2000) as f64 - 1000.0) / [100.0, 1e3, 1e4][draw(3) as usize];
+                let upper = draw(2) == 0;
+                let at = |k: u128| log_weight(k) + (k as f64) * log_psi;
+                let most = (low..=high).map(at).fold(f64::NEG_INFINITY, f64::max);
+                let (mut all, mut part) = (0.0, 0.0);
+                for k in low..=high {
+                    let w = (at(k) - most).exp();
+                    all += w;
+                    if (upper && k >= a) || (!upper && k <= a) {
+                        part += w;
+                    }
+                }
+                let wanted: f64 = part / all;
+                let found = tails.probability(log_psi, upper);
+                assert_eq!(
+                    found.to_bits(),
+                    wanted.to_bits(),
+                    "{a} {b} {c} {d} {big} {log_psi}"
+                );
+                left_out += usize::from((tails.weights.len() as u128) < high - low + 1);
+                zero += usize::from(wanted == 0.0);
+            }
+        }
+        assert!(left_out > 100 && zero > 0, "{left_out} {zero}");
+    }
 }

@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "case_id": "loops_take_time_series_operators",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 0,
+      "variables": [],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "111\nL.y x -> <L.y> <x> 0\nL.y L.y x x -> <L.y> <L.y> <x> <x> 0\nL(1/2).(y x) x -> <L.y> <L2.y> <L.x> <L2.x> <x> 0\nl1.y l(1 2).x (F.y) -> <L.y> <L.x> <L2.x> <F.y> 0\nL.long D.lo~1 -> <L.long1> <D.long1> 0\ny-x L.x2 -> <y> <x> <L.x2> 0\nDL.y L.D.(x y) S2.y -> <LD.y> <LD.x> <LD.y> <S2.y> 0\n_all L.y -> <id> <time> <y> <x> <x2> <long1> <s> <L.y> 0\nL.nosuch ->  111\nL.x* ->  198\nL.y-x2 ->  198\nL.y - x2 ->  198\nL.y if x ->  101\nL.y, x ->  101\nL.y i.id ->  101\nL.y#x ->  198\nLy.x ->  198\nL.s ->  109\nL.y byte ->  101\nL._all ->  111\nd(x) L(y x2) -> <D.x> <L.y> <L.x2> 0\ndd(L.y) -> <LD2.y> 0\nd(x)L.y ->  198\nL.y(x) ->  198\nF1(y) -> <F.y> 0\nL.D(1/2).y -> <LD.y> <LD2.y> 0\nD.L(1/2).(y x) -> <LD.y> <L2D.y> <LD.x> <L2D.x> 0\nL(1/2)D.y -> <LD.y> <L2D.y> 0\nL(1/2)D(1/2).y ->  198\nL(1/2).D(1/2).y ->  198\nL(1/2) ->  198\nL(-1/2).y -> <F.y> <y> <L.y> <L2.y> 0\nL(-1).y -> <F.y> 0\nF(-1/1).y -> <L.y> <y> <F.y> 0\nL(-2/-1).(x y) -> <F2.x> <F.x> <F2.y> <F.y> 0\nL( 1/2).y -> <L.y> <L2.y> 0\nD( 1/2)L.y -> <LD.y> <LD2.y> 0\nL.(D._all) ->  111\nd(L._all) ->  111\nD(x y._all) ->  111\n -> 1.49011611938e-08 3 0\nsmall(1.8X+3) -> 12 3 0\nsmall(-1.0x-01a) count(1.0x+1) -> -1.49011611938e-08 2 0\nsmall(1.gx+1) -> -1.49011611938e-08 2 198\nsmall(1.0x) -> -1.49011611938e-08 2 198\ncount(1.8x+0) -> -1.49011611938e-08 2 198\n",
+    "output_files": {},
+    "completed": true
+  }
+}

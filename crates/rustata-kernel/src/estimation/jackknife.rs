@@ -23,12 +23,12 @@ use crate::dataset::{
     StataVariable,
 };
 use crate::estimation::bootstrap::{
-    ExpItem, KeyAtom, Replicated, SavingSpec, Stat, StatSource, canonical_bootstrap_cmdname,
+    ExpItem, KeyAtom, Replicated, SavingSpec, Stat, StatSource, bits, canonical_bootstrap_cmdname,
     check_base_outcome, command_cluster, command_options, condition_rows, counts_all,
-    evaluate_stats, find_bars, find_top_level, group_rows, joint_level, leaves_out_the_same,
-    left_out, name_expressions, parse_exp_list, posted_command, posted_stripes, resolve_stats,
-    row_key, row_matrix, shows_ratios, split_bootstrap_command, split_top_tokens, split_weight,
-    stat_var_label, take_condition,
+    evaluate_stats, find_bars, find_top_level, from_bits, group_rows, joint_level,
+    leaves_out_the_same, left_out, name_expressions, parse_exp_list, posted_command,
+    posted_stripes, resolve_stats, row_key, row_matrix, shows_ratios, split_bootstrap_command,
+    split_top_tokens, split_weight, stat_var_label, take_condition,
 };
 use crate::estimation::ml_common::{aggregate_jackknife, apply_jackknife_weight_adjustment};
 use crate::estimation::result::{DisplayOptions, is_level_option, parse_level_option};
@@ -36,16 +36,15 @@ use crate::estimation::rolling::save_rolling_dataset;
 use crate::estimation::sample::{
     WeightKind, WeightSpec, parse_weight_spec_with_default, refuse_random_weight,
 };
-use crate::estimation::simulate::{add_result, check_file, leading_quote};
+use crate::estimation::simulate::{Repeat, add_result, check_file, leading_quote};
 use crate::runtime::ado_loader::{OptionToken, scan_syntax_options, split_option_tokens};
 use crate::runtime::expr::eval_scalar_expr;
 use crate::runtime::expr_ext::{DisplayFormat, NumericKind, parse_display_format};
+use crate::runtime::repetitions::{finds_its_own_sample, repeat_all};
 use crate::runtime::{begin_sortpreserve, end_sortpreserve};
 use crate::session::{
     ProgramClass, ReturnStore, SessionError, StataScalar, StataSession, format_macro_number,
 };
-
-type Run<'a> = dyn FnMut(&mut StataSession, &str) -> Result<(), SessionError> + 'a;
 
 const PREFIXES: &str =
     "bootstrap bs jackknife jknife permute simulate statsby rolling stepwise sw nestreg";
@@ -465,7 +464,7 @@ fn options_without(options: &[OptionToken], drops: impl Fn(&OptionToken) -> bool
 pub fn exec_jackknife(
     session: &mut StataSession,
     rest: &str,
-    run: &mut Run,
+    run: &Repeat<'_>,
 ) -> Result<(), SessionError> {
     let colon = find_top_level(rest, ':');
     let (head, command) = rest.split_at(colon.unwrap_or(rest.len()));
@@ -813,7 +812,7 @@ impl Call {
         &self,
         condition: &str,
         session: &mut StataSession,
-        run: &mut Run,
+        run: &Repeat<'_>,
     ) -> Result<(), SessionError> {
         let kind = self.weight.as_ref().map(|weight| weight.kind.stata_name());
         let weight = kind.map_or(String::new(), |kind| format!(" [{kind}={}]", self.factor));
@@ -1044,7 +1043,7 @@ impl Call {
         &mut self,
         session: &mut StataSession,
         rows: Vec<bool>,
-        run: &mut Run,
+        run: &Repeat<'_>,
     ) -> Result<Replicated, SessionError> {
         self.number_units(session, rows.into_iter().map(i32::from).collect())?;
         if self.takes_new_variables(session) {
@@ -1187,10 +1186,10 @@ impl Call {
             self.change_weights(session, |weight, _| weight * n_units / (n_units - 1.0))?;
             multipliers.fill((n_units - 1.0) / n_units);
         }
-        let mut replicates: Vec<Option<Vec<f64>>> = vec![None; units.len()];
-        for ((rows, number), replicate) in units.iter().zip(1..).zip(&mut replicates) {
+        let replicate = |session: &mut StataSession, i: usize| {
             session.check_cancelled()?;
             session.r_returns_mut().clear();
+            let (rows, number) = (&units[i], i + 1);
             let mut others = format!("{0} & {0} != {number}", self.unit);
             let lower = |weight, unit| weight - f64::from(u8::from(unit == number));
             let higher = |weight, unit| weight + f64::from(u8::from(unit == number));
@@ -1204,7 +1203,7 @@ impl Call {
             }
             match result {
                 Err(err) if err.is_interrupted() => return Err(err),
-                Err(_) => continue,
+                Err(_) => return Ok(None),
                 Ok(()) => {}
             }
             let n = count.as_deref().map(|exp| value(session, exp));
@@ -1219,16 +1218,42 @@ impl Call {
                 || !matches!(reject, Ok(StataScalar::Float(0.0)))
                 || !leaves_out_the_same(session, &left)
             {
-                continue;
+                return Ok(None);
             }
             let values = evaluate_stats(session, &stats);
-            let held = |&x: &f64| match f64::from(x as f32) {
+            let held = |x: f64| match f64::from(x as f32) {
                 _ if double => x,
                 float if float.abs() > f64::from(MAX_STATA_FLOAT) => f64::NAN,
                 float => float,
             };
-            *replicate = Some(values.iter().map(held).collect());
+            Ok(Some(bits(values.into_iter().map(held))))
+        };
+        // The fits of an estimator each leave another `e(sample)` that none of them reads. Without
+        // it a run leaves the data as they were.
+        let line = format!("{}{}", self.command, self.run_options);
+        let is_own = finds_its_own_sample(session, &line);
+        let full = is_own.then(|| session.estimation_snapshot());
+        if is_own {
+            session.set_e_sample(None)?;
         }
+        let replicate = |session: &mut StataSession, i: usize| {
+            let result = replicate(session, i);
+            if is_own {
+                session.set_e_sample(None)?;
+            }
+            result
+        };
+        // Runs that change the weights and put them back need their order.
+        let alone = self.options.noisily || by_row;
+        let mut found = Vec::with_capacity(units.len());
+        let ran = repeat_all(session, units.len(), alone, replicate, &mut found);
+        if let (Err(_), Some(full)) = (&ran, full) {
+            // A break leaves the fit of all rows, with its sample.
+            session.restore_estimation_snapshot(full);
+        }
+        ran?;
+        let found = found.into_iter().map(|values| values.map(from_bits));
+        let replicates: Vec<Option<Vec<f64>>> = found.collect();
         // An error leaves nothing of the last run.
         session.r_returns_mut().clear();
         session.clear_estimation();

@@ -32,9 +32,9 @@ use crate::estimation::gradient_steps::{
     Block, Equation, MOVED, POINTS, ROW_BLOCK, StepModel, gradients_at_steps,
 };
 use crate::estimation::heavy_math::{
-    aux_column_spec, continuous_column_spec, equation_subdesign, eval_equation_stdp,
-    eval_equation_xb, inv_mills, inv_mills_each, invert_oim_psd, invert_opg_psd, ln_norm_cdf,
-    maximize_bfgs_then_newton, maximize_damped, norm_cdf, norm_pdf,
+    aux_column_spec, continuous_column_spec, equation_subdesign, inv_mills, inv_mills_each,
+    invert_oim_psd, invert_opg_psd, ln_norm_cdf, maximize_bfgs_then_newton, maximize_damped,
+    norm_cdf, norm_pdf,
 };
 use crate::estimation::ivregress::cholesky;
 use crate::estimation::ml_common::{
@@ -54,6 +54,7 @@ use crate::estimation::sample::{
     extract_weight_clause_with_default,
 };
 use crate::estimation::selection_multi::temporary_outcome_name;
+use crate::estimation::xb_rows::EquationRows;
 use crate::runtime::ado_loader::split_option_tokens;
 use crate::session::{MatrixCell, SessionError, StataMatrix, StataSession};
 
@@ -1110,10 +1111,12 @@ impl IvprobitMlProblem {
         let (mi, quad) = self.index_and_quad(cov, eta1, t);
         self.row_derivs(cov, qi, &mi, t);
         // The logarithm is finite unless these are out of all bounds.
-        std::array::from_fn(|e| {
-            (mi[e].abs() < 1e100 && quad[e].abs() < 1e100)
-                || self.row_ll(cov, qi, mi[e], quad[e]).is_finite()
-        })
+        let mut finite = [true; L];
+        for e in 0..L {
+            finite[e] = (mi[e].abs() < 1e100 && quad[e].abs() < 1e100)
+                || self.row_ll(cov, qi, mi[e], quad[e]).is_finite();
+        }
+        finite
     }
 
     /// The points of the group of coefficients that starts at `first`, moved by `h` from `theta`.
@@ -2844,6 +2847,7 @@ pub(crate) fn predict_ivprobit(
 
         let mut out_cols: Vec<Vec<Option<f64>>> = vec![vec![None; n_obs]; k_eq];
         let inv_sc = 1.0 / cov.sc;
+        let rows = EquationRows::new(est, session.dataset());
         for row in 0..n_obs {
             if !mask[row] {
                 continue;
@@ -2855,8 +2859,7 @@ pub(crate) fn predict_ivprobit(
             else {
                 continue;
             };
-            let Some(eta1) = eval_equation_xb(&est.design, &est.b, &est.depvar, session, row)?
-            else {
+            let Some(eta1) = rows.xb(&est.depvar, row)? else {
                 continue;
             };
             let mut v = vec![0.0; p_endog];
@@ -2870,9 +2873,7 @@ pub(crate) fn predict_ivprobit(
                     ok = false;
                     break;
                 };
-                let Some(eta_m) =
-                    eval_equation_xb(&est.design, &est.b, &eq_names[m], session, row)?
-                else {
+                let Some(eta_m) = rows.xb(&eq_names[m], row)? else {
                     ok = false;
                     break;
                 };
@@ -2924,6 +2925,7 @@ pub(crate) fn predict_ivprobit(
                 out_cols[1 + p_endog + n_ath + m][row] = Some(dc[m] * cov.c[m] + 2.0 * sum_gs);
             }
         }
+        drop(rows);
         let mut labels = vec![format!("Scores for equation {}", est.depvar)];
         labels.extend(
             eq_names
@@ -2982,11 +2984,13 @@ pub(crate) fn predict_ivprobit(
     match stat {
         IvprobitPredStat::DefaultXb | IvprobitPredStat::Xb => {
             let mut vals = vec![None; n_obs];
+            let rows = EquationRows::new(est, session.dataset());
             for row in 0..n_obs {
                 if mask[row] {
-                    vals[row] = eval_equation_xb(&est.design, &est.b, &target_eq, session, row)?;
+                    vals[row] = rows.xb(&target_eq, row)?;
                 }
             }
+            drop(rows);
             let lbl = if stat == IvprobitPredStat::DefaultXb {
                 "Fitted values"
             } else {
@@ -2997,18 +3001,13 @@ pub(crate) fn predict_ivprobit(
         }
         IvprobitPredStat::Stdp => {
             let mut vals = vec![None; n_obs];
+            let rows = EquationRows::new(est, session.dataset());
             for row in 0..n_obs {
                 if mask[row] {
-                    vals[row] = eval_equation_stdp(
-                        &est.design,
-                        &est.v,
-                        est.b.len(),
-                        &target_eq,
-                        session,
-                        row,
-                    )?;
+                    vals[row] = rows.stdp(&target_eq, row)?;
                 }
             }
+            drop(rows);
             add_prediction_variable(session, &name, storage, &vals, "S.E. of the prediction")?;
             Ok(())
         }
@@ -3018,6 +3017,7 @@ pub(crate) fn predict_ivprobit(
                 .then(|| est.extra_matrices.get("rules"))
                 .flatten();
             let mut vals = vec![None; n_obs];
+            let rows = EquationRows::new(est, session.dataset());
             for row in 0..n_obs {
                 if !mask[row] {
                     continue;
@@ -3031,12 +3031,13 @@ pub(crate) fn predict_ivprobit(
                 let eta1 = if rmode == IvprobitRulesMode::IgnoreRules {
                     eval_eq_xb_asif(&eq1_sub, &eq1_idx, &est.b, session.dataset(), row)
                 } else {
-                    eval_equation_xb(&est.design, &est.b, &est.depvar, session, row)?
+                    rows.xb(&est.depvar, row)?
                 };
                 if let Some(e1) = eta1 {
                     vals[row] = Some(norm_cdf(e1));
                 }
             }
+            drop(rows);
             let lbl = if rmode == IvprobitRulesMode::IgnoreRules {
                 "Probability of positive outcome"
             } else if matches!(stat, IvprobitPredStat::PrFixedAsf(_)) {
@@ -3063,6 +3064,7 @@ pub(crate) fn predict_ivprobit(
                 .flatten();
             let inv_sc = 1.0 / cov.sc;
             let mut vals = vec![None; n_obs];
+            let rows = EquationRows::new(est, session.dataset());
             for row in 0..n_obs {
                 if !mask[row] {
                     continue;
@@ -3076,7 +3078,7 @@ pub(crate) fn predict_ivprobit(
                 let Some(eta1) = (if rmode == IvprobitRulesMode::IgnoreRules {
                     eval_eq_xb_asif(&eq1_sub, &eq1_idx, &est.b, session.dataset(), row)
                 } else {
-                    eval_equation_xb(&est.design, &est.b, &est.depvar, session, row)?
+                    rows.xb(&est.depvar, row)?
                 }) else {
                     continue;
                 };
@@ -3100,7 +3102,7 @@ pub(crate) fn predict_ivprobit(
                             row,
                         )
                     } else {
-                        eval_equation_xb(&est.design, &est.b, &eq_names[m], session, row)?
+                        rows.xb(&eq_names[m], row)?
                     }) else {
                         ok = false;
                         break;
@@ -3111,6 +3113,7 @@ pub(crate) fn predict_ivprobit(
                     vals[row] = Some(norm_cdf((eta1 + gv) * inv_sc));
                 }
             }
+            drop(rows);
             let lbl = if rmode == IvprobitRulesMode::IgnoreRules {
                 "Probability of positive outcome"
             } else {

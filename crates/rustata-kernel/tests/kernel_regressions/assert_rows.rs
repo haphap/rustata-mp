@@ -40,6 +40,39 @@ fn run(session: &mut StataSession, line: &str) -> (i32, Option<(usize, usize)>) 
     (session.last_rc(), counts)
 }
 
+/// A clause needs something before it, so these words are names here.
+#[test]
+fn a_scalar_can_have_the_name_of_a_clause() {
+    let mut session = StataSession::new(".");
+    session.run_script(DATA).unwrap();
+    let scalars = "scalar using = 1\nscalar if = 1\nscalar in = 2\n";
+    session.run_script(scalars).unwrap();
+    for (line, rc) in [
+        ("assert using == 1", 0),
+        ("assert using == 2", 9),
+        ("assert using", 0),
+        ("assert using != 1", 9),
+        ("assert using~=2", 0),
+        ("assert using + 1 == 2", 0),
+        ("assert if == 1", 0),
+        ("assert if", 0),
+        ("assert if > 1", 9),
+        ("assert in == 2", 0),
+        ("assert in", 0),
+        ("assert in < 2", 9),
+        ("assert using == 1 & uid > 0", 0),
+        ("assert using == 1 if uid > 2", 0),
+        ("assert in == 2 in 1/2", 0),
+    ] {
+        // On the later passes of a loop, too.
+        session
+            .run_script(&format!(
+                "forvalues i = 1/30 {{\ncapture {line}\nif _rc != {rc} error 9\n}}\n"
+            ))
+            .unwrap_or_else(|error| panic!("{line}: {error:?}"));
+    }
+}
+
 #[test]
 fn counts_and_return_codes_match_stata() {
     let mut session = StataSession::new(".");

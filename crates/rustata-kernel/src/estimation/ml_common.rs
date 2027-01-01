@@ -22,12 +22,19 @@ use crate::estimation::factor::{
 };
 use crate::estimation::fixreg_bridge::extract_numeric_vec;
 use crate::estimation::glm_count::parse_stata_float;
+use crate::estimation::gram::clear_upper_avx_state;
+use crate::estimation::group_numbers::{number_groups, number_texts};
+use crate::estimation::product_factor::{
+    Decisions, Drift, MIN_LISTED, SparseInverse, doubt, has_used_blocks, note_variance_rounding,
+    reject_blocks, settled, small_model, variance_rounding,
+};
 use crate::estimation::result::FeKeyAtom;
 use crate::estimation::sample::{
     SampleIndexMap, SampleRoleSpec, WeightKind, WeightSpec, build_estimation_sample,
     extract_weight_clause_with_default,
 };
 use crate::estimation::selection_multi::MlTolerances;
+use crate::estimation::xtreg::{narrow_factor, rank_of_few_eigenvalues};
 use crate::session::{
     CancelToken, MatrixCell, SessionError, StataMatrix, StataMissing, StataScalar, StataSession,
 };
@@ -550,10 +557,17 @@ pub(crate) fn gather_x(
     rows: &[usize],
     cols: &[usize],
 ) -> Vec<f64> {
-    let mut x = Vec::with_capacity(rows.len() * cols.len());
-    for &i in rows {
-        for &c in cols {
-            x.push(expanded.full_columns[c][i]);
+    // A few rows at a time, one column after the other: with hundreds of columns, a row alone would
+    // read from hundreds of places in memory.
+    const ROWS: usize = 16;
+    let mut x = vec![0.0; rows.len() * cols.len()];
+    let blocks = x.chunks_mut((ROWS * cols.len()).max(1));
+    for (x, rows) in blocks.zip(rows.chunks(ROWS)) {
+        for (k, &c) in cols.iter().enumerate() {
+            let column = &expanded.full_columns[c];
+            for (x, &i) in x[k..].iter_mut().step_by(cols.len()).zip(rows) {
+                *x = column[i];
+            }
         }
     }
     x
@@ -572,7 +586,7 @@ pub(crate) fn in_key_order<K: Ord, V>(groups: HashMap<K, V>) -> impl Iterator<It
 /// The groups of equal numbers, counted by first appearance, and how many there are. `None` unless
 /// all are whole numbers that lie close together: a table then finds the group of a row faster than
 /// a map with one key per group.
-fn whole_number_groups(numbers: &[f64]) -> Option<(Vec<usize>, usize)> {
+pub(crate) fn whole_number_groups(numbers: &[f64]) -> Option<(Vec<usize>, usize)> {
     let low = numbers.iter().copied().fold(f64::INFINITY, f64::min);
     let high = numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     if high - low > numbers.len() as f64 || numbers.iter().any(|v| v.fract() != 0.0) {
@@ -605,13 +619,22 @@ pub(crate) fn cluster_groups(
         .variable(var)
         .ok_or_else(|| SessionError::runtime(111, format!("variable {var} not found")))?;
     let kept = sample.kept_rows();
-    let numbers = rows.iter().map(|&i| match col.data().get_num(kept[i]) {
-        Some(StataNum::Finite(v)) => Some(v),
-        _ => None,
-    });
-    let numbers: Option<Vec<f64>> = numbers.collect();
-    if let Some(groups) = numbers.and_then(|numbers| whole_number_groups(&numbers)) {
-        return Ok(groups);
+    let data = col.data();
+    if data.is_numeric() {
+        let numbers = rows.iter().map(|&i| match data.get_num(kept[i]) {
+            Some(StataNum::Finite(v)) => Some(v),
+            _ => None,
+        });
+        let numbers: Option<Vec<f64>> = numbers.collect();
+        if let Some(numbers) = numbers {
+            let (groups, first) = number_groups(&numbers);
+            return Ok((groups, first.len()));
+        }
+    } else if rows.iter().all(|&i| kept[i] < data.len()) {
+        let bytes = |&i: &usize| data.str_bytes_at(kept[i]).unwrap_or_default();
+        if let Some(groups) = number_texts(rows.iter().map(bytes)) {
+            return Ok(groups);
+        }
     }
     let mut map: BTreeMap<FeKeyAtom, usize> = BTreeMap::new();
     let mut ids = Vec::with_capacity(rows.len());
@@ -956,7 +979,7 @@ impl CrossTiles<'_> {
 }
 
 /// Copies the upper triangle of the `p x p` matrix `m` to the lower one.
-fn mirror_upper(m: &mut [f64], p: usize) {
+pub(crate) fn mirror_upper(m: &mut [f64], p: usize) {
     for a in 0..p {
         for b in 0..a {
             m[a * p + b] = m[b * p + a];
@@ -1230,6 +1253,11 @@ pub(crate) fn sym_ginv(a: &[f64], n: usize) -> (Vec<f64>, usize) {
         .enumerate()
         .filter_map(|(k, &lam)| (max > 0.0 && lam > 1e-12 * max).then_some((k, lam)))
         .collect();
+    // One below zero is rounding, and there may be some above zero of that size.
+    let is_clear = |lam: &f64| lam.abs() <= 1e-14 * max || *lam >= 1e-10 * max;
+    if !(vals.iter().all(is_clear) && variance_rounding() <= 3e-13 * max) {
+        doubt();
+    }
     let rank = active.len();
     let mut out = vec![0.0; n * n];
     if rank == 0 {
@@ -1310,6 +1338,11 @@ pub(crate) fn wald(b: &[f64], v: &[f64], p: usize, idx: &[usize]) -> (f64, usize
     if q == 0 {
         return (f64::NAN, 0);
     }
+    if has_used_blocks()
+        && let Some(statistic) = wald_of_full_rank(b, v, p, idx)
+    {
+        return (statistic, q);
+    }
     let sub: Vec<f64> = idx
         .iter()
         .flat_map(|&r| idx.iter().map(move |&c| v[r * p + c]))
@@ -1320,6 +1353,242 @@ pub(crate) fn wald(b: &[f64], v: &[f64], p: usize, idx: &[usize]) -> (f64, usize
     (bs.iter().zip(&gb).map(|(a, c)| a * c).sum(), rank)
 }
 
+/// Up to this size [`sym_invsym_pivoted`] sweeps one pivot at a time.
+const SWEEP_ONE_BY_ONE: usize = 80;
+
+/// The most pivots that [`PivotedSweep`] subtracts from the matrix in one pass: one bit of `u32`
+/// for each.
+const SWEEP_PIVOTS: usize = 32;
+
+/// Cells of a row that [`PivotedSweep`] keeps in registers.
+const SWEEP_CELLS: usize = 32;
+
+/// The sweeps of [`sym_invsym_pivoted`] for larger matrices. Every cell takes the same steps in the
+/// same order as with one pivot at a time, but most cells wait until several pivots are known. Only
+/// the diagonal, which decides on the next pivot, and the columns of the waiting pivots do not.
+struct PivotedSweep<'a> {
+    /// The `n x n` matrix. The cells below the diagonal are not used.
+    m: &'a mut [f64],
+    n: usize,
+    /// What a cell of the diagonal has to exceed to become a pivot.
+    floor: &'a [f64],
+    swept: &'a mut [bool],
+}
+
+/// The pivots that still have to be subtracted from most cells of [`PivotedSweep`].
+struct WaitingPivots {
+    /// Their places, in the order in which they were chosen.
+    at: Vec<usize>,
+    /// For each of them the column when it was chosen, that divided by the pivot, and the column as
+    /// it is now.
+    columns: Vec<f64>,
+    factors: Vec<f64>,
+    current: Vec<f64>,
+    /// Whether subtracting a factor times zero changes no cell: none was -0.0, and all factors are
+    /// finite.
+    zeros_do_nothing: bool,
+}
+
+/// Whether `v` is neither -0.0 nor infinite or NaN.
+#[inline(always)]
+fn is_plain(v: f64) -> bool {
+    v.is_finite() & (v.to_bits() != (-0.0f64).to_bits())
+}
+
+/// The step of a pivot with the column `p`, which is `f` times the pivot, for the cells `(i, k)` of
+/// column `k` except the one on the diagonal. The rows of the matrix above the diagonal decide
+/// which steps are left out: those with a zero in `p`.
+#[inline(always)]
+fn sweep_column(cells: &mut [f64], k: usize, p: &[f64], f: &[f64]) {
+    let r = p[k];
+    for ((cell, p), f) in cells[..k].iter_mut().zip(&p[..k]).zip(&f[..k]) {
+        let less = *cell - f * r;
+        *cell = if *p == 0.0 { *cell } else { less };
+    }
+    if r != 0.0 {
+        for (cell, p) in cells[k + 1..].iter_mut().zip(&p[k + 1..]) {
+            *cell -= f[k] * p;
+        }
+    }
+}
+
+/// Some cells of the waiting pivots' columns, each in one piece of the cache.
+#[repr(align(64))]
+struct SweepTile([[f64; SWEEP_CELLS]; SWEEP_PIVOTS]);
+
+/// `cells -= f_j p_j` for the pivots `j` in `steps`, one after the other.
+#[inline(always)]
+fn sweep_cells(
+    cells: &mut [f64; SWEEP_CELLS],
+    f: &[f64; SWEEP_PIVOTS],
+    p: &SweepTile,
+    steps: impl Iterator<Item = usize>,
+) {
+    // A copy that stays in registers.
+    let mut sums = *cells;
+    for j in steps {
+        for (sum, p) in sums.iter_mut().zip(&p.0[j % SWEEP_PIVOTS]) {
+            *sum -= f[j % SWEEP_PIVOTS] * p;
+        }
+    }
+    *cells = sums;
+}
+
+/// `WithSimd` only selects the instruction set that everything inlined here is compiled for.
+impl WithSimd for PivotedSweep<'_> {
+    type Output = (usize, bool);
+
+    /// The number of pivots, and whether one was close to its floor.
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, _simd: S) -> (usize, bool) {
+        let Self { m, n, floor, swept } = self;
+        let most = (n / 8).clamp(1, SWEEP_PIVOTS);
+        let mut diagonal: Vec<f64> = (0..n).map(|i| m[i * n + i]).collect();
+        let mut waiting = WaitingPivots {
+            at: Vec::with_capacity(most),
+            columns: vec![0.0; most * n],
+            factors: vec![0.0; most * n],
+            current: vec![0.0; most * n],
+            zeros_do_nothing: m[..n * n].iter().fold(true, |all, &v| all & is_plain(v)),
+        };
+        let (mut rank, mut is_close) = (0, false);
+        loop {
+            let mut best: Option<usize> = None;
+            let mut d = 0.0f64;
+            for (k, &cell) in diagonal.iter().enumerate() {
+                if cell > d && cell > floor[k] && cell < f64::INFINITY && !swept[k] {
+                    d = cell;
+                    best = Some(k);
+                }
+            }
+            if best.is_none() || waiting.at.len() == most {
+                waiting.subtract_from(m, n);
+            }
+            let Some(k) = best else {
+                break;
+            };
+            swept[k] = true;
+            rank += 1;
+            is_close |= d < CLOSE * floor[k];
+
+            let all = waiting.at.len() * n;
+            let (columns, column) = waiting.columns.split_at_mut(all);
+            let (factors, f) = waiting.factors.split_at_mut(all);
+            let (current, now) = waiting.current.split_at_mut(all);
+            let (column, f) = (&mut column[..n], &mut f[..n]);
+            for (i, cell) in column[..k].iter_mut().enumerate() {
+                *cell = m[i * n + k];
+            }
+            column[k..].copy_from_slice(&m[k * n + k..(k + 1) * n]);
+            for (p, f) in columns.chunks_exact(n).zip(factors.chunks_exact(n)) {
+                if p[k] != 0.0 || !waiting.zeros_do_nothing {
+                    sweep_column(column, k, p, f);
+                }
+            }
+            for (&w, current) in waiting.at.iter().zip(current.chunks_exact(n)) {
+                column[w] = current[k];
+            }
+            column[k] = d;
+
+            for (f, p) in f.iter_mut().zip(&*column) {
+                *f = p / d;
+            }
+            waiting.zeros_do_nothing &= f.iter().fold(true, |all, &f| all & is_plain(f));
+            for (&w, current) in waiting.at.iter().zip(current.chunks_exact_mut(n)) {
+                if column[w] != 0.0 || !waiting.zeros_do_nothing {
+                    sweep_column(current, w, column, f);
+                }
+                current[k] = f[w];
+            }
+            now[..n].copy_from_slice(f);
+            for ((cell, p), f) in diagonal.iter_mut().zip(&*column).zip(&*f) {
+                let less = *cell - f * p;
+                *cell = if *p == 0.0 { *cell } else { less };
+            }
+            diagonal[k] = -1.0 / d;
+            waiting.at.push(k);
+        }
+        for (i, d) in diagonal.iter().enumerate() {
+            m[i * n + i] = *d;
+        }
+        (rank, is_close)
+    }
+}
+
+impl WaitingPivots {
+    /// Subtracts the pivots from the cells above the diagonal of `m`, one after the other in each
+    /// cell, and puts their own rows and columns in place.
+    #[inline(always)]
+    fn subtract_from(&mut self, m: &mut [f64], n: usize) {
+        let count = self.at.len();
+        // For each row the pivots with a nonzero cell there, and its factors.
+        let mut nonzero = vec![0u32; n];
+        let mut by_row = vec![[0.0; SWEEP_PIVOTS]; n];
+        let pivots = self
+            .columns
+            .chunks_exact(n)
+            .zip(self.factors.chunks_exact(n));
+        for (j, (column, f)) in pivots.take(count).enumerate() {
+            for (bits, p) in nonzero.iter_mut().zip(column) {
+                *bits |= u32::from(*p != 0.0) << j;
+            }
+            for (row, f) in by_row.iter_mut().zip(f) {
+                row[j] = *f;
+            }
+        }
+        let mut tile = SweepTile([[0.0; SWEEP_CELLS]; SWEEP_PIVOTS]);
+        for start in (0..n).step_by(SWEEP_CELLS) {
+            let end = (start + SWEEP_CELLS).min(n);
+            for (cells, column) in tile.0.iter_mut().zip(self.columns.chunks_exact(n)) {
+                cells[..end - start].copy_from_slice(&column[start..end]);
+            }
+            let here = if self.zeros_do_nothing {
+                nonzero[start..end].iter().fold(0, |all, bits| all | bits)
+            } else {
+                u32::MAX
+            };
+            for i in 0..end {
+                let mut left = nonzero[i] & here;
+                if left == 0 {
+                    continue;
+                }
+                let row = &mut m[i * n + start..i * n + end];
+                let mut short = [0.0; SWEEP_CELLS];
+                let is_short = row.len() < SWEEP_CELLS;
+                let cells = if is_short {
+                    short[..row.len()].copy_from_slice(row);
+                    &mut short
+                } else {
+                    row.first_chunk_mut().expect("a whole tile")
+                };
+                if left.count_ones() as usize == count {
+                    sweep_cells(cells, &by_row[i], &tile, 0..count);
+                } else {
+                    let steps = std::iter::from_fn(|| {
+                        let j = left.trailing_zeros() as usize;
+                        left &= left.wrapping_sub(1);
+                        (j < SWEEP_PIVOTS).then_some(j)
+                    });
+                    sweep_cells(cells, &by_row[i], &tile, steps);
+                }
+                if is_short {
+                    m[i * n + start..i * n + end].copy_from_slice(&short[..end - start]);
+                }
+            }
+        }
+        for (&w, current) in self.at.iter().zip(self.current.chunks_exact(n)) {
+            for (i, cell) in current[..w].iter().enumerate() {
+                m[i * n + w] = *cell;
+            }
+            m[w * n + w + 1..(w + 1) * n].copy_from_slice(&current[w + 1..]);
+        }
+        self.at.clear();
+    }
+}
+
+/// How many times its floor a pivot may be, or the other way round, for the last digits to matter.
+pub(crate) const CLOSE: f64 = 1e2;
+
 /// Stata-compatible `invsym()` generalized inverse of a symmetric PSD `n x n` matrix via
 /// complete diagonal pivoting (largest remaining positive diagonal first; ties broken by
 /// smallest index). Black-box StataNow/SE 19.5 thresholds: a pivot `k` is swept only when
@@ -1328,6 +1597,11 @@ pub(crate) fn wald(b: &[f64], v: &[f64], p: usize, idx: &[usize]) -> (f64, usize
 /// `(inv, rank)`.
 #[must_use]
 pub(crate) fn sym_invsym_pivoted(a: &[f64], n: usize) -> (Vec<f64>, usize) {
+    invsym_pivoted(a, n, SWEEP_ONE_BY_ONE)
+}
+
+/// [`sym_invsym_pivoted`], which sweeps one pivot at a time up to the size `one_by_one`.
+fn invsym_pivoted(a: &[f64], n: usize, one_by_one: usize) -> (Vec<f64>, usize) {
     const ABS_TOL: f64 = 1e-19;
     const REL_TOL: f64 = 1e-9;
     if n == 0 {
@@ -1337,9 +1611,23 @@ pub(crate) fn sym_invsym_pivoted(a: &[f64], n: usize) -> (Vec<f64>, usize) {
     symmetrize(&mut m, n);
     let orig: Vec<f64> = (0..n).map(|i| m[i * n + i]).collect();
     let mut swept = vec![false; n];
+    let (mut rank, mut is_close) = (0usize, false);
+    let mut left = n;
+    if n > one_by_one {
+        let floor = |&o: &f64| match o.is_finite() && o > ABS_TOL {
+            true => ABS_TOL.max(REL_TOL * o),
+            false => f64::INFINITY,
+        };
+        (rank, is_close) = Arch::new().dispatch(PivotedSweep {
+            m: &mut m,
+            n,
+            floor: &orig.iter().map(floor).collect::<Vec<f64>>(),
+            swept: &mut swept,
+        });
+        left = 0;
+    }
     let mut row_k = vec![0.0; n];
-    let mut rank = 0usize;
-    for _ in 0..n {
+    for _ in 0..left {
         let mut best_k: Option<usize> = None;
         let mut best_d = 0.0f64;
         for k in 0..n {
@@ -1359,10 +1647,9 @@ pub(crate) fn sym_invsym_pivoted(a: &[f64], n: usize) -> (Vec<f64>, usize) {
                 best_k = Some(k);
             }
         }
-        let Some(k) = best_k else {
-            break;
-        };
+        let Some(k) = best_k else { break };
         let d = m[k * n + k];
+        is_close |= d < CLOSE * ABS_TOL || d < CLOSE * REL_TOL * orig[k];
         swept[k] = true;
         rank += 1;
         // Materialize symmetric pivot row `k` from upper triangle so the rank-1 update sweeps
@@ -1391,6 +1678,14 @@ pub(crate) fn sym_invsym_pivoted(a: &[f64], n: usize) -> (Vec<f64>, usize) {
             *dst = rk / d;
         }
         m[k * n + k] = -1.0 / d;
+    }
+    // What is left of a column may nearly have been enough.
+    let is_clear = |k: usize| {
+        let (d, o) = (m[k * n + k], orig[k]);
+        swept[k] || d.abs() <= REL_TOL * o / CLOSE || d.abs().max(o) <= ABS_TOL / CLOSE
+    };
+    if is_close || !(0..n).all(is_clear) {
+        doubt();
     }
     let mut out = vec![0.0; n * n];
     for i in 0..n {
@@ -1468,6 +1763,11 @@ pub(crate) trait MlProblem {
     fn dim(&self) -> usize;
     fn loglik(&self, b: &[f64]) -> f64;
     fn derivs(&self, b: &[f64]) -> MlDerivs;
+
+    /// Whether the information has products with `1 - p` for probabilities `p`.
+    fn has_probabilities(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) struct MlFit {
@@ -1478,10 +1778,493 @@ pub(crate) struct MlFit {
     pub iterations: usize,
 }
 
+/// The inverse of an information matrix for a variance, with the blocks in which it was found: the
+/// sandwich also takes `p^3` operations for `p` coefficients without them.
+pub(crate) struct Bread {
+    cells: Vec<f64>,
+    blocks: Option<SparseInverse>,
+}
+
+impl From<Vec<f64>> for Bread {
+    fn from(cells: Vec<f64>) -> Self {
+        Self {
+            cells,
+            blocks: None,
+        }
+    }
+}
+
+impl From<SparseInverse> for Bread {
+    fn from(blocks: SparseInverse) -> Self {
+        Self {
+            cells: blocks.cells(),
+            blocks: Some(blocks),
+        }
+    }
+}
+
+impl std::ops::Deref for Bread {
+    type Target = Vec<f64>;
+
+    fn deref(&self) -> &Vec<f64> {
+        &self.cells
+    }
+}
+
+impl Bread {
+    /// `None` if [`invert_sym`] finds the information `a` singular.
+    pub(crate) fn of_information(a: &[f64], n: usize) -> Option<Self> {
+        match SparseInverse::of(a, n) {
+            Some(blocks) => Some(blocks.into()),
+            None => invert_sym(a, n).map(Self::from),
+        }
+    }
+
+    pub(crate) fn into_cells(self) -> Vec<f64> {
+        self.cells
+    }
+}
+
+/// [`scale_invariant_rank_row_major`] of a variance, or `None` if it is not certain to be this one.
+///
+/// [`scale_invariant_rank_row_major`]: crate::estimation::fixreg_bridge::scale_invariant_rank_row_major
+pub(crate) fn certain_rank(v: &[f64], p: usize) -> Option<usize> {
+    const SHARE: f64 = 1e-11;
+    let correlations = correlations(v, p, &(0..p).collect::<Vec<_>>())?;
+    if has_full_rank(&correlations) {
+        return Some(p);
+    }
+    let columns = correlations.col_iter();
+    let cells: Vec<f64> = columns.flat_map(|c| c.iter().copied()).collect();
+    let rounding = variance_rounding();
+    // The largest eigenvalue is at least the sum of their squares divided by their sum.
+    let at_least = cells.iter().map(|c| c * c).sum::<f64>() / p as f64;
+    // Few clusters.
+    if rounding <= 0.3 * SHARE * at_least
+        && let Some(rank) = rank_of_few_eigenvalues(&cells, p, SHARE)
+    {
+        return Some(rank);
+    }
+    let values = correlations.self_adjoint_eigenvalues(faer::Side::Lower);
+    clear_upper_avx_state();
+    let values = values.ok()?;
+    let limit = SHARE * values.iter().copied().fold(0.0, f64::max);
+    // The rounding of the decomposition itself.
+    let of_values = 4.0 * (p as f64).sqrt() * f64::EPSILON * limit / SHARE;
+    let near = of_values + rounding;
+    // Singular values, which count there, have no sign.
+    let is_clear = |value: &f64| (value.abs() - limit).abs() > near;
+    (limit > 0.0 && values.iter().all(is_clear))
+        .then(|| values.iter().filter(|value| value.abs() > limit).count())
+}
+
+/// The rank that [`sym_invsym_pivoted`] finds.
+pub(crate) fn rank_of_pivots(v: &[f64], p: usize) -> usize {
+    // A pivot has to be more than 1e-9 of its variance and more than 1e-19. With full rank each is more
+    // than 1e-10 of it times 256 or more.
+    let has_all = || {
+        let least = (0..p).map(|i| v[i * p + i]).fold(f64::INFINITY, f64::min);
+        let correlations = correlations(v, p, &(0..p).collect::<Vec<_>>());
+        least * 1e-10 * p as f64 > 1e-18 && correlations.is_some_and(|c| has_full_rank(&c))
+    };
+    if has_used_blocks() {
+        if has_all() {
+            return p;
+        }
+        if variance_rounding() > 1e-10 {
+            doubt();
+        }
+    }
+    sym_invsym_pivoted(v, p).1
+}
+
+/// `v_rc / sqrt(v_rr v_cc)` for the coefficients `idx`. `None` if one has no variance.
+fn correlations(v: &[f64], p: usize, idx: &[usize]) -> Option<faer::Mat<f64>> {
+    let scale: Vec<f64> = idx.iter().map(|&i| v[i * p + i].sqrt()).collect();
+    if !scale.iter().all(|s| (1e-14..f64::INFINITY).contains(s)) {
+        return None;
+    }
+    let q = idx.len();
+    Some(faer::Mat::from_fn(q, q, |r, c| {
+        if r == c {
+            1.0
+        } else {
+            v[idx[r] * p + idx[c]] / (scale[r] * scale[c])
+        }
+    }))
+}
+
+/// Whether all eigenvalues of the `correlations` are larger than 1e-10 times their number, the largest
+/// that one of them can be. The counts of the rank want more than 1e-11 of the largest one, or less.
+///
+/// They are if that can be taken from the diagonal and a Cholesky decomposition is still possible.
+fn has_full_rank(correlations: &faer::Mat<f64>) -> bool {
+    let mut shifted = correlations.clone();
+    for i in 0..shifted.nrows() {
+        shifted[(i, i)] -= 1e-10 * correlations.nrows() as f64;
+    }
+    let is_positive = shifted.llt(faer::Side::Lower).is_ok();
+    clear_upper_avx_state();
+    is_positive
+}
+
+/// The statistic of [`wald`] without eigenvalues, or `None` if the rank may be lower than `idx.len()`.
+fn wald_of_full_rank(b: &[f64], v: &[f64], p: usize, idx: &[usize]) -> Option<f64> {
+    use faer::prelude::Solve;
+
+    let correlations = correlations(v, p, idx)?;
+    if !has_full_rank(&correlations) {
+        return None;
+    }
+    let of_unit = |r: usize| b[idx[r]] / v[idx[r] * p + idx[r]].sqrt();
+    let b = faer::Mat::from_fn(idx.len(), 1, |r, _| of_unit(r));
+    let solved = correlations.llt(faer::Side::Lower).ok()?.solve(&b);
+    clear_upper_avx_state();
+    let products = (0..idx.len()).map(|r| b[(r, 0)] * solved[(r, 0)]);
+    let statistic: f64 = products.sum();
+    statistic.is_finite().then_some(statistic)
+}
+
+/// `factor A^-1 M A^-1` for the inverse `A^-1` of an information matrix.
+pub(crate) trait Sandwich {
+    fn cells(&self) -> &[f64];
+
+    /// Each cell of the symmetric `meat` is a sum of `count` products.
+    fn around(&self, meat: &[f64], p: usize, factor: f64, count: usize) -> Vec<f64>;
+}
+
+impl Sandwich for [f64] {
+    fn cells(&self) -> &[f64] {
+        self
+    }
+
+    fn around(&self, meat: &[f64], p: usize, factor: f64, _count: usize) -> Vec<f64> {
+        let mut v = products_around(self, meat, p, factor);
+        symmetrize(&mut v, p);
+        v
+    }
+}
+
+impl Sandwich for Vec<f64> {
+    fn cells(&self) -> &[f64] {
+        self
+    }
+
+    fn around(&self, meat: &[f64], p: usize, factor: f64, count: usize) -> Vec<f64> {
+        self[..].around(meat, p, factor, count)
+    }
+}
+
+/// `factor B M B` as the products of all cells give it, not symmetric in the last digits.
+fn products_around(bread: &[f64], meat: &[f64], p: usize, factor: f64) -> Vec<f64> {
+    let tmp = matmul(bread, meat, p, p, p);
+    let mut v = matmul(&tmp, bread, p, p, p);
+    for x in &mut v {
+        *x *= factor;
+    }
+    v
+}
+
+/// How many times larger than each variance in `v = factor B M B` the products are that add up to it, at
+/// most. They cancel if the scores of a cluster nearly add up to zero.
+fn cancellation(v: &[f64], bread: &[f64], meat: &[f64], p: usize, factor: f64) -> Vec<f64> {
+    let sizes: Vec<f64> = (0..p).map(|i| meat[i * p + i].abs().sqrt()).collect();
+    let of_row = |(i, row): (usize, &[f64])| {
+        let products = row.iter().zip(&sizes).map(|(b, size)| b.abs() * size);
+        factor * products.sum::<f64>().powi(2) / v[i * p + i]
+    };
+    bread.chunks_exact(p).enumerate().map(of_row).collect()
+}
+
+/// The largest share of a standard error in `v = B M B` that may be nothing but the rounding of the `scores`.
+/// They add up to nearly zero in every cluster if the dummies of the clusters are in the model.
+fn score_rounding(v: &[f64], bread: &[f64], scores: &DesignRows<'_>, w: &[f64], p: usize) -> f64 {
+    let mut squares = vec![0.0; p];
+    let mut add = |c: usize, score: f64| squares[c] += score * score;
+    for (i, &wi) in w.iter().enumerate() {
+        match scores.nonzero_row(i, wi) {
+            Some((cols, row)) => (cols.iter().zip(row)).for_each(|(&c, s)| add(c as usize, wi * s)),
+            None => (scores.row(i).iter().enumerate()).for_each(|(c, s)| add(c, wi * s)),
+        }
+    }
+    let share = |(i, row): (usize, &[f64])| {
+        let size: f64 = row.iter().zip(&squares).map(|(b, s)| b * b * s).sum();
+        1e-16 * (size / v[i * p + i]).sqrt()
+    };
+    let shares = bread.chunks_exact(p).enumerate().map(share);
+    shares.fold(0.0, |most, share| {
+        if share.is_nan() {
+            f64::INFINITY
+        } else {
+            share.max(most)
+        }
+    })
+}
+
+/// Leaves the command without blocks if most of the clusters are made of whole groups of rows, each group
+/// with a dummy among the `k` columns `x` of all rows of the `sample`.
+///
+/// The scores of such a cluster add up to nearly zero. What is left is rounding and what the last step has
+/// missed, and with some commands that counts for the rank of the variance so often that they would mostly
+/// have to start again.
+pub(crate) fn reject_blocks_for_groups(
+    session: &StataSession,
+    vce: &VceSpec,
+    sample: &SampleIndexMap,
+    k: usize,
+    x: &DesignRows<'_>,
+) {
+    let rows: Vec<usize> = (0..sample.n_kept()).collect();
+    if let VceSpec::Cluster(cv) = vce
+        && k >= MIN_LISTED
+        // The command reports an error itself.
+        && let Ok((ids, clusters)) = cluster_groups(session, cv, sample, &rows)
+        && clusters_are_groups(x, k, &ids, clusters)
+    {
+        reject_blocks();
+    }
+}
+
+fn clusters_are_groups(x: &DesignRows<'_>, k: usize, ids: &[usize], clusters: usize) -> bool {
+    const SEVERAL: usize = usize::MAX;
+    // The cluster in which a column is not zero.
+    let mut only: Vec<Option<usize>> = vec![None; k];
+    // The columns of each row that had one cluster until then.
+    let (mut own, mut ends) = (Vec::new(), Vec::with_capacity(ids.len()));
+    let (mut is_whole, mut whole) = (vec![true; clusters], clusters);
+    for (i, &id) in ids.iter().enumerate() {
+        let start = own.len();
+        let mut note = |c: usize| {
+            if only[c].is_none_or(|before| before == id) {
+                only[c] = Some(id);
+                own.push(c);
+            } else {
+                only[c] = Some(SEVERAL);
+            }
+        };
+        if let Some(x) = x.all_entries() {
+            let row = x[i * k..(i + 1) * k].iter().enumerate();
+            row.filter(|(_, v)| **v != 0.0).for_each(|(c, _)| note(c));
+        } else if let Some((cols, _)) = x.nonzero_row(i, 1.0) {
+            cols.iter().for_each(|&c| note(c as usize));
+        }
+        // For other clusters this is mostly clear after a few rows of each.
+        if own.len() == start && is_whole[id] {
+            is_whole[id] = false;
+            whole -= 1;
+            if 2 * whole < clusters {
+                return false;
+            }
+        }
+        ends.push(own.len());
+    }
+    let mut start = 0;
+    for (&id, &end) in ids.iter().zip(&ends) {
+        is_whole[id] &= own[start..end].iter().any(|&c| only[c] == Some(id));
+        start = end;
+    }
+    2 * is_whole.iter().filter(|&&is_whole| is_whole).count() >= clusters
+}
+
+/// Unit vectors at right angles to each other, for the few directions in which the correlations in `v` have
+/// nearly all of their size. None if there are many. `scale` is one over the standard errors.
+fn strong_directions(v: &[f64], scale: &[f64], p: usize) -> Vec<Vec<f64>> {
+    let correlations: Vec<f64> = (0..p * p)
+        .map(|at| v[at] * scale[at / p] * scale[at % p])
+        .collect();
+    let mut directions: Vec<Vec<f64>> = Vec::new();
+    for mut x in narrow_factor(&correlations, p, 64, |left, _| left <= 1e-6).unwrap_or_default() {
+        for _ in 0..2 {
+            leave_out(&mut x, &directions);
+            let length = x.iter().map(|x| x * x).sum::<f64>().sqrt();
+            x.iter_mut().for_each(|x| *x /= length);
+        }
+        directions.push(x);
+    }
+    directions
+}
+
+fn leave_out(x: &mut [f64], directions: &[Vec<f64>]) {
+    for direction in directions {
+        let share: f64 = x.iter().zip(direction).map(|(x, d)| x * d).sum();
+        x.iter_mut()
+            .zip(direction)
+            .for_each(|(x, d)| *x -= share * d);
+    }
+}
+
+/// How far rounding can have moved an eigenvalue of the correlations in the variance `v = factor B M B`,
+/// where a cell of `M` is a sum of `count` products and `products` are those of [`products_around`].
+///
+/// Where the scores of some columns add up to zero, as those of all dummies and the constant do, large
+/// numbers cancel, and the eigenvalue of that direction is nothing but rounding. How large that is
+/// differs by many powers of ten. So this tries out what changes of `M` in its last digits do. The rounding
+/// of the two products after it shows in how far they are from symmetric. What either does to eigenvalues
+/// that are large anyway does not count.
+fn sandwich_rounding(
+    v: &[f64],
+    bread: &[f64],
+    meat: &[f64],
+    p: usize,
+    factor: f64,
+    count: usize,
+    products: &[f64],
+) -> f64 {
+    let scale: Vec<f64> = (0..p).map(|i| 1.0 / v[i * p + i].sqrt()).collect();
+    let scaled = |x: &[f64]| -> Vec<f64> { x.iter().zip(&scale).map(|(x, s)| x * s).collect() };
+    let by_bread = |x: &[f64]| {
+        let mut out = vec![0.0; p];
+        for (row, x) in bread.chunks_exact(p).zip(x) {
+            out.iter_mut().zip(row).for_each(|(out, b)| *out += b * x);
+        }
+        out
+    };
+    // Longer sums round more. The other products do too, so there is a least size.
+    let unit = f64::EPSILON * (count as f64 / 256.0).sqrt().max(0.5);
+    let sizes: Vec<f64> = (0..p).map(|i| meat[i * p + i].abs().sqrt()).collect();
+    // `x` times a symmetric matrix of random changes, the same ones for the same seed.
+    let by_change = |x: &[f64], seed: u64| {
+        let mut out = vec![0.0; p];
+        let mut random = seed;
+        for r in 0..p {
+            let mut sum = 0.0;
+            for c in r..p {
+                if meat[r * p + c] != 0.0 {
+                    random = (random.wrapping_mul(6_364_136_223_846_793_005))
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    // Between -2 and 2.
+                    let times = random.cast_signed() as f64 / (1_u64 << 62) as f64;
+                    let change = times * unit * sizes[r] * sizes[c];
+                    sum += change * x[c];
+                    if r != c {
+                        out[c] += change * x[r];
+                    }
+                }
+            }
+            out[r] += sum;
+        }
+        out
+    };
+    // `x` times half the difference between the products and their transpose.
+    let by_asymmetry = |x: &[f64]| {
+        let mut out = vec![0.0; p];
+        for (r, row) in products.chunks_exact(p).enumerate() {
+            out[r] += 0.5 * row.iter().zip(x).map(|(cell, x)| cell * x).sum::<f64>();
+            let half = 0.5 * x[r];
+            out.iter_mut()
+                .zip(row)
+                .for_each(|(out, cell)| *out -= half * cell);
+        }
+        out
+    };
+    let strong = strong_directions(v, &scale, p);
+    // The largest absolute eigenvalue, or a bit less.
+    let largest = |times: &dyn Fn(&[f64]) -> Vec<f64>| {
+        let mut x: Vec<f64> = (0..p).map(|i| 1.0 + (i % 7) as f64).collect();
+        leave_out(&mut x, &strong);
+        let mut length = f64::NAN;
+        for _ in 0..8 {
+            length = x.iter().map(|x| x * x).sum::<f64>().sqrt();
+            // Symmetric products, or no direction left.
+            if length == 0.0 {
+                break;
+            }
+            x.iter_mut().for_each(|x| *x /= length);
+            x = scaled(&times(&scaled(&x)));
+            leave_out(&mut x, &strong);
+            length = x.iter().map(|x| x * x).sum::<f64>().sqrt();
+        }
+        length
+    };
+    let of_meat = [1, 2, 3].map(|seed| {
+        let times = |x: &[f64]| by_bread(&by_change(&by_bread(x), seed));
+        factor * largest(&times)
+    });
+    let of_products = largest(&by_asymmetry);
+    if of_meat.iter().any(|trial| trial.is_nan()) || of_products.is_nan() {
+        return f64::INFINITY;
+    }
+    // These are samples of what rounding may do.
+    3.0 * (of_meat.into_iter().fold(0.0, f64::max) + of_products)
+}
+
+impl Sandwich for Bread {
+    fn cells(&self) -> &[f64] {
+        &self.cells
+    }
+
+    fn around(&self, meat: &[f64], p: usize, factor: f64, count: usize) -> Vec<f64> {
+        match &self.blocks {
+            Some(blocks) => {
+                let v = blocks.sandwich(meat, factor);
+                let times = cancellation(&v, &self.cells, meat, p, factor);
+                // A variance may be nothing but rounding, and its correlations are noise. Not true for a
+                // missing value either.
+                if !times.iter().all(|t| (0.0..=1e9).contains(t)) {
+                    doubt();
+                }
+                let all: Vec<usize> = (0..p).collect();
+                if correlations(&v, p, &all).is_some_and(|c| has_full_rank(&c)) {
+                    return v;
+                }
+                // Rounding can count for a lower rank, that of the products of all cells.
+                let mut of_cells = products_around(&self.cells, meat, p, factor);
+                note_variance_rounding(sandwich_rounding(
+                    &v,
+                    &self.cells,
+                    meat,
+                    p,
+                    factor,
+                    count,
+                    &of_cells,
+                ));
+                symmetrize(&mut of_cells, p);
+                of_cells
+            }
+            None => self.cells.around(meat, p, factor, count),
+        }
+    }
+}
+
+/// The inverse of an information matrix for the steps of Newton's method.
+pub(crate) enum InverseInformation {
+    Cells(Vec<f64>),
+    Blocks(SparseInverse),
+}
+
+impl InverseInformation {
+    /// `None` if [`invert_sym`] finds the matrix singular.
+    pub(crate) fn of(a: &[f64], n: usize) -> Option<Self> {
+        match SparseInverse::of(a, n) {
+            Some(blocks) => Some(Self::Blocks(blocks)),
+            None => invert_sym(a, n).map(Self::Cells),
+        }
+    }
+
+    pub(crate) fn times(&self, v: &[f64]) -> Vec<f64> {
+        match self {
+            Self::Cells(cells) => mat_vec(cells, v, v.len()),
+            Self::Blocks(blocks) => blocks.times(v),
+        }
+    }
+
+    /// [`Self::of`] for the information of a `problem`.
+    fn of_problem(problem: &dyn MlProblem, d: &MlDerivs, p: usize) -> Option<Self> {
+        let inverse = Self::of(&d.neg_h, p);
+        if let Some(Self::Blocks(blocks)) = &inverse
+            && problem.has_probabilities()
+            && blocks.may_be_rounding()
+        {
+            doubt();
+        }
+        inverse
+    }
+}
+
 /// `inv` is the inverse of `d.neg_h`.
-fn newton_step(d: &MlDerivs, inv: Option<&[f64]>, p: usize) -> Vec<f64> {
+fn newton_step(d: &MlDerivs, inv: Option<&InverseInformation>, p: usize) -> Vec<f64> {
     if let Some(inv) = inv {
-        let step = mat_vec(inv, &d.grad, p);
+        let step = inv.times(&d.grad);
         // Only an ascent direction is usable.
         let slope: f64 = step.iter().zip(&d.grad).map(|(a, b)| a * b).sum();
         if slope >= 0.0 && step.iter().all(|s| s.is_finite()) {
@@ -1502,15 +2285,16 @@ pub(crate) fn maximize(
     cancel: &CancelToken,
 ) -> Result<MlFit, SessionError> {
     let p = problem.dim();
+    let _cells = small_model(p);
     let mut fit = maximize_as_ml(problem, b0, max_iter, &MlTolerances::DEFAULT, cancel)?;
     if fit.converged {
         // Polishing steps (not counted in `e(ic)`).
         for _ in 0..4 {
-            let Some(inv) = invert_sym(&fit.derivs.neg_h, p) else {
+            let Some(inv) = InverseInformation::of_problem(problem, &fit.derivs, p) else {
                 break;
             };
             let (b, cur) = (&fit.b, &fit.derivs);
-            let step = mat_vec(&inv, &cur.grad, p);
+            let step = inv.times(&cur.grad);
             let b_new: Vec<f64> = b.iter().zip(&step).map(|(x, s)| x + s).collect();
             let next = problem.derivs(&b_new);
             if !(next.ll.is_finite() && next.ll >= cur.ll - 1e-10 * cur.ll.abs().max(1.0)) {
@@ -1545,17 +2329,21 @@ pub(crate) fn maximize_as_ml(
     cancel: &CancelToken,
 ) -> Result<MlFit, SessionError> {
     let p = problem.dim();
+    let _cells = small_model(p);
+    tolerances.reject_blocks_if_tight();
+    let mut decisions = Decisions::default();
+    let mut drift = Drift::new(problem.has_probabilities());
     let mut b = b0;
     let mut cur = problem.derivs(&b);
     if !cur.ll.is_finite() {
         return Err(SessionError::runtime(1400, "initial values not feasible"));
     }
-    let mut cur_inv = invert_sym(&cur.neg_h, p);
+    let mut cur_inv = InverseInformation::of_problem(problem, &cur, p);
     let mut converged = false;
     let mut iterations = 0usize;
     for it in 1..=max_iter {
         cancel.check()?;
-        let step = newton_step(&cur, cur_inv.as_deref(), p);
+        let step = newton_step(&cur, cur_inv.as_ref(), p);
         let mut scale = 1.0;
         let mut b_new: Vec<f64>;
         let mut ll_new;
@@ -1563,7 +2351,9 @@ pub(crate) fn maximize_as_ml(
         loop {
             b_new = b.iter().zip(&step).map(|(x, s)| x + scale * s).collect();
             ll_new = problem.loglik(&b_new);
-            if ll_new.is_finite() && ll_new >= cur.ll - 1e-12 * cur.ll.abs().max(1.0) {
+            if ll_new.is_finite()
+                && decisions.is_no_loss(ll_new, cur.ll, 1e-12 * cur.ll.abs().max(1.0))
+            {
                 break;
             }
             halvings += 1;
@@ -1585,7 +2375,7 @@ pub(crate) fn maximize_as_ml(
                 let ll_trial = problem.loglik(&trial);
                 // At the top the sums only differ by rounding. Stata keeps the full step there.
                 let rounding = 4.0 * f64::EPSILON * ll_new.abs();
-                if !(ll_trial.is_finite() && ll_trial > ll_new + rounding) {
+                if !(ll_trial.is_finite() && decisions.is_gain(ll_trial, ll_new + rounding)) {
                     break;
                 }
                 best_scale = trial_scale;
@@ -1593,36 +2383,40 @@ pub(crate) fn maximize_as_ml(
                 ll_new = ll_trial;
                 increment *= 2.0;
             }
+            scale = best_scale;
         }
         if !ll_new.is_finite() {
             break;
         }
         let next = problem.derivs(&b_new);
+        drift.step((&b, &cur.neg_h), (&b_new, &next.neg_h), scale);
         iterations = it;
         // A loss within rounding is no change, so that a tolerance of zero can be met.
-        let ltol = (next.ll - cur.ll).max(0.0) / (cur.ll.abs() + 1.0) <= tolerances.likelihood;
-        let tol = b_new
+        let gain = (next.ll - cur.ll).max(0.0) / (cur.ll.abs() + 1.0);
+        let change = b_new
             .iter()
             .zip(&b)
             .map(|(n, o)| (n - o).abs() / (o.abs() + 1.0))
-            .fold(0.0, f64::max)
-            <= tolerances.coefficients;
-        let next_inv = invert_sym(&next.neg_h, p);
-        // Black-box Stata 19.5: a coefficient so far out that its information is lost to rounding does
-        // not count.
-        let inv = next_inv.as_deref().map_or_else(
-            || std::borrow::Cow::Owned(sym_invsym_pivoted(&next.neg_h, p).0),
-            std::borrow::Cow::Borrowed,
-        );
-        let g = &next.grad;
-        let v = mat_vec(&inv, g, p);
-        let size = g.iter().zip(&v).map(|(a, c)| a * c).sum::<f64>().abs();
-        let nrtol = size < tolerances.scaled_gradient;
+            .fold(0.0, f64::max);
+        let is_small = decisions.is_at_most(gain, tolerances.likelihood)
+            || decisions.is_at_most(change, tolerances.coefficients);
+        let next_inv = InverseInformation::of_problem(problem, &next, p);
+        converged = is_small && {
+            let g = &next.grad;
+            // Black-box Stata 19.5: a coefficient so far out that its information is lost to rounding
+            // does not count.
+            let v = match &next_inv {
+                Some(inv) => inv.times(g),
+                None => mat_vec(&sym_invsym_pivoted(&next.neg_h, p).0, g, p),
+            };
+            let size = g.iter().zip(&v).map(|(a, c)| a * c).sum::<f64>().abs();
+            decisions.is_below(size, tolerances.scaled_gradient)
+        };
+        settled()?;
         b = b_new;
         cur = next;
         cur_inv = next_inv;
-        if (ltol || tol) && nrtol {
-            converged = true;
+        if converged {
             break;
         }
     }
@@ -1645,7 +2439,7 @@ pub(crate) fn maximize_as_ml(
 /// `c = G / (G - 1)` (`0` for a single cluster).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sandwich(
-    bread: &[f64],
+    bread: &(impl Sandwich + ?Sized),
     p: usize,
     scores: &[f64],
     w: &[f64],
@@ -1653,13 +2447,18 @@ pub(crate) fn sandwich(
     clusters: Option<(&[usize], usize)>,
     n_eff: f64,
 ) -> Vec<f64> {
-    let scores = DesignRows::all(scores, w.len(), p);
+    // With hundreds of dummies most of the scores are zero.
+    let scores = if p >= 256 {
+        DesignRows::of(scores, w.len(), p, 1)
+    } else {
+        DesignRows::all(scores, w.len(), p)
+    };
     sandwich_rows(bread, p, &scores, w, weight_kind, clusters, n_eff)
 }
 
 /// [`sandwich`] with scores that may leave out their zeros.
 pub(crate) fn sandwich_rows(
-    bread: &[f64],
+    bread: &(impl Sandwich + ?Sized),
     p: usize,
     scores: &DesignRows<'_>,
     w: &[f64],
@@ -1675,7 +2474,13 @@ pub(crate) fn sandwich_rows(
                 let dst = &mut sums[ids[i] * p..(ids[i] + 1) * p];
                 scores.add_row(i, wi, 1.0, dst);
             }
-            meat = DesignRows::all(&sums, g, p).weighted_xtx(&vec![1.0; g]);
+            // Hundreds of dummies have a value in few of the clusters each.
+            let sums = if p >= 256 && scores.leaves_out_zeros() {
+                DesignRows::of(&sums, g, p, 1)
+            } else {
+                DesignRows::all(&sums, g, p)
+            };
+            meat = sums.weighted_xtx(&vec![1.0; g]);
             let gf = g as f64;
             if g <= 1 { 0.0 } else { gf / (gf - 1.0) }
         }
@@ -1694,12 +2499,18 @@ pub(crate) fn sandwich_rows(
             }
         }
     };
-    let tmp = matmul(bread, &meat, p, p, p);
-    let mut v = matmul(&tmp, bread, p, p, p);
-    for x in &mut v {
-        *x *= factor;
+    let count = clusters.map_or(w.len(), |(_, g)| g);
+    let v = bread.around(&meat, p, factor, count);
+    if clusters.is_some() && has_used_blocks() {
+        let share = score_rounding(&v, bread.cells(), scores, w, p);
+        // The correlations of such a coefficient are noise.
+        if share > 1e-6 {
+            doubt();
+        }
+        // The root of an eigenvalue moves by that much, and the limit is at most 1e-11 times their number.
+        let root = (1e-11 * p as f64).sqrt();
+        note_variance_rounding(variance_rounding() + 2.0 * root * share);
     }
-    symmetrize(&mut v, p);
     v
 }
 
@@ -1715,7 +2526,7 @@ pub(crate) fn opg_variance(
     } else {
         w.iter().map(|&wi| wi * wi).collect()
     };
-    invert_sym(&scores.weighted_xtx(&ci_w), p)
+    Bread::of_information(&scores.weighted_xtx(&ci_w), p).map(Bread::into_cells)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4389,6 +5200,69 @@ mod tests {
     }
 
     #[test]
+    fn sweeps_of_many_pivots_match_one_pivot_at_a_time_bit_by_bit() {
+        // Numbers from 0 to 1 without a pattern that a sweep could show.
+        let noise = |k: usize| (k as f64 * 0.754_877_666_246_692_8 + 0.31).sin().abs() * 97.0 % 1.0;
+        let rows = |n: usize, count: usize, cell: &dyn Fn(usize, usize) -> f64| {
+            let mut a = vec![0.0; n * n];
+            for r in 0..count {
+                let row: Vec<f64> = (0..n).map(|c| cell(r, c)).collect();
+                for (i, x) in row.iter().enumerate().filter(|(_, x)| **x != 0.0) {
+                    for (cell, y) in a[i * n..].iter_mut().zip(&row) {
+                        *cell += x * y;
+                    }
+                }
+            }
+            a
+        };
+        let limit = SWEEP_ONE_BY_ONE;
+        for n in [2, 9, 31, limit + 1, 2 * SWEEP_CELLS, 4 * SWEEP_CELLS, 151] {
+            let full = |r: usize, c: usize| noise(r * n + c) - 0.5;
+            // A constant, a variable, and one dummy of two factors.
+            let dummies = |r: usize, c: usize| match c {
+                0 => 1.0,
+                1 => noise(r) - 0.5,
+                _ => f64::from(u8::from(c == 2 + r % (n / 2) || c == n / 2 + 1 + r * r % n)),
+            };
+            let near = |r: usize, c: usize| match (c / 5).abs_diff(r / 9 % (n / 5 + 1)) {
+                0 => noise(r * n + c) - 0.4,
+                _ => 0.0,
+            };
+            let mut signs = rows(n, n, &dummies);
+            for (k, cell) in signs.iter_mut().enumerate() {
+                if *cell == 0.0 && noise(k) < 0.7 {
+                    *cell = -0.0;
+                }
+            }
+            for k in 0..n * n {
+                signs[k] = signs[k / n + k % n * n];
+            }
+            let mut broken = rows(n, n, &full);
+            broken[n - 1] = f64::NAN;
+            broken[n * (n - 1)] = f64::NAN;
+            broken[n * n - 1] = f64::INFINITY;
+            let designs = [
+                ("full rank", rows(n, 2 * n, &full)),
+                ("low rank", rows(n, n / 3 + 1, &full)),
+                ("dummies", rows(n, 6 * n, &dummies)),
+                ("few neighbours", rows(n, 5 * n, &near)),
+                ("negative zeros", signs),
+                ("not finite", broken),
+                ("no pivots", vec![0.0; n * n]),
+            ];
+            for (name, a) in designs {
+                let (many, many_rank) = invsym_pivoted(&a, n, 0);
+                let (one, one_rank) = invsym_pivoted(&a, n, n);
+                assert_eq!(many_rank, one_rank, "{name}, n={n}");
+                for (k, (x, y)) in many.iter().zip(&one).enumerate() {
+                    let same = x.to_bits() == y.to_bits() || x.is_nan() && y.is_nan();
+                    assert!(same, "{name}, n={n}, cell {k}: {x:e} and {y:e}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn aie279_m9_invert_is_bit_identical_to_full_row_gauss_jordan() {
         fn reference(a: &[f64], n: usize) -> Option<Vec<f64>> {
             let mut m = a.to_vec();
@@ -4606,6 +5480,92 @@ mod tests {
         }
         for i in 0..p * p {
             assert!((v_cl[i] - v_ref[i]).abs() < 1e-11);
+        }
+    }
+
+    #[test]
+    fn rounding_of_a_variance_is_seen_where_large_numbers_cancel() {
+        // More than there can be strong directions.
+        let p = 80;
+        let unit = |i: usize, j: usize| f64::from(u8::from(i == j));
+        let cells = |of: &dyn Fn(usize, usize) -> f64| -> Vec<f64> {
+            (0..p * p).map(|at| of(at / p, at % p)).collect()
+        };
+        let rounding = |bread: &[f64], meat: &[f64], count: usize| {
+            let v = bread.around(meat, p, 1.0, count);
+            sandwich_rounding(&v, bread, meat, p, 1.0, count, &v)
+        };
+        let plain = rounding(&cells(&unit), &cells(&unit), 20);
+        assert!(plain > 1e-16 && plain < 1e-14, "{plain:e}");
+        // Products that are not symmetric.
+        let ones = cells(&unit);
+        let mut products = ones.clone();
+        products[1] += 2e-12;
+        let uneven = sandwich_rounding(&ones, &ones, &ones, p, 1.0, 20, &products);
+        assert!((uneven - plain - 3e-12).abs() < 1e-15, "{uneven:e}");
+        // The scores of the first two columns nearly add up to zero, and the variances want their sum.
+        let of_two = |i: usize, j: usize| i < 2 && j < 2;
+        let bread = cells(&|i, j| {
+            if of_two(i, j) {
+                1.0 + 1e-4 * unit(i, j)
+            } else {
+                unit(i, j)
+            }
+        });
+        let meat = cells(&|i, j| match of_two(i, j) {
+            true if i != j => -1.0,
+            _ => unit(i, j),
+        });
+        let cancelled = rounding(&bread, &meat, 20);
+        assert!(
+            cancelled > 1e5 * plain && cancelled < 1e10 * plain,
+            "{cancelled:e}"
+        );
+        // Long sums round more.
+        let long = rounding(&bread, &meat, 25_600);
+        assert!((long / cancelled - 20.0).abs() < 1e-6, "{long:e}");
+        // Nearly all variance is from the first column, and nothing cancels.
+        let bread = cells(&|i, j| if i == 0 || j == 0 { 1.0 } else { unit(i, j) });
+        let meat = cells(&|i, j| {
+            if i == 0 {
+                1e6 * unit(i, j)
+            } else {
+                1e-6 * unit(i, j)
+            }
+        });
+        let strong = rounding(&bread, &meat, 2_560_000);
+        assert!(strong > 0.0 && strong < 1e-14, "{strong:e}");
+        let missing = cells(&|_, _| f64::NAN);
+        assert_eq!(rounding(&bread, &missing, 20), f64::INFINITY);
+    }
+
+    #[test]
+    fn clusters_of_whole_groups_are_found() {
+        // Eight groups of six rows with a dummy for all but the first, and a regressor.
+        let (n, k) = (48, 8);
+        let group = |i: usize| i % 8;
+        let mut x = vec![0.0; n * k];
+        for i in 0..n {
+            x[i * k] = i as f64;
+            if group(i) > 0 {
+                x[i * k + group(i)] = 1.0;
+            }
+        }
+        let rows = DesignRows::nonzero_of(&x, n, k);
+        let is_found = |rows: &DesignRows<'_>, cluster: &dyn Fn(usize) -> usize| {
+            let ids: Vec<usize> = (0..n).map(cluster).collect();
+            clusters_are_groups(rows, k, &ids, ids.iter().max().unwrap() + 1)
+        };
+        for rows in [&rows, &DesignRows::all(&x, n, k)] {
+            assert!(is_found(rows, &group));
+            assert!(is_found(rows, &|i| group(i) / 2));
+            assert!(!is_found(rows, &|i| i / 6));
+            assert!(!is_found(rows, &|i| i));
+            // The last rows are in other clusters. Then four of eight clusters are whole groups, or three:
+            // the first group has no dummy.
+            let but_the_last = |rows: usize| move |i: usize| (i + usize::from(i >= n - rows)) % 8;
+            assert!(is_found(rows, &but_the_last(3)));
+            assert!(!is_found(rows, &but_the_last(4)));
         }
     }
 }

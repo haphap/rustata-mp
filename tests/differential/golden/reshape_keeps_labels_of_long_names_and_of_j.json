@@ -1,0 +1,421 @@
+{
+  "schema_version": 1,
+  "case_id": "reshape_keeps_labels_of_long_names_and_of_j",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 6,
+      "variables": [
+        {
+          "name": "id",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": null,
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 3.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 3.0
+              }
+            }
+          ]
+        },
+        {
+          "name": "t",
+          "storage_type": {
+            "kind": "byte"
+          },
+          "label": "Label of t",
+          "display_format": "%8.0g",
+          "value_label_name": "T",
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            }
+          ]
+        },
+        {
+          "name": "y",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": "Label of y",
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 4.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 3.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 6.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 5.0
+              }
+            }
+          ]
+        },
+        {
+          "name": "abcdefghijklmnopqrstuvwxyz1",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": "Label of z1",
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            }
+          ]
+        },
+        {
+          "name": "abcdefghijklmnopqrstuvwxyz2",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": null,
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            }
+          ]
+        },
+        {
+          "name": "abcdefghijklmnopqrstu",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": "Label of u",
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 4.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 3.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 6.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 5.0
+              }
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [
+        {
+          "target": "_dta",
+          "name": "ReS_Xij",
+          "value": "y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_Xij_long1",
+          "value": "y"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_Xij_long2",
+          "value": "abcdefghijklmnopqrstuvwxyz1"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_Xij_long3",
+          "value": "abcdefghijklmnopqrstuvwxyz2"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_Xij_long4",
+          "value": "abcdefghijklmnopqrstu"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_Xij_n",
+          "value": "4"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_Xij_wide1",
+          "value": "y1 y2"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_Xij_wide2",
+          "value": "abcdefghijklmnopqrstuvwxyz11 abcdefghijklmnopqrstuvwxyz12"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_Xij_wide3",
+          "value": "abcdefghijklmnopqrstuvwxyz21 abcdefghijklmnopqrstuvwxyz22"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_Xij_wide4",
+          "value": "abcdefghijklmnopqrstu1 abcdefghijklmnopqrstu2"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_i",
+          "value": "id"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_j",
+          "value": "t"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_str",
+          "value": "0"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_ver",
+          "value": "v.2"
+        },
+        {
+          "target": "_dta",
+          "name": "__XijVarLabTotal",
+          "value": "2"
+        }
+      ],
+      "sort_keys": [
+        "id",
+        "t"
+      ],
+      "unordered_tie_keys": null
+    },
+    "stdout": "reshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(t)\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape long\n  rc 0, labels: T later\n  _dta[__XijVarLabTotal] = 2\n  id %9.0g [] \n  t %10.0g [T] Label of t\n  y %9.0g [] Label of y\n  abcdefghijklmnopqrstu %9.0g [] Label of u\n  abcdefghijklmnopqrstuvwxyz1 %9.0g [] Label of z1\n  abcdefghijklmnopqrstuvwxyz2 %9.0g [] \nT:\n           2 changed\nreshape wide\n  rc 0, labels: \n  _dta[__JValLab] =  2 `\"changed\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstuvwxyz2 New label\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape long abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(when)\n  rc 0, labels: T\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape wide\n  rc 0, labels: \n  _dta[__JValLab] =  2 `\"changed\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz2 New label\n  _dta[__XijVarLabTotal] = 1\n  _dta[__XijVarLaby] = Label of y\nreshape long abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(text) string\n  rc 198, labels: \n  _dta[__JValLab] =  2 `\"changed\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz2 New label\n  _dta[__XijVarLabTotal] = 1\n  _dta[__XijVarLaby] = Label of y\n  id %9.0g [] \n  abcdefghijklmnopqrstu1 %9.0g [] 1 abcdefghijklmnopqrstu\n  abcdefghijklmnopqrstuvwxyz21 %9.0g [] 1 abcdefghijklmnopqrstuvwxyz2\n  abcdefghijklmnopqrstu2 %9.0g [] 2 abcdefghijklmnopqrstu\n  abcdefghijklmnopqrstuvwxyz22 %9.0g [] 2 abcdefghijklmnopqrstuvwxyz2\nreshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(t)\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape long\n  rc 0, labels: T\n  _dta[__XijVarLabTotal] = 2\n  id %9.0g [] \n  t %15.0g [T] Label of t\n  y %9.0g [] Label of y\n  abcdefghijklmnopqrstuvwxyz1 %9.0g [] Label of z1\n  abcdefghijklmnopqrstuvwxyz2 %9.0g [] \n  abcdefghijklmnopqrstu %9.0g [] Label of u\nT:\n          -3 negative\n           1 one\n           2 a \"quoted\" text\nreshape wide\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstuvwxyz2 New label\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape long abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(when)\n  rc 0, labels: T\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape wide\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz2 New label\n  _dta[__XijVarLabTotal] = 1\n  _dta[__XijVarLaby] = Label of y\nreshape long abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(text) string\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__XijVarLabTotal] = 1\n  _dta[__XijVarLaby] = Label of y\n  id %9.0g [] \n  text %9s [] Label of t\n  abcdefghijklmnopqrstuvwxyz2 %9.0g [] New label\n  abcdefghijklmnopqrstu %9.0g [] \nreshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(t)\n  rc 9, labels: T unused\n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2, i(id) j(t)\n  rc 9, labels: T unused\n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLabTotal] = 1\n  _dta[__XijVarLaby] = Label of y\nreshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(t)\n  rc 498, labels: T unused\nreshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(t)\n  rc 0, labels: \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape long\n  rc 0, labels: \n  _dta[__XijVarLabTotal] = 2\n  id %9.0g [] \n  t %8.0g [T] Label of t\n  y %9.0g [] Label of y\n  abcdefghijklmnopqrstuvwxyz1 %9.0g [] Label of z1\n  abcdefghijklmnopqrstuvwxyz2 %9.0g [] \n  abcdefghijklmnopqrstu %9.0g [] Label of u\n",
+    "output_files": {},
+    "completed": true
+  }
+}

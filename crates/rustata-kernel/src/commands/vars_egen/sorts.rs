@@ -214,6 +214,9 @@ fn few_rows_in_order(n_obs: usize, rows: &[usize], values: &[StataNum]) -> bool 
 
 /// Percentiles sort the values of the sample.
 fn count_value_sort(session: &StataSession, call: &EgenCall) {
+    if let Some(whole) = call.whole.get() {
+        return session.inner_value_sort(whole.numbers.iter().copied());
+    }
     if let Some((_, values)) = argument_in_few_rows(session, call, false) {
         return session.inner_value_sort(values.into_iter().filter_map(StataNum::finite));
     }
@@ -401,15 +404,19 @@ fn count_mode_sorts_in_sample(session: &StataSession, call: &EgenCall, by: &[usi
 
 /// The rows of `duplicates` in the order in which its first sort leaves them: those out of the
 /// sample, then the groups of equal rows.
+///
+/// These groups are known, and they say almost always which sorts have work: nothing is sorted
+/// again to find that out.
 struct SortedCopies<'a> {
     session: &'a StataSession,
     keys: Vec<usize>,
-    /// The rows out of the sample, in rising order.
-    others: Vec<usize>,
+    mask: &'a [bool],
+    /// The rows out of the sample, equal ones together, too.
+    others: RowGroups,
     groups: &'a RowGroups,
 }
 
-/// What `duplicates` sorts before it drops rows. `sampled` says whether there is an `if` or `in`.
+/// What `duplicates` sorts before it drops rows.
 pub(super) fn count_duplicates_sorts(
     session: &StataSession,
     command: &str,
@@ -421,104 +428,128 @@ pub(super) fn count_duplicates_sorts(
     if groups.is_empty() {
         return;
     }
+    let keys = indices(data, vars);
+    if command.starts_with('t') {
+        return session.inner_sort_of_sample(mask, &keys);
+    }
+    let others: Vec<usize> = (0..mask.len()).filter(|&row| !mask[row]).collect();
     let rows = SortedCopies {
         session,
-        keys: indices(data, vars),
-        others: (0..mask.len()).filter(|&row| !mask[row]).collect(),
+        others: match others.is_empty() {
+            true => RowGroups::empty(),
+            false => data.group_rows_sorted_with_threads(&keys, &others, session.processors()),
+        },
+        keys,
+        mask,
         groups,
     };
     match command.as_bytes().first() {
-        Some(b't') => session.inner_sort_of_sample(mask, &rows.keys),
-        Some(b'r') => {
-            rows.count_report_sorts(mask);
-        }
+        Some(b'r') => rows.count_report_sorts(),
         _ if groups.len() == groups.total_rows() => {
-            // Without copies the data are sorted and put back.
-            let (keys, by_row) = rows.keys_and_row(mask);
-            let (by_keys, row) = by_row.split_at(by_row.len() - 1);
-            session.inner_sorts_in_turn(keys, &[by_keys, &by_row, row]);
+            // Without copies the data are sorted, also by the number of the row, and put back.
+            if !rows.in_order() {
+                rows.count_sorts_by_keys_and_row();
+                session.skip_sort(mask.len());
+            }
         }
         Some(b'd') => {
-            rows.count_sorts_of_copies(mask);
+            rows.count_sorts_of_copies();
             rows.count_return_of_kept_rows();
         }
-        _ => rows.count_sorts_of_copies(mask),
+        _ => rows.count_sorts_of_copies(),
     }
 }
 
 impl SortedCopies<'_> {
-    /// `duplicates report` sorts by the variables, by the number of copies, and by the variables and
-    /// the number of the row. The rows out of the sample come first, and also have copies.
-    fn count_report_sorts(&self, mask: &[bool]) {
-        let session = self.session;
-        let data = session.dataset();
-        let n = data.n_obs();
-        let threads = session.processors();
-        let mut copies = vec![PackedLong::finite(0); n];
-        let others = data.group_rows_sorted_with_threads(&self.keys, &self.others, threads);
-        for group in self.groups.iter().chain(others.iter()) {
-            for &row in group {
-                copies[row] = PackedLong::finite(group.len() as i32);
-            }
-        }
-        let (keys, by_row) = self.keys_and_row(mask);
-        let copies = StataVariable::new("copies", ColumnData::Long(copies.into()));
-        let keys = sort_keys(n, keys.variables().iter().cloned().chain([copies]));
-        let by_keys = &by_row[..by_row.len() - 1];
-        session.inner_sorts_in_turn(keys, &[by_keys, &[0, by_row.len()], &by_row]);
+    /// All groups of equal rows: those out of the sample come first.
+    fn all_groups(&self) -> impl Iterator<Item = &[usize]> {
+        self.others.iter().chain(self.groups)
     }
 
-    /// The sample, the variables and the number of the row, and the numbers of these keys.
-    fn keys_and_row(&self, mask: &[bool]) -> (StataDataset, Vec<usize>) {
-        let data = self.session.dataset();
-        let row_numbers = (0..mask.len()).map(|row| PackedLong::finite(row as i32));
-        let numbers = ColumnData::Long(row_numbers.collect::<Vec<_>>().into());
+    /// Whether the first sort finds the rows in order.
+    fn in_order(&self) -> bool {
+        self.others.is_empty() && self.groups.is_identity()
+            || (self.all_groups().flatten().enumerate()).all(|(place, &row)| place == row)
+    }
+
+    /// The first sort, of rows that are not in order, and a sort by the same variables and the
+    /// number of the row: it has work where the first one left equal rows in another order.
+    fn count_sorts_by_keys_and_row(&self) {
+        /// So many pairs of equal rows do not all come in order by chance.
+        const ENOUGH: usize = 40;
+        let (session, rows) = (self.session, self.mask.len());
+        let mut pairs = 0;
+        let mut sizes = self.all_groups().map(<[usize]>::len);
+        let many = sizes.any(|size| {
+            pairs += size / 2;
+            pairs >= ENOUGH
+        });
+        if many || pairs == 0 {
+            let sorts = if many { 2 } else { 1 };
+            return session.skip_sort(sorts * rows);
+        }
+        let data = session.dataset();
         let keys = self.keys.iter().map(|&k| data.variables()[k].clone());
-        let keys = [StataVariable::new("sample", byte_column(mask))]
-            .into_iter()
-            .chain(keys)
-            .chain([StataVariable::new("row", numbers)]);
-        let keys = sort_keys(mask.len(), keys);
-        let by_row = all_of(&keys);
-        (keys, by_row)
+        let sample = StataVariable::new("sample", byte_column(self.mask));
+        let keys = sort_keys(rows, [sample].into_iter().chain(keys));
+        let mut order: Vec<usize> = self.all_groups().flatten().copied().collect();
+        session.place_ties(&keys, &mut order, &all_of(&keys));
+        let mut start = 0;
+        let as_before = self.all_groups().all(|group| {
+            start += group.len();
+            order[start - group.len()..start].is_sorted()
+        });
+        if !as_before {
+            session.skip_sort(rows);
+        }
+    }
+
+    /// `duplicates report` sorts by the variables, by the number of copies, and by the variables and
+    /// the number of the row. The rows out of the sample come first, and also have copies.
+    fn count_report_sorts(&self) {
+        let sizes_rise = |groups: &RowGroups| {
+            let sizes = (0..groups.len()).map(|group| groups.group_len(group));
+            sizes.is_sorted()
+        };
+        let first_moves = !self.in_order();
+        if !(sizes_rise(&self.others) && sizes_rise(self.groups)) {
+            // The second sort parts groups that the third one puts in order again.
+            let sorts = if first_moves { 3 } else { 2 };
+            self.session.skip_sort(sorts * self.mask.len());
+        } else if first_moves {
+            self.count_sorts_by_keys_and_row();
+        }
     }
 
     /// The sorts of `duplicates drop` and `list` when there are copies: by the variables, by them
     /// and the number of the row, and then all rows without a copy come first, as they were.
-    fn count_sorts_of_copies(&self, mask: &[bool]) {
-        let session = self.session;
-        let data = session.dataset();
-        let n = data.n_obs();
-        let (keys, _) = self.keys_and_row(mask);
-        let by_row = all_of(&keys);
-        session.inner_sorts_in_turn(keys, &[&by_row[..self.keys.len() + 1], &by_row]);
-
-        let mut single = Vec::new();
+    fn count_sorts_of_copies(&self) {
+        if !self.in_order() {
+            self.count_sorts_by_keys_and_row();
+        }
         let mut found_copies = false;
-        let mut in_order = true;
-        if !self.others.is_empty() {
-            let threads = session.processors();
-            let others = data.group_rows_sorted_with_threads(&self.keys, &self.others, threads);
-            single.extend_from_slice(others.row_order());
-        }
-        for group in self.groups {
-            match group {
-                [row] => {
-                    in_order &= !found_copies;
-                    single.push(*row);
-                }
-                _ => found_copies = true,
+        let mut last = None;
+        // Rows out of the sample count as rows without a copy.
+        let others = self.others.iter().flatten().map(|&row| (row, false));
+        let groups = (self.groups.iter()).map(|group| (group[0], group.len() > 1));
+        let in_order = others.chain(groups).all(|(row, has_copies)| {
+            if has_copies {
+                found_copies = true;
+                return true;
             }
-        }
-        if !(in_order && single.is_sorted()) {
-            session.skip_sort(n);
+            let rises = last.is_none_or(|last| last < row);
+            last = Some(row);
+            rises && !found_copies
+        });
+        if !in_order {
+            self.session.skip_sort(self.mask.len());
         }
     }
 
     /// How the rows that `duplicates drop` keeps go back to their places: by swaps, until a row has
     /// no place any more. If they do not rise or fall then, they are sorted.
     fn count_return_of_kept_rows(&self) {
-        let mut rows = self.others.clone();
+        let mut rows = self.others.row_order().to_vec();
         rows.extend(self.groups.iter().filter(|g| g.len() == 1).map(|g| g[0]));
         rows.sort_unstable();
         rows.extend(self.groups.iter().filter(|g| g.len() > 1).map(|g| g[0]));
@@ -559,14 +590,18 @@ pub(super) fn count_ipolate_sorts(
     let by = indices(data, by);
     let mut keys = by.clone();
     keys.extend(data.variable_index(x));
-    let sorted = data.group_all_rows_sorted_with_threads(&keys, session.processors());
-    let same_group = |a: usize, b: usize| {
-        let mut columns = by.iter().map(|&k| data.variables()[k].data());
+    let same = |keys: &[usize], a: usize, b: usize| {
+        let mut columns = keys.iter().map(|&k| data.variables()[k].data());
         columns.all(|column| column.cmp_rows(a, b).is_eq())
     };
-    // The groups differ from each other, so two of the same `by` group differ in x.
-    let x_varies =
-        (1..sorted.len()).any(|k| same_group(sorted.first_row(k - 1), sorted.first_row(k)));
+    // Mostly two rows next to each other show that x varies in a group.
+    let neighbours =
+        |rows: usize| (1..rows).any(|row| same(&by, row - 1, row) && !same(&keys, row - 1, row));
+    let x_varies = neighbours(data.n_obs()) || {
+        let sorted = data.group_all_rows_sorted_with_threads(&keys, session.processors());
+        // The groups differ from each other, so two of the same `by` group differ in x.
+        (1..sorted.len()).any(|k| same(&by, sorted.first_row(k - 1), sorted.first_row(k)))
+    };
     if x_varies {
         session.skip_sort(if epolate { 3 } else { 2 } * data.n_obs());
     }
@@ -575,6 +610,101 @@ pub(super) fn count_ipolate_sorts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The numbers behind `sort` after sorts that are done for real, one after the other.
+    fn after_real_sorts(session: &StataSession, mut data: StataDataset, sorts: &[Vec<usize>]) {
+        for keys in sorts {
+            let rows = data.n_obs();
+            if let Some(order) = session.sort_order_of(&data, keys, 0, rows, false) {
+                data.permute_rows_unchecked_with_threads(&order, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn duplicates_counts_the_sorts_that_have_work() {
+        let mut state = 11_u64;
+        let mut below = move |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let long = |name: &str, cells: Vec<usize>| {
+            let cells = cells.into_iter().map(|x| PackedLong::finite(x as i32));
+            StataVariable::new(name, ColumnData::Long(cells.collect::<Vec<_>>().into()))
+        };
+        let mut moved = std::collections::BTreeSet::new();
+        for case in 0..3000 {
+            let rows = 1 + below(if case % 4 == 0 { 300 } else { 9 });
+            let levels = 1 + below(2 * rows);
+            let mut a: Vec<usize> = (0..rows).map(|_| below(levels)).collect();
+            if below(2) == 0 {
+                a.sort_unstable();
+            }
+            let kept = 1 + below(4);
+            let mask: Vec<bool> = (0..rows).map(|_| kept == 1 || below(kept) > 0).collect();
+            let mut data = StataDataset::with_obs(rows);
+            data.add_variable(long("a", a.clone())).unwrap();
+            let mut session = StataSession::new(".");
+            session.set_dataset(data);
+            let vars = ["a".to_string()];
+            let groups = duplicate_groups(session.dataset(), &vars, &mask, 1).unwrap();
+            if groups.is_empty() {
+                continue;
+            }
+            let start = session.sort_stream();
+
+            // The sample, the variable, the number of the row, how many rows are equal, and the
+            // place of a row without copies.
+            let equal = |row: usize| {
+                let is_equal = |&other: &usize| a[other] == a[row] && mask[other] == mask[row];
+                (0..rows).filter(is_equal).count()
+            };
+            let place = |row: usize| match mask[row] && equal(row) > 1 {
+                true => rows,
+                false => row,
+            };
+            let keys = sort_keys(
+                rows,
+                [
+                    long("sample", mask.iter().map(|&on| on.into()).collect()),
+                    long("a", a.clone()),
+                    long("row", (0..rows).collect()),
+                    long("copies", (0..rows).map(equal).collect()),
+                    long("place", (0..rows).map(place).collect()),
+                ],
+            );
+            for command in ["report", "list"] {
+                let sorts = match command {
+                    "report" => [vec![0, 1], vec![0, 3], vec![0, 1, 2]],
+                    _ if groups.len() == groups.total_rows() => {
+                        [vec![0, 1], vec![0, 1, 2], vec![2]]
+                    }
+                    _ => [vec![0, 1], vec![0, 1, 2], vec![4]],
+                };
+                session.set_sort_stream(start);
+                after_real_sorts(&session, keys.clone(), &sorts);
+                let expected = session.sort_stream();
+                session.set_sort_stream(start);
+                count_duplicates_sorts(&session, command, &vars, &mask, &groups);
+                let found = session.sort_stream();
+                assert_eq!(found, expected, "case {case} {command}: {a:?} {mask:?}");
+                let of_sorts = |sorts: usize| {
+                    session.set_sort_stream(start);
+                    session.skip_sort(sorts * rows);
+                    session.sort_stream() == found
+                };
+                moved.insert((command, (0..4).find(|&sorts| of_sorts(sorts))));
+            }
+        }
+        // Each number of sorts occurs.
+        for command in ["report", "list"] {
+            for sorts in 0..4 {
+                assert!(moved.contains(&(command, Some(sorts))), "{command} {sorts}");
+            }
+        }
+    }
 
     #[test]
     fn few_rows_are_in_order_when_the_whole_column_is() {
@@ -599,6 +729,37 @@ mod tests {
             let expected = data.rows_in_order(&[0], 1);
             let found = few_rows_in_order(ROWS, &rows, &values);
             assert_eq!(found, expected, "{values:?} in {rows:?}");
+        }
+    }
+
+    /// Random numbers and running sums are drawn and added up in every row, but the result still
+    /// belongs to the sample alone.
+    #[test]
+    fn an_argument_that_needs_every_row_fills_the_sample_only() {
+        let mut session = StataSession::new(std::env::temp_dir());
+        let setup = "set obs 60\ngen byte g = mod(_n, 3)\ngen x = _n";
+        session.run_script(setup).expect("data");
+        for argument in [
+            "x",
+            "runiform()",
+            "sum(x)",
+            "x + runiform()",
+            "x[_n - 1] + x",
+        ] {
+            for function in ["mean", "total", "sd", "max", "count", "median", "rank"] {
+                for by in ["", ", by(g)"] {
+                    // Three rows of each group, so that there is a deviation with a lag as well.
+                    let call = format!("egen new = {function}({argument}) in 4/12{by}");
+                    session
+                        .run_script(&call)
+                        .unwrap_or_else(|e| panic!("{call}: {e:?}"));
+                    let column = session.dataset().variable("new").expect("made").data();
+                    let has_value = |row| column.get_num(row).is_some_and(|v| !v.is_missing());
+                    let filled: Vec<usize> = (0..60).filter(|&row| has_value(row)).collect();
+                    assert_eq!(filled, (3..12).collect::<Vec<_>>(), "{call}");
+                    session.run_script("drop new").expect("drop");
+                }
+            }
         }
     }
 }

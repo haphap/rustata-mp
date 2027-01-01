@@ -13,6 +13,9 @@ use crate::estimation::predict::{exec_inner_predict, program_of_predict};
 /// while `margins` runs.
 pub(super) const OWN_LABEL: &str = "label of the prediction";
 
+/// The macro with the name of the only equation of `e(b)`, for `expression([eq1]_b[x])`.
+pub(super) const ONLY_EQUATION: &str = "name of the equation";
+
 /// Runs a command line.
 type Run<'a> = &'a mut dyn FnMut(&mut StataSession, &str) -> Result<(), SessionError>;
 
@@ -57,8 +60,13 @@ fn after_program(session: &mut StataSession, typed: &str, run: Run) -> Result<()
     }
     let mut rest = format!("{main}, {typed_options}");
     let mut predictions = options.predict_specs.clone();
+    let is_empty = |spec: &MarginsPredictSpec| spec.raw_arg.trim().is_empty();
     match named("marginsdefault") {
         "" => {}
+        // Stata 19.5 takes the prediction of `e(marginsdefault)`, with its kind of statistic.
+        _ if !options.is_expression && predictions.iter().any(is_empty) => {
+            return refused("margins, predict() with e(marginsdefault)".into());
+        }
         "predict(xb)" if has_default => {
             rest.push_str(" predict(xb)");
             predictions.push(expression::prediction_spec("xb")?);
@@ -76,6 +84,9 @@ fn after_program(session: &mut StataSession, typed: &str, run: Run) -> Result<()
     }
 
     let mut model = linear_model(session, &e)?;
+    let equation = e.get_matrix("b").map(|b| b.col_stripes[0].0.clone());
+    let equation = equation.unwrap_or_default();
+    model.macros.insert(ONLY_EQUATION.into(), equation.clone());
     if let Some(text) = &options.expression {
         let covariates = referenced_vars(&model.design);
         predictions = MarginsExpression::parse(session, &model, &covariates, text)?.predictions;
@@ -88,10 +99,24 @@ fn after_program(session: &mut StataSession, typed: &str, run: Run) -> Result<()
         let spec = spec.expr_string();
         return refused(format!("margins, {spec} after results of a program"));
     }
-    // Stata 19.5: `_ALL` counts only by itself.
+    // Stata 19.5: `_ALL` counts only by itself, and `default` by itself in `e(marginsok)` is nothing.
+    // A word in both lists stops every prediction, spelled the same, but not an expression without
+    // one. `default` stops the default.
     let not_ok = named("marginsnotok");
-    let is_xb = |word: &str| matches!(word, "xb" | "XB" | "Xb");
-    if not_ok == "_ALL" || asks_for("xb") && not_ok.split_whitespace().any(is_xb) {
+    let ok = Some(named("marginsok")).filter(|ok| *ok != "default");
+    let words: Vec<&str> = not_ok.split_whitespace().collect();
+    let mut ok_words = ok.unwrap_or_default().split_whitespace();
+    let has_ok = ok_words.clone().next().is_some();
+    let is_shared =
+        !predictions.is_empty() && ok_words.any(|word| word != "default" && words.contains(&word));
+    let stops_default = words.contains(&"default") && (has_ok || words.len() > 1) && !is_regress;
+    let is_xb = |word: &&str| matches!(*word, "xb" | "XB" | "Xb");
+    let asks_for_xb = asks_for("xb") || asks_for("") && is_regress;
+    if not_ok == "_ALL"
+        || is_shared
+        || asks_for("") && stops_default
+        || asks_for_xb && words.iter().any(is_xb)
+    {
         let text = "prediction not allowed by e(marginsnotok)";
         return Err(SessionError::runtime(322, text));
     }
@@ -113,7 +138,8 @@ fn after_program(session: &mut StataSession, typed: &str, run: Run) -> Result<()
     // `margins` treats `ivreghdfe` as a linear model that has no scores and needs no check.
     model.cmd = if is_regress { "regress" } else { "ivreghdfe" }.to_string();
     // A built-in fit that is still behind `e()` knows which margins are estimable.
-    if let Some(fit) = session.active_estimation() {
+    let fit = session.active_estimation();
+    if let Some(fit) = fit.filter(|fit| session.program(&fit.cmd).is_none()) {
         if fit.cmd != "regress" || fit.b.len() != model.b.len() {
             return refused("margins with another program in e(predict)".into());
         }
@@ -136,6 +162,7 @@ fn after_program(session: &mut StataSession, typed: &str, run: Run) -> Result<()
     if let Some(label) = own_label {
         store.set_macro(OWN_LABEL, label);
     }
+    store.set_macro(ONLY_EQUATION, equation);
     for (name, matrix) in [("b", model.b_matrix()), ("V", model.v_matrix())] {
         store.set_matrix(name, matrix);
     }
@@ -241,7 +268,7 @@ fn linear_model(
         stripes: (design.columns.iter()).map(|c| c.stripe.clone()).collect(),
         b: b.values.iter().map(number).collect(),
         v,
-        scalars: e.scalars.clone(),
+        scalars: e.scalars.clone().into(),
         macros: BTreeMap::new(),
         extra_matrices: BTreeMap::new(),
         esample,

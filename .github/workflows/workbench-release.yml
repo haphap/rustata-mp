@@ -140,7 +140,7 @@ jobs:
       - name: Run native macOS rustata-app tests (--locked)
         # native_menu_main_thread uses harness=false so AppKit / muda runs on the OS main thread.
         run: |
-          cargo test --manifest-path crates/rustata-app/Cargo.toml --locked
+          cargo test --manifest-path crates/rustata-app/Cargo.toml --locked --no-fail-fast
           rm -rf crates/rustata-app/target/debug
 
       - name: Materialize App Store Connect API key (.p8)
@@ -342,7 +342,7 @@ jobs:
       - name: Run native Windows rustata-app tests (--locked)
         shell: pwsh
         run: |
-          cargo test --manifest-path crates/rustata-app/Cargo.toml --locked
+          cargo test --manifest-path crates/rustata-app/Cargo.toml --locked --no-fail-fast
           if (Test-Path "crates\rustata-app\target\debug") {
             Remove-Item -Recurse -Force "crates\rustata-app\target\debug"
           }
@@ -470,7 +470,7 @@ jobs:
       - name: Run native Linux rustata-app tests (--locked)
         run: |
           df -h /
-          cargo test --manifest-path crates/rustata-app/Cargo.toml --locked
+          cargo test --manifest-path crates/rustata-app/Cargo.toml --locked --no-fail-fast
           df -h /
           rm -rf crates/rustata-app/target/debug
 

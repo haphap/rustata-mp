@@ -26,6 +26,7 @@ use crate::estimation::predict::{
 };
 use crate::estimation::result::{AbsorbedFeEstimate, EstimationResult, FeGroupKey, FeKeyAtom};
 use crate::estimation::selection_multi::mprobit_prob;
+use crate::estimation::xb_rows::EquationRows;
 use crate::estimation::zero_inflated::{
     inflation, poisson_between, poisson_exactly, typed_number, variable,
 };
@@ -129,46 +130,6 @@ fn scalar_val(est: &EstimationResult, key: &str) -> Option<f64> {
     match est.scalars.get(key) {
         Some(StataScalar::Float(v)) if v.is_finite() => Some(*v),
         _ => None,
-    }
-}
-
-fn eval_offset_macro(
-    est: &EstimationResult,
-    key: &str,
-    session: &StataSession,
-    row: usize,
-    nooffset: bool,
-) -> Result<Option<f64>, SessionError> {
-    if nooffset {
-        return Ok(Some(0.0));
-    }
-    let Some(raw) = est
-        .macros
-        .get(key)
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok(Some(0.0));
-    };
-    let (var, take_ln) =
-        if let Some(inner) = raw.strip_prefix("ln(").and_then(|s| s.strip_suffix(')')) {
-            (inner.trim(), true)
-        } else {
-            (raw, false)
-        };
-    let col = session
-        .dataset()
-        .variable(var)
-        .ok_or_else(|| SessionError::runtime(111, format!("variable {var} not found")))?;
-    match col.data().get_num(row) {
-        Some(StataNum::Finite(v)) => {
-            if take_ln {
-                Ok((v > 0.0).then(|| v.ln()))
-            } else {
-                Ok(Some(v))
-            }
-        }
-        _ => Ok(None),
     }
 }
 
@@ -403,7 +364,7 @@ fn predict_count(
     };
 
     let n_obs = session.dataset().n_obs();
-    let k_total = est.stripes.len();
+    let rows = EquationRows::new(est, session.dataset());
     let mut vals = Vec::with_capacity(n_obs);
     for (row, &keep) in mask.iter().enumerate().take(n_obs) {
         if !keep {
@@ -411,21 +372,21 @@ fn predict_count(
             continue;
         }
         let v = match stat {
-            Stat::Stdp => eval_equation_stdp(&est.design, &est.v, k_total, eq, session, row)?,
-            Stat::Ir => eval_equation_xb(&est.design, &est.b, eq, session, row)?.map(f64::exp),
+            Stat::Stdp => rows.stdp(eq, row)?,
+            Stat::Ir => rows.xb(eq, row)?.map(f64::exp),
             Stat::Xb => {
-                let xb = eval_equation_xb(&est.design, &est.b, eq, session, row)?;
-                let off = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                let xb = rows.xb(eq, row)?;
+                let off = rows.offset("offset", row, nooffset)?;
                 xb.zip(off).map(|(a, b)| a + b)
             }
             Stat::N => {
-                let xb = eval_equation_xb(&est.design, &est.b, eq, session, row)?;
-                let off = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                let xb = rows.xb(eq, row)?;
+                let off = rows.offset("offset", row, nooffset)?;
                 xb.zip(off).map(|(a, b)| (a + b).exp())
             }
             Stat::Cm => {
-                let xb = eval_equation_xb(&est.design, &est.b, eq, session, row)?;
-                let off = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                let xb = rows.xb(eq, row)?;
+                let off = rows.offset("offset", row, nooffset)?;
                 let trunc_l = eval_trunc_row(row)?;
                 match (xb, off, trunc_l) {
                     (Some(a), Some(b), Some(tl)) => {
@@ -437,10 +398,10 @@ fn predict_count(
                 }
             }
             Stat::Pr(lo, hi) | Stat::Cpr(lo, hi) => {
-                let xb = eval_equation_xb(&est.design, &est.b, eq, session, row)?;
-                let off = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                let xb = rows.xb(eq, row)?;
+                let off = rows.offset("offset", row, nooffset)?;
                 let disp_row = if is_gnbreg {
-                    eval_equation_xb(&est.design, &est.b, "lnalpha", session, row)?.map(f64::exp)
+                    rows.xb("lnalpha", row)?.map(f64::exp)
                 } else if is_ztp {
                     Some(0.0)
                 } else {
@@ -517,6 +478,7 @@ fn predict_count(
             }
         }
     };
+    drop(rows);
     add_prediction_variable(session, newvar, *storage, &vals, &label)?;
     Ok(())
 }
@@ -701,12 +663,13 @@ fn predict_zinb(
         })
     };
     let strings = [est.depvar.as_str(), "inflate"].map(|eq| (eq, has_string(eq)));
+    let rows = EquationRows::new(est, session.dataset());
     let index = |eq: &str, offset: &str, row: usize, nooffset: bool| {
         if strings.contains(&(eq, true)) {
             return Ok(None);
         }
-        let xb = eval_equation_xb(&est.design, &est.b, eq, session, row)?;
-        let off = eval_offset_macro(est, offset, session, row, nooffset)?;
+        let xb = rows.xb(eq, row)?;
+        let off = rows.offset(offset, row, nooffset)?;
         Ok::<_, SessionError>(xb.zip(off).map(|(xb, off)| xb + off))
     };
     let first_offset = if binary { "offset" } else { "offset1" };
@@ -722,8 +685,7 @@ fn predict_zinb(
             if stat == Stat::Xb || xb.is_none() {
                 return Ok(xb);
             }
-            let k = est.stripes.len();
-            return eval_equation_stdp(&est.design, &est.v, k, eq, session, row);
+            return rows.stdp(eq, row);
         }
         if binary {
             let eta = index(&est.depvar, first_offset, row, nooffset)?;
@@ -796,7 +758,7 @@ fn predict_zinb(
                 }
             }
         }
-        eval_offset_macro(est, offset, session, 0, without || of == eq && nooffset)?;
+        rows.offset(offset, 0, without || of == eq && nooffset)?;
     }
     if stat == Stat::Score && session.dataset().variable(&est.depvar).is_none() {
         let text = format!("variable {} not found", est.depvar);
@@ -835,6 +797,7 @@ fn predict_zinb(
         },
         _ => "Predicted number of events".to_string(),
     };
+    drop(rows);
     add_prediction_variable(session, newvar, *storage, &vals, &label)?;
     Ok(())
 }
@@ -928,7 +891,7 @@ fn predict_censored_trunc(
     };
 
     let n_obs = session.dataset().n_obs();
-    let k_total = est.stripes.len();
+    let rows = EquationRows::new(est, session.dataset());
     let mut vals = Vec::with_capacity(n_obs);
     for (row, &keep) in mask.iter().enumerate().take(n_obs) {
         if !keep {
@@ -937,7 +900,7 @@ fn predict_censored_trunc(
         }
         let v = match &stat {
             Stat::Stdp | Stat::Stdf => {
-                let stdp = eval_equation_stdp(&est.design, &est.v, k_total, &eq, session, row)?;
+                let stdp = rows.stdp(&eq, row)?;
                 let error = if matches!(stat, Stat::Stdf) {
                     sigma
                 } else {
@@ -946,16 +909,16 @@ fn predict_censored_trunc(
                 stdp.map(|se| se.hypot(error))
             }
             Stat::Xb => {
-                let xb = eval_equation_xb(&est.design, &est.b, &eq, session, row)?;
-                let off = eval_offset_macro(est, offset, session, row, nooffset)?;
+                let xb = rows.xb(&eq, row)?;
+                let off = rows.offset(offset, row, nooffset)?;
                 xb.zip(off).map(|(a, b)| a + b)
             }
             Stat::Pr(a_arg, b_arg) | Stat::E(a_arg, b_arg) | Stat::Ystar(a_arg, b_arg) => {
-                let xb = eval_equation_xb(&est.design, &est.b, &eq, session, row)?;
-                let off = eval_offset_macro(est, offset, session, row, nooffset)?;
+                let xb = rows.xb(&eq, row)?;
+                let off = rows.offset(offset, row, nooffset)?;
                 // `intreg, het()`: every observation has its own.
                 let own_sigma = if est.macros.contains_key("het") {
-                    eval_equation_xb(&est.design, &est.b, "lnsigma", session, row)?.map(f64::exp)
+                    rows.xb("lnsigma", row)?.map(f64::exp)
                 } else {
                     Some(sigma)
                 };
@@ -993,6 +956,7 @@ fn predict_censored_trunc(
         Stat::E(a, b) => format!("E({dep_lbl}|{})", fmt_interval_cond(dep_lbl, a, b)),
         Stat::Ystar(a, b) => format!("E({dep_lbl}*|{})", fmt_interval_cond(dep_lbl, a, b)),
     };
+    drop(rows);
     add_prediction_variable(session, newvar, *storage, &vals, &label)?;
     Ok(())
 }
@@ -1066,7 +1030,7 @@ fn predict_heckman(
     let lambda = scalar_val(est, "lambda").unwrap_or(0.0);
 
     let n_obs = session.dataset().n_obs();
-    let k_total = est.stripes.len();
+    let rows = EquationRows::new(est, session.dataset());
     let mut vals = Vec::with_capacity(n_obs);
     for (row, &keep) in mask.iter().enumerate().take(n_obs) {
         if !keep {
@@ -1074,35 +1038,33 @@ fn predict_heckman(
             continue;
         }
         let v = match stat {
-            Stat::Stdp => eval_equation_stdp(&est.design, &est.v, k_total, &out_eq, session, row)?,
-            Stat::Stdpsel => {
-                eval_equation_stdp(&est.design, &est.v, k_total, &sel_eq, session, row)?
-            }
+            Stat::Stdp => rows.stdp(&out_eq, row)?,
+            Stat::Stdpsel => rows.stdp(&sel_eq, row)?,
             Stat::Xb => {
-                let xb = eval_equation_xb(&est.design, &est.b, &out_eq, session, row)?;
-                let o1 = eval_offset_macro(est, "offset1", session, row, nooffset)?;
+                let xb = rows.xb(&out_eq, row)?;
+                let o1 = rows.offset("offset1", row, nooffset)?;
                 xb.zip(o1).map(|(a, b)| a + b)
             }
             Stat::Xbsel => {
-                let zg = eval_equation_xb(&est.design, &est.b, &sel_eq, session, row)?;
-                let o2 = eval_offset_macro(est, "offset2", session, row, nooffset)?;
+                let zg = rows.xb(&sel_eq, row)?;
+                let o2 = rows.offset("offset2", row, nooffset)?;
                 zg.zip(o2).map(|(a, b)| a + b)
             }
             Stat::Psel => {
-                let zg = eval_equation_xb(&est.design, &est.b, &sel_eq, session, row)?;
-                let o2 = eval_offset_macro(est, "offset2", session, row, nooffset)?;
+                let zg = rows.xb(&sel_eq, row)?;
+                let o2 = rows.offset("offset2", row, nooffset)?;
                 zg.zip(o2).map(|(a, b)| norm_cdf(a + b))
             }
             Stat::Mills => {
-                let zg = eval_equation_xb(&est.design, &est.b, &sel_eq, session, row)?;
-                let o2 = eval_offset_macro(est, "offset2", session, row, nooffset)?;
+                let zg = rows.xb(&sel_eq, row)?;
+                let o2 = rows.offset("offset2", row, nooffset)?;
                 zg.zip(o2).map(|(a, b)| inv_mills(a + b))
             }
             Stat::Ycond => {
-                let xb = eval_equation_xb(&est.design, &est.b, &out_eq, session, row)?;
-                let o1 = eval_offset_macro(est, "offset1", session, row, nooffset)?;
-                let zg = eval_equation_xb(&est.design, &est.b, &sel_eq, session, row)?;
-                let o2 = eval_offset_macro(est, "offset2", session, row, nooffset)?;
+                let xb = rows.xb(&out_eq, row)?;
+                let o1 = rows.offset("offset1", row, nooffset)?;
+                let zg = rows.xb(&sel_eq, row)?;
+                let o2 = rows.offset("offset2", row, nooffset)?;
                 match (xb, o1, zg, o2) {
                     (Some(x), Some(ox), Some(z), Some(oz)) => {
                         Some((x + ox) + lambda * inv_mills(z + oz))
@@ -1111,10 +1073,10 @@ fn predict_heckman(
                 }
             }
             Stat::Yexpected => {
-                let xb = eval_equation_xb(&est.design, &est.b, &out_eq, session, row)?;
-                let o1 = eval_offset_macro(est, "offset1", session, row, nooffset)?;
-                let zg = eval_equation_xb(&est.design, &est.b, &sel_eq, session, row)?;
-                let o2 = eval_offset_macro(est, "offset2", session, row, nooffset)?;
+                let xb = rows.xb(&out_eq, row)?;
+                let o1 = rows.offset("offset1", row, nooffset)?;
+                let zg = rows.xb(&sel_eq, row)?;
+                let o2 = rows.offset("offset2", row, nooffset)?;
                 match (xb, o1, zg, o2) {
                     (Some(x), Some(ox), Some(z), Some(oz)) => {
                         let zz = z + oz;
@@ -1137,6 +1099,7 @@ fn predict_heckman(
         Stat::Xbsel => format!("Linear prediction of {sel_eq}"),
         Stat::Stdpsel => format!("S.E. of prediction of {sel_eq}"),
     };
+    drop(rows);
     add_prediction_variable(session, newvar, *storage, &vals, &label)?;
     Ok(())
 }
@@ -1218,7 +1181,7 @@ fn predict_heckprobit(
     let rho = scalar_val(est, "rho").unwrap_or(0.0);
 
     let n_obs = session.dataset().n_obs();
-    let k_total = est.stripes.len();
+    let rows = EquationRows::new(est, session.dataset());
     let mut vals = Vec::with_capacity(n_obs);
     for (row, &keep) in mask.iter().enumerate().take(n_obs) {
         if !keep {
@@ -1226,20 +1189,18 @@ fn predict_heckprobit(
             continue;
         }
         let xb_with_off = |row: usize| -> Result<Option<f64>, SessionError> {
-            let xb = eval_equation_xb(&est.design, &est.b, &out_eq, session, row)?;
-            let o1 = eval_offset_macro(est, "offset1", session, row, nooffset)?;
+            let xb = rows.xb(&out_eq, row)?;
+            let o1 = rows.offset("offset1", row, nooffset)?;
             Ok(xb.zip(o1).map(|(a, b)| a + b))
         };
         let zg_with_off = |row: usize| -> Result<Option<f64>, SessionError> {
-            let zg = eval_equation_xb(&est.design, &est.b, &sel_eq, session, row)?;
-            let o2 = eval_offset_macro(est, "offset2", session, row, nooffset)?;
+            let zg = rows.xb(&sel_eq, row)?;
+            let o2 = rows.offset("offset2", row, nooffset)?;
             Ok(zg.zip(o2).map(|(a, b)| a + b))
         };
         let v = match stat {
-            Stat::Stdp => eval_equation_stdp(&est.design, &est.v, k_total, &out_eq, session, row)?,
-            Stat::Stdpsel => {
-                eval_equation_stdp(&est.design, &est.v, k_total, &sel_eq, session, row)?
-            }
+            Stat::Stdp => rows.stdp(&out_eq, row)?,
+            Stat::Stdpsel => rows.stdp(&sel_eq, row)?,
             Stat::Xb => xb_with_off(row)?,
             Stat::Xbsel => zg_with_off(row)?,
             Stat::Pmargin => xb_with_off(row)?.map(norm_cdf),
@@ -1289,6 +1250,7 @@ fn predict_heckprobit(
         Stat::Stdp => format!("S.E. of prediction of {out_eq}"),
         Stat::Stdpsel => format!("S.E. of prediction of {sel_eq}"),
     };
+    drop(rows);
     add_prediction_variable(session, newvar, *storage, &vals, &label)?;
     Ok(())
 }
@@ -1429,7 +1391,7 @@ fn predict_etregress(
     };
 
     let n_obs = session.dataset().n_obs();
-    let k_total = est.stripes.len();
+    let rows = EquationRows::new(est, session.dataset());
     let mut vals = Vec::with_capacity(n_obs);
     for (row, &keep) in mask.iter().enumerate().take(n_obs) {
         if !keep {
@@ -1437,16 +1399,14 @@ fn predict_etregress(
             continue;
         }
         let v = match stat {
-            Stat::Stdp => eval_equation_stdp(&est.design, &est.v, k_total, &out_eq, session, row)?,
-            Stat::Xb => eval_equation_xb(&est.design, &est.b, &out_eq, session, row)?,
-            Stat::Xbtrt => eval_equation_xb(&est.design, &est.b, &trt_eq, session, row)?,
-            Stat::Ptrt => {
-                eval_equation_xb(&est.design, &est.b, &trt_eq, session, row)?.map(norm_cdf)
-            }
+            Stat::Stdp => rows.stdp(&out_eq, row)?,
+            Stat::Xb => rows.xb(&out_eq, row)?,
+            Stat::Xbtrt => rows.xb(&trt_eq, row)?,
+            Stat::Ptrt => rows.xb(&trt_eq, row)?.map(norm_cdf),
             Stat::Cte => {
                 let xb1 = eval_xb_with_treat(row, 1.0)?;
                 let xb0 = eval_xb_with_treat(row, 0.0)?;
-                let zg = eval_equation_xb(&est.design, &est.b, &trt_eq, session, row)?;
+                let zg = rows.xb(&trt_eq, row)?;
                 match (xb1, xb0, zg) {
                     (Some(u1), Some(u0), Some(_)) if !is_poutcomes => Some(u1 - u0),
                     (Some(u1), Some(u0), Some(z)) => {
@@ -1473,7 +1433,7 @@ fn predict_etregress(
                     Stat::Ycntrt => eval_xb_with_treat(row, 0.0)?,
                     _ => unreachable!(),
                 };
-                let zg = eval_equation_xb(&est.design, &est.b, &trt_eq, session, row)?;
+                let zg = rows.xb(&trt_eq, row)?;
                 match (xb_target, zg) {
                     (Some(xb), Some(z)) => match stat {
                         Stat::Yctrt => Some(xb + lambda1 * inv_mills(z)),
@@ -1496,6 +1456,7 @@ fn predict_etregress(
         Stat::Ptrt => format!("Pr({trt_eq})"),
         Stat::Xbtrt => format!("Linear prediction of {trt_eq}"),
     };
+    drop(rows);
     add_prediction_variable(session, newvar, *storage, &vals, &label)?;
     Ok(())
 }
@@ -1581,7 +1542,7 @@ fn predict_biprobit(
     let rho = scalar_val(est, "rho").unwrap_or(0.0);
 
     let n_obs = session.dataset().n_obs();
-    let k_total = est.stripes.len();
+    let rows = EquationRows::new(est, session.dataset());
     let mut vals = Vec::with_capacity(n_obs);
     for (row, &keep) in mask.iter().enumerate().take(n_obs) {
         if !keep {
@@ -1589,18 +1550,18 @@ fn predict_biprobit(
             continue;
         }
         let get_e1 = || -> Result<Option<f64>, SessionError> {
-            let x = eval_equation_xb(&est.design, &est.b, &eq1, session, row)?;
-            let o = eval_offset_macro(est, "offset1", session, row, nooffset)?;
+            let x = rows.xb(&eq1, row)?;
+            let o = rows.offset("offset1", row, nooffset)?;
             Ok(x.zip(o).map(|(a, b)| a + b))
         };
         let get_e2 = || -> Result<Option<f64>, SessionError> {
-            let x = eval_equation_xb(&est.design, &est.b, &eq2, session, row)?;
-            let o = eval_offset_macro(est, "offset2", session, row, nooffset)?;
+            let x = rows.xb(&eq2, row)?;
+            let o = rows.offset("offset2", row, nooffset)?;
             Ok(x.zip(o).map(|(a, b)| a + b))
         };
         let v = match stat {
-            Stat::Stdp1 => eval_equation_stdp(&est.design, &est.v, k_total, &eq1, session, row)?,
-            Stat::Stdp2 => eval_equation_stdp(&est.design, &est.v, k_total, &eq2, session, row)?,
+            Stat::Stdp1 => rows.stdp(&eq1, row)?,
+            Stat::Stdp2 => rows.stdp(&eq2, row)?,
             Stat::Xb1 => get_e1()?,
             Stat::Xb2 => get_e2()?,
             Stat::Pmarg1 => get_e1()?.map(norm_cdf),
@@ -1635,6 +1596,7 @@ fn predict_biprobit(
         Stat::Stdp1 => format!("S.E. of prediction of {eq1}"),
         Stat::Stdp2 => format!("S.E. of prediction of {eq2}"),
     };
+    drop(rows);
     add_prediction_variable(session, newvar, *storage, &vals, &label)?;
     Ok(())
 }
@@ -1716,7 +1678,7 @@ fn predict_mprobit(
     let targets = parse_predict_targets(session, &head, n_out, session.default_numeric_type())?;
 
     let n_obs = session.dataset().n_obs();
-    let k_total = est.stripes.len();
+    let rows = EquationRows::new(est, session.dataset());
     let intpoints = scalar_val(est, "k_points").unwrap_or(15.0) as usize;
     let scale = if scalar_val(est, "probitparam").unwrap_or(0.0) != 0.0 {
         std::f64::consts::SQRT_2
@@ -1742,9 +1704,9 @@ fn predict_mprobit(
                     continue;
                 }
                 let v = if matches!(stat, Stat::Xb) {
-                    eval_equation_xb(&est.design, &est.b, eq, session, row)?
+                    rows.xb(eq, row)?
                 } else {
-                    eval_equation_stdp(&est.design, &est.v, k_total, eq, session, row)?
+                    rows.stdp(eq, row)?
                 };
                 vals.push(v);
             }
@@ -1757,6 +1719,7 @@ fn predict_mprobit(
                     est.depvar
                 )
             };
+            drop(rows);
             add_prediction_variable(session, name, storage, &vals, &label)?;
         }
         Stat::Pr => {
@@ -1783,7 +1746,7 @@ fn predict_mprobit(
                 let mut eta = Vec::with_capacity(n_out);
                 let mut ok = true;
                 for eq in &eqs {
-                    match eval_equation_xb(&est.design, &est.b, eq, session, row)? {
+                    match rows.xb(eq, row)? {
                         Some(e) => eta.push(e),
                         None => {
                             ok = false;
@@ -1799,6 +1762,7 @@ fn predict_mprobit(
                 }
             }
             let pr_label = format!("Pr({}==)", est.depvar);
+            drop(rows);
             for ((name, storage), vals) in targets.vars.iter().zip(all_vals.iter()) {
                 add_prediction_variable(session, name, *storage, vals, &pr_label)?;
             }
@@ -1860,7 +1824,7 @@ fn predict_clogit(
 
     let eq = &est.depvar;
     let n_obs = session.dataset().n_obs();
-    let k_total = est.stripes.len();
+    let rows = EquationRows::new(est, session.dataset());
 
     let vals = match stat {
         Stat::Stdp => {
@@ -1869,14 +1833,7 @@ fn predict_clogit(
                 if !keep {
                     out.push(None);
                 } else {
-                    out.push(eval_equation_stdp(
-                        &est.design,
-                        &est.v,
-                        k_total,
-                        eq,
-                        session,
-                        row,
-                    )?);
+                    out.push(rows.stdp(eq, row)?);
                 }
             }
             out
@@ -1888,8 +1845,8 @@ fn predict_clogit(
                     out.push(None);
                     continue;
                 }
-                let xb = eval_equation_xb(&est.design, &est.b, eq, session, row)?;
-                let off = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                let xb = rows.xb(eq, row)?;
+                let off = rows.offset("offset", row, nooffset)?;
                 let eta = xb.zip(off).map(|(a, b)| a + b);
                 out.push(match stat {
                     Stat::Xb => eta,
@@ -1917,8 +1874,8 @@ fn predict_clogit(
                 if !keep {
                     continue;
                 }
-                let xb = eval_equation_xb(&est.design, &est.b, eq, session, row)?;
-                let off = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                let xb = rows.xb(eq, row)?;
+                let off = rows.offset("offset", row, nooffset)?;
                 let Some(e) = xb.zip(off).map(|(a, b)| a + b) else {
                     continue;
                 };
@@ -1971,6 +1928,7 @@ fn predict_clogit(
         Stat::Xb => "Linear prediction".to_string(),
         Stat::Stdp => "S.E. of the prediction".to_string(),
     };
+    drop(rows);
     add_prediction_variable(session, newvar, *storage, &vals, &label)?;
     Ok(())
 }
@@ -2043,7 +2001,7 @@ fn predict_system(
     };
 
     let n_obs = session.dataset().n_obs();
-    let k_total = est.stripes.len();
+    let rows = EquationRows::new(est, session.dataset());
     let mut vals = Vec::with_capacity(n_obs);
     for (row, &keep) in mask.iter().enumerate().take(n_obs) {
         if !keep {
@@ -2051,10 +2009,10 @@ fn predict_system(
             continue;
         }
         let v = match stat {
-            Stat::Xb => eval_equation_xb(&est.design, &est.b, eq_name, session, row)?,
-            Stat::Stdp => eval_equation_stdp(&est.design, &est.v, k_total, eq_name, session, row)?,
+            Stat::Xb => rows.xb(eq_name, row)?,
+            Stat::Stdp => rows.stdp(eq_name, row)?,
             Stat::Residuals => {
-                let xb = eval_equation_xb(&est.design, &est.b, eq_name, session, row)?;
+                let xb = rows.xb(eq_name, row)?;
                 let y = session
                     .dataset()
                     .variable(dep_name)
@@ -2077,6 +2035,7 @@ fn predict_system(
         Stat::Stdp => "S.E. of the prediction".to_string(),
         Stat::Residuals => format!("Residuals: {eq_name}"),
     };
+    drop(rows);
     add_prediction_variable(session, newvar, *storage, &vals, &label)?;
     Ok(())
 }
@@ -2983,14 +2942,15 @@ fn predict_meglm(
             }
         };
         for ((newvar, storage), &cat_idx) in targets.vars.iter().zip(use_cats.iter()) {
+            let rows = EquationRows::new(est, session.dataset());
             let mut vals = Vec::with_capacity(n_obs);
             for (row, &keep) in mask.iter().enumerate().take(n_obs) {
                 if !keep {
                     vals.push(None);
                     continue;
                 }
-                let xb = eval_equation_xb(&est.design, &est.b, &est.depvar, session, row)?;
-                let off = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                let xb = rows.xb(&est.depvar, row)?;
+                let off = rows.offset("offset", row, nooffset)?;
                 let zu = if fixedonly || eb_entries.is_empty() {
                     Some(0.0)
                 } else {
@@ -3022,6 +2982,7 @@ fn predict_meglm(
                 format!("{cval}")
             };
             let label = format!("Predicted mean ({cstr}.{})", est.depvar);
+            drop(rows);
             add_prediction_variable(session, newvar, *storage, &vals, &label)?;
         }
         return Ok(());
@@ -3031,7 +2992,7 @@ fn predict_meglm(
     let [(newvar, storage)] = targets.vars.as_slice() else {
         return Err(SessionError::runtime(103, "too many variables specified"));
     };
-    let k_total = est.stripes.len();
+    let rows = EquationRows::new(est, session.dataset());
     let mut vals = Vec::with_capacity(n_obs);
     for (row, &keep) in mask.iter().enumerate().take(n_obs) {
         if !keep {
@@ -3040,14 +3001,14 @@ fn predict_meglm(
         }
         let v = match stat {
             Stat::Xb => {
-                let xb = eval_equation_xb(&est.design, &est.b, fixed_eq, session, row)?;
-                let off = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                let xb = rows.xb(fixed_eq, row)?;
+                let off = rows.offset("offset", row, nooffset)?;
                 xb.zip(off).map(|(a, b)| a + b)
             }
-            Stat::Stdp => eval_equation_stdp(&est.design, &est.v, k_total, fixed_eq, session, row)?,
+            Stat::Stdp => rows.stdp(fixed_eq, row)?,
             Stat::Eta | Stat::Mu => {
-                let xb = eval_equation_xb(&est.design, &est.b, fixed_eq, session, row)?;
-                let off = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                let xb = rows.xb(fixed_eq, row)?;
+                let off = rows.offset("offset", row, nooffset)?;
                 let zu = if fixedonly || eb_entries.is_empty() {
                     Some(0.0)
                 } else {
@@ -3093,6 +3054,7 @@ fn predict_meglm(
         }
         Stat::Reffects | Stat::Reses => unreachable!(),
     };
+    drop(rows);
     add_prediction_variable(session, newvar, *storage, &vals, label)?;
     if label.is_empty() {
         session.dataset_mut().set_variable_label(newvar, None)?;
@@ -3138,7 +3100,7 @@ fn predict_xtpcse(
         return Err(SessionError::runtime(103, "too many variables specified"));
     };
     let n_obs = session.dataset().n_obs();
-    let k_total = est.stripes.len();
+    let rows = EquationRows::new(est, session.dataset());
     let mut vals = Vec::with_capacity(n_obs);
     for (row, &keep) in mask.iter().enumerate().take(n_obs) {
         if !keep {
@@ -3146,9 +3108,9 @@ fn predict_xtpcse(
             continue;
         }
         let v = if is_stdp {
-            eval_equation_stdp(&est.design, &est.v, k_total, "", session, row)?
+            rows.stdp("", row)?
         } else {
-            eval_equation_xb(&est.design, &est.b, "", session, row)?
+            rows.xb("", row)?
         };
         vals.push(v);
     }
@@ -3157,6 +3119,7 @@ fn predict_xtpcse(
     } else {
         "Fitted values".to_string()
     };
+    drop(rows);
     add_prediction_variable(session, newvar, *storage, &vals, &label)?;
     Ok(())
 }
@@ -3243,7 +3206,7 @@ fn predict_xtgee(
         return Err(SessionError::runtime(103, "too many variables specified"));
     };
     let n_obs = session.dataset().n_obs();
-    let k_total = est.stripes.len();
+    let rows = EquationRows::new(est, session.dataset());
     let mut vals = Vec::with_capacity(n_obs);
     for (row, &keep) in mask.iter().enumerate().take(n_obs) {
         if !keep {
@@ -3251,15 +3214,15 @@ fn predict_xtgee(
             continue;
         }
         let v = match stat {
-            Stat::Stdp => eval_equation_stdp(&est.design, &est.v, k_total, "", session, row)?,
+            Stat::Stdp => rows.stdp("", row)?,
             Stat::Xb => {
-                let xb = eval_equation_xb(&est.design, &est.b, "", session, row)?;
-                let off = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                let xb = rows.xb("", row)?;
+                let off = rows.offset("offset", row, nooffset)?;
                 xb.zip(off).map(|(a, b)| a + b)
             }
             Stat::Mu | Stat::Rate => {
-                let xb = eval_equation_xb(&est.design, &est.b, "", session, row)?;
-                let off = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                let xb = rows.xb("", row)?;
+                let off = rows.offset("offset", row, nooffset)?;
                 xb.zip(off).map(|(a, b)| {
                     let eta = a + b;
                     match link {
@@ -3325,6 +3288,7 @@ fn predict_xtgee(
         Stat::Xb => "Linear prediction".to_string(),
         Stat::Stdp => "S.E. of the prediction".to_string(),
     };
+    drop(rows);
     add_prediction_variable(session, newvar, *storage, &vals, &label)?;
     Ok(())
 }
@@ -3384,7 +3348,7 @@ fn predict_xt_binary(
         return Err(SessionError::runtime(103, "too many variables specified"));
     };
     let n_obs = session.dataset().n_obs();
-    let k_total = est.stripes.len();
+    let rows = EquationRows::new(est, session.dataset());
     let mut vals = Vec::with_capacity(n_obs);
     for (row, &keep) in mask.iter().enumerate().take(n_obs) {
         if !keep {
@@ -3392,12 +3356,10 @@ fn predict_xt_binary(
             continue;
         }
         let v = match stat {
-            Stat::Stdp => {
-                eval_equation_stdp(&est.design, &est.v, k_total, &est.depvar, session, row)?
-            }
+            Stat::Stdp => rows.stdp(&est.depvar, row)?,
             Stat::Xb | Stat::Pu0 | Stat::Pr => {
-                let xb = eval_equation_xb(&est.design, &est.b, &est.depvar, session, row)?;
-                let off = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                let xb = rows.xb(&est.depvar, row)?;
+                let off = rows.offset("offset", row, nooffset)?;
                 xb.zip(off).map(|(a, b)| {
                     let eta = a + b;
                     match stat {
@@ -3435,6 +3397,7 @@ fn predict_xt_binary(
         Stat::Pr => format!("Pr({}=1)", est.depvar),
         Stat::Stdp => format!("S.E. of prediction of {}", est.depvar),
     };
+    drop(rows);
     add_prediction_variable(session, newvar, *storage, &vals, &label)?;
     Ok(())
 }
@@ -3504,6 +3467,7 @@ fn predict_xtologit(
         return Err(SessionError::runtime(103, "too many variables specified"));
     }
     let k_total = est.stripes.len();
+    let rows = EquationRows::new(est, session.dataset());
     let cuts = &est.b[k_total - cats.len()..k_total - 1];
     let (nodes, weights) = match stat.as_str() {
         "pr" => gauss_hermite_normal(scalar_val(est, "n_quad").map_or(12, |n| n as usize)),
@@ -3518,10 +3482,10 @@ fn predict_xtologit(
     for (row, &keep) in mask.iter().enumerate() {
         let index = match stat.as_str() {
             _ if !keep && of_category => None,
-            "stdp" => eval_equation_stdp(&est.design, &est.v, k_total, &est.depvar, session, row)?,
+            "stdp" => rows.stdp(&est.depvar, row)?,
             _ => {
-                let xb = eval_equation_xb(&est.design, &est.b, &est.depvar, session, row)?;
-                let offset = eval_offset_macro(est, "offset", session, row, false)?;
+                let xb = rows.xb(&est.depvar, row)?;
+                let offset = rows.offset("offset", row, false)?;
                 xb.zip(offset).map(|(xb, offset)| xb + offset)
             }
         };
@@ -3538,6 +3502,7 @@ fn predict_xtologit(
             values.push(if of_category { index.map(share) } else { index });
         }
     }
+    drop(rows);
     let y = &est.depvar;
     for (k, ((newvar, storage), values)) in vars.iter().zip(&values).enumerate() {
         let cat = fmt_value(cats[chosen.unwrap_or(k)]);
@@ -3628,7 +3593,7 @@ fn predict_xt_count(
         return Err(SessionError::runtime(103, "too many variables specified"));
     };
     let n_obs = session.dataset().n_obs();
-    let k_total = est.stripes.len();
+    let rows = EquationRows::new(est, session.dataset());
     let mut vals = Vec::with_capacity(n_obs);
     for (row, &keep) in mask.iter().enumerate().take(n_obs) {
         if !keep {
@@ -3636,23 +3601,21 @@ fn predict_xt_count(
             continue;
         }
         let v = match stat {
-            Stat::Stdp => {
-                eval_equation_stdp(&est.design, &est.v, k_total, &est.depvar, session, row)?
-            }
+            Stat::Stdp => rows.stdp(&est.depvar, row)?,
             Stat::Xb => {
-                let xb = eval_equation_xb(&est.design, &est.b, &est.depvar, session, row)?;
-                let off = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                let xb = rows.xb(&est.depvar, row)?;
+                let off = rows.offset("offset", row, nooffset)?;
                 xb.zip(off).map(|(a, b)| a + b)
             }
             Stat::Nu0 | Stat::Iru0 => {
-                let xb = eval_equation_xb(&est.design, &est.b, &est.depvar, session, row)?;
-                let off = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                let xb = rows.xb(&est.depvar, row)?;
+                let off = rows.offset("offset", row, nooffset)?;
                 xb.zip(off)
                     .and_then(|(a, b)| nb_re_mult.map(|m| (a + b).clamp(-30.0, 30.0).exp() * m))
             }
             Stat::N => {
-                let xb = eval_equation_xb(&est.design, &est.b, &est.depvar, session, row)?;
-                let off = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                let xb = rows.xb(&est.depvar, row)?;
+                let off = rows.offset("offset", row, nooffset)?;
                 xb.zip(off).and_then(|(a, b)| {
                     nb_re_mult.map(|m| (a + b).clamp(-30.0, 30.0).exp() * m * normal_marg_mult)
                 })
@@ -3667,6 +3630,7 @@ fn predict_xt_count(
         Stat::Iru0 => "Predicted incidence rate (assuming u_i=0)".to_string(),
         Stat::Stdp => "S.E. of the prediction".to_string(),
     };
+    drop(rows);
     add_prediction_variable(session, newvar, *storage, &vals, &label)?;
     if label.is_empty() {
         session.dataset_mut().set_variable_label(newvar, None)?;
@@ -3719,7 +3683,7 @@ fn predict_xtabond(
         return Err(SessionError::runtime(103, "too many variables specified"));
     };
 
-    // Materialize lagged regressors (e.g. `L.y_dyn`) transiently so `eval_equation_xb` works!
+    // Materialize lagged regressors (e.g. `L.y_dyn`) transiently so that the design finds them.
     let ts_terms: Vec<String> = est
         .design
         .columns
@@ -3737,11 +3701,11 @@ fn predict_xtabond(
         |session| -> Result<Vec<Option<f64>>, SessionError> {
             materialize_ts_columns(session, &ts_terms)?;
             let n_obs = session.dataset().n_obs();
-            let k_total = est.stripes.len();
+            let rows = EquationRows::new(est, session.dataset());
             let mut xb_all = vec![None; n_obs];
             let mut e_all = vec![None; n_obs];
             for row in 0..n_obs {
-                let xb = eval_equation_xb(&est.design, &est.b, "", session, row)?;
+                let xb = rows.xb("", row)?;
                 xb_all[row] = xb;
                 if matches!(stat, Stat::E | Stat::Diff) {
                     let y = read_dep_num(session, &est.depvar, row)?;
@@ -3812,9 +3776,7 @@ fn predict_xtabond(
                     let v = match stat {
                         Stat::Xb => xb_all[row],
                         Stat::E => e_all[row],
-                        Stat::Stdp => {
-                            eval_equation_stdp(&est.design, &est.v, k_total, "", session, row)?
-                        }
+                        Stat::Stdp => rows.stdp("", row)?,
                         Stat::Diff => unreachable!(),
                     };
                     out.push(v);
@@ -3941,7 +3903,7 @@ fn predict_xt_linear_panel(
                 materialize_ts_columns(session, &to_mat)?;
             }
             let n_obs = session.dataset().n_obs();
-            let k_total = est.stripes.len();
+            let rows = EquationRows::new(est, session.dataset());
             let u_entry = est.absorbed_fe.first();
 
             // For `xtregar`, `u` and `e` are missing on the first observation of each panel (no predecessor `t - delta`)
@@ -3995,16 +3957,14 @@ fn predict_xt_linear_panel(
                     continue;
                 }
                 let v = match stat {
-                    Stat::Xb => eval_equation_xb(&est.design, &est.b, "", session, row)?,
-                    Stat::Stdp => {
-                        eval_equation_stdp(&est.design, &est.v, k_total, "", session, row)?
-                    }
+                    Stat::Xb => rows.xb("", row)?,
+                    Stat::Stdp => rows.stdp("", row)?,
                     Stat::U => match u_entry {
                         Some(ue) => eval_re_entry(ue, session, row, false)?,
                         None => Some(0.0),
                     },
                     Stat::Xbu => {
-                        let xb = eval_equation_xb(&est.design, &est.b, "", session, row)?;
+                        let xb = rows.xb("", row)?;
                         let u = match u_entry {
                             Some(ue) => eval_re_entry(ue, session, row, false)?,
                             None => Some(0.0),
@@ -4013,17 +3973,17 @@ fn predict_xt_linear_panel(
                     }
                     Stat::Ue => {
                         let y = read_dep_num(session, &est.depvar, row)?;
-                        let xb = eval_equation_xb(&est.design, &est.b, "", session, row)?;
+                        let xb = rows.xb("", row)?;
                         y.zip(xb).map(|(yv, xbv)| yv - xbv)
                     }
                     Stat::E => {
                         if let Some(ref d2_name) = fd_dep_d2 {
                             let d2y = read_dep_num(session, d2_name, row)?;
-                            let xb = eval_equation_xb(&est.design, &est.b, "", session, row)?;
+                            let xb = rows.xb("", row)?;
                             d2y.zip(xb).map(|(yv, xbv)| yv - xbv)
                         } else {
                             let y = read_dep_num(session, &est.depvar, row)?;
-                            let xb = eval_equation_xb(&est.design, &est.b, "", session, row)?;
+                            let xb = rows.xb("", row)?;
                             let u = match u_entry {
                                 Some(ue) => eval_re_entry(ue, session, row, false)?,
                                 None => Some(0.0),
@@ -4173,6 +4133,7 @@ fn predict_fracreg(
                     materialize_ts_columns(session, &ts_terms)?;
                 }
                 let n_obs = session.dataset().n_obs();
+                let rows = EquationRows::new(est, session.dataset());
                 let mut out1 = Vec::with_capacity(n_obs);
                 let mut out2 = Vec::with_capacity(if is_het { n_obs } else { 0 });
                 for (row, &keep) in mask.iter().enumerate().take(n_obs) {
@@ -4185,12 +4146,12 @@ fn predict_fracreg(
                     }
                     let y_opt = read_dep_num(session, &est.depvar, row)?
                         .filter(|yv| (0.0..=1.0).contains(yv));
-                    let xb = eval_equation_xb(&est.design, &est.b, &est.depvar, session, row)?;
-                    let off1 = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                    let xb = rows.xb(&est.depvar, row)?;
+                    let off1 = rows.offset("offset", row, nooffset)?;
                     let eta_opt = xb.zip(off1).map(|(a, b)| a + b);
                     if is_het {
-                        let zb = eval_equation_xb(&est.design, &est.b, "lnsigma", session, row)?;
-                        let off2 = eval_offset_macro(est, "offset2", session, row, nooffset)?;
+                        let zb = rows.xb("lnsigma", row)?;
+                        let off2 = rows.offset("offset2", row, nooffset)?;
                         let zeta_opt = zb.zip(off2).map(|(a, b)| a + b);
                         match (y_opt, eta_opt, zeta_opt) {
                             (Some(yv), Some(eta), Some(zeta)) => {
@@ -4245,7 +4206,6 @@ fn predict_fracreg(
     let [(newvar, storage)] = targets.vars.as_slice() else {
         return Err(SessionError::runtime(103, "too many variables specified"));
     };
-    let k_total = est.stripes.len();
     let vals = with_ts_columns(
         session,
         false,
@@ -4254,6 +4214,7 @@ fn predict_fracreg(
                 materialize_ts_columns(session, &ts_terms)?;
             }
             let n_obs = session.dataset().n_obs();
+            let rows = EquationRows::new(est, session.dataset());
             let mut out = Vec::with_capacity(n_obs);
             for (row, &keep) in mask.iter().enumerate().take(n_obs) {
                 if !keep {
@@ -4261,27 +4222,24 @@ fn predict_fracreg(
                     continue;
                 }
                 let v = match stat {
-                    Stat::Stdp => {
-                        eval_equation_stdp(&est.design, &est.v, k_total, &est.depvar, session, row)?
-                    }
+                    Stat::Stdp => rows.stdp(&est.depvar, row)?,
                     Stat::Xb => {
-                        let xb = eval_equation_xb(&est.design, &est.b, &est.depvar, session, row)?;
-                        let off1 = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                        let xb = rows.xb(&est.depvar, row)?;
+                        let off1 = rows.offset("offset", row, nooffset)?;
                         xb.zip(off1).map(|(a, b)| a + b)
                     }
                     Stat::Sigma => {
-                        let zb = eval_equation_xb(&est.design, &est.b, "lnsigma", session, row)?;
-                        let off2 = eval_offset_macro(est, "offset2", session, row, nooffset)?;
+                        let zb = rows.xb("lnsigma", row)?;
+                        let off2 = rows.offset("offset2", row, nooffset)?;
                         zb.zip(off2).map(|(a, b)| (a + b).exp())
                     }
                     Stat::Cm => {
-                        let xb = eval_equation_xb(&est.design, &est.b, &est.depvar, session, row)?;
-                        let off1 = eval_offset_macro(est, "offset", session, row, nooffset)?;
+                        let xb = rows.xb(&est.depvar, row)?;
+                        let off1 = rows.offset("offset", row, nooffset)?;
                         let eta_opt = xb.zip(off1).map(|(a, b)| a + b);
                         if is_het {
-                            let zb =
-                                eval_equation_xb(&est.design, &est.b, "lnsigma", session, row)?;
-                            let off2 = eval_offset_macro(est, "offset2", session, row, nooffset)?;
+                            let zb = rows.xb("lnsigma", row)?;
+                            let off2 = rows.offset("offset2", row, nooffset)?;
                             let zeta_opt = zb.zip(off2).map(|(a, b)| a + b);
                             eta_opt
                                 .zip(zeta_opt)

@@ -13,8 +13,8 @@ struct CountingAlloc;
 static ALLOC: CountingAlloc = CountingAlloc;
 
 thread_local! {
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-    static LIVE_BYTES: Cell<isize> = const { Cell::new(0) };
+    pub(crate) static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static LIVE_BYTES: Cell<isize> = const { Cell::new(0) };
     static PEAK_BYTES: Cell<isize> = const { Cell::new(0) };
 }
 

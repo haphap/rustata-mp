@@ -10,6 +10,27 @@ fn cli_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rustata-cli")
 }
 
+/// Without `--cwd` the working folder has no name, only `.`.
+#[test]
+fn sysuse_dir_lists_the_folder_that_the_command_line_starts_in() {
+    let (folder, state_root) = (tempdir().unwrap(), tempdir().unwrap());
+    fs::create_dir(folder.path().join("m")).unwrap();
+    let script =
+        "set obs 2\ngen x = 1\nquietly save here\nquietly save m/mine\nsysuse dir\nsysuse mine";
+    let out = Command::new(cli_bin())
+        .current_dir(folder.path())
+        .env("RUSTATA_STATE_ROOT", state_root.path())
+        .args(["eval", script])
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{shown}");
+    assert!(
+        shown.contains("here.dta") && shown.contains("mine.dta"),
+        "{shown}"
+    );
+}
+
 #[test]
 fn all_six_subcommands_work_from_empty_temp_dir_without_support_root_or_python() {
     let empty_cwd = tempdir().unwrap();

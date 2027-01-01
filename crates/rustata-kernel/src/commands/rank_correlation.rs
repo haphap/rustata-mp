@@ -7,6 +7,7 @@
 use statrs::distribution::{ContinuousCDF, Normal};
 use statrs::function::beta::beta_reg;
 
+use crate::commands::stats::UsedRows;
 use crate::dataset::ColumnData;
 use crate::parallel::for_each_task;
 
@@ -41,17 +42,17 @@ impl RankCorrelation {
     }
 }
 
-/// The correlations of the columns 0 and 1, 0 and 2, …, 1 and 2, … over the `selected` rows, and how
+/// The correlations of the columns 0 and 1, 0 and 2, …, 1 and 2, … over the `used` rows, and how
 /// many of these rows have a number in each column.
 pub(super) fn rank_correlations(
     threads: usize,
     columns: &[&ColumnData],
-    selected: &[bool],
+    used: &UsedRows,
 ) -> (Vec<RankCorrelation>, Vec<usize>) {
     let mut variables: Vec<Option<Variable>> = columns.iter().map(|_| None).collect();
     let tasks = columns.iter().zip(&mut variables).collect();
     for_each_task(threads, tasks, |(column, variable)| {
-        *variable = Some(Variable::new(&column.values_or_nan(selected)));
+        *variable = Some(Variable::new(&used.values_or_nan(column)));
     });
     let variables: Vec<Variable> = variables.into_iter().flatten().collect();
     let later = |i: usize| variables[i + 1..].iter().map(move |y| (i, y));
@@ -263,6 +264,7 @@ fn distribution(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::RowSelection;
     use crate::dataset::PackedDouble;
 
     /// Without the shortcuts: the ranks of the shared rows, from their number of smaller values.
@@ -293,7 +295,8 @@ mod tests {
             })
             .collect();
         let columns: Vec<&ColumnData> = columns.iter().collect();
-        let (found, counts) = rank_correlations(1, &columns, &selected);
+        let rows = RowSelection::Mask(selected.clone());
+        let (found, counts) = rank_correlations(1, &columns, &UsedRows::new(rows, n));
         let mut found = found.iter();
         for a in 0..4 {
             let known = (0..n).filter(|&row| selected[row] && !values[a][row].is_nan());
@@ -317,6 +320,38 @@ mod tests {
             }
         }
         assert!(found.next().is_none());
+    }
+
+    #[test]
+    fn a_few_rows_of_many_have_the_numbers_of_these_rows_alone() {
+        let n = 400;
+        let cell = |row: usize, column: usize| match (row * 5 + column) % 9 {
+            0 => f64::NAN,
+            _ => ((row * (7 + column)) % 23) as f64,
+        };
+        let columns = |rows: &[usize]| -> Vec<ColumnData> {
+            let column = |column| rows.iter().map(move |&row| cell(row, column));
+            (0..3)
+                .map(|j| ColumnData::Double(column(j).map(PackedDouble::from_f64_lossy).collect()))
+                .collect()
+        };
+        let few: Vec<usize> = (0..n).filter(|row| row % 6 == 1).collect();
+        let (all, alone) = (columns(&(0..n).collect::<Vec<_>>()), columns(&few));
+        for complete in [false, true] {
+            let found = |columns: &[ColumnData], rows: RowSelection, n: usize| {
+                let columns: Vec<&ColumnData> = columns.iter().collect();
+                let mut used = UsedRows::new(rows, n);
+                for column in columns.iter().filter(|_| complete) {
+                    used.unselect_missing(column);
+                }
+                rank_correlations(1, &columns, &used)
+            };
+            let picked = found(&all, RowSelection::Vec(few.clone()), n);
+            assert_eq!(
+                picked,
+                found(&alone, RowSelection::All(few.len()), few.len())
+            );
+        }
     }
 
     #[test]

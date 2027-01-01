@@ -3,21 +3,20 @@
 //! [`BoundStrExpr`] and [`BoundStrNum`] are to strings what [`BoundNumExpr`] is to numbers.
 //! `compile` resolves names and functions once and returns `None` for everything that could fail
 //! or that is not covered (mixed types, a wrong number of arguments, random draws, `sum()`,
-//! regular expressions): the caller then evaluates row by row with
+//! most regular expressions, see [`matches`]): the caller then evaluates row by row with
 //! [`eval_expr`](super::expr::eval_expr), which reports the error. Both ways share the functions of
 //! bytes at the top of this file.
 
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::expr::{
     BinaryOp, BoundEvalCtx, BoundNumExpr, Expr, FLAT_BLOCK_LEN, abbreviated_variable_idx,
     col_str_bytes, eval_expr,
 };
-use super::expr_ext::{
-    DisplayFormat, format_parsed, parse_date_with_mask, parse_display_format, parse_stata_real,
-};
+use super::expr_ext::{DisplayFormat, parse_display_format, parse_stata_real, write_parsed};
 use crate::byte_text::{bytes_to_text, text_to_bytes};
 use crate::commands::RowSelection;
 use crate::commands::inspect::{abbreviated_name, fit_cell};
@@ -25,12 +24,15 @@ use crate::dataset::{
     ColumnData, FixedStrColumn, MAX_FIXED_STR_WIDTH, StataDataset, StataNum, StataStorageType,
     StataValue, StrLValue,
 };
-use crate::expr::parse_clock;
 use crate::parallel::CHUNK_SIZE;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::parallel::{PARALLEL_EXPR_THRESHOLD, try_run_in_pool};
 use crate::session::{SessionError, StataMissing, StataScalar, StataSession};
-use rustata_mata::stdlib::name_byte;
+use rustata_mata::stdlib::{DateMask, name_byte};
+
+pub(crate) mod matches;
+
+use matches::{Replaced, RowFlags, RowTexts};
 
 // ===========================================================================
 // Functions of bytes
@@ -556,6 +558,9 @@ pub(crate) enum BoundStrExpr {
         if_false: Box<BoundStrExpr>,
         if_missing: Option<Box<BoundStrExpr>>,
     },
+    /// `regexs(n)`, looked up for the rows of one command.
+    Group(Arc<RowTexts>),
+    Replaced(Box<Replaced>),
 }
 
 pub(super) fn string_column(name: &str, session: &StataSession) -> Option<usize> {
@@ -610,7 +615,8 @@ pub(crate) fn is_string(expr: &Expr, session: &StataSession) -> bool {
             "cond" => args.get(1).is_some_and(|arg| is_string(arg, session)),
             "substr" | "trim" | "strtrim" | "ltrim" | "strltrim" | "rtrim" | "strrtrim"
             | "itrim" | "stritrim" | "word" | "lower" | "upper" | "strlower" | "strupper"
-            | "proper" | "strproper" | "usubstr" | "subinstr" | "string" | "strofreal" => true,
+            | "proper" | "strproper" | "usubstr" | "subinstr" | "string" | "strofreal"
+            | "regexs" | "ustrregexs" | "regexr" | "ustrregexrf" | "ustrregexra" => true,
             name => Made::named(name, args.len()).is_some(),
         },
         _ => false,
@@ -706,6 +712,11 @@ impl BoundStrExpr {
                             _ => None,
                         },
                     }),
+                    ("regexs" | "ustrregexs", args) => matches::held_texts(args),
+                    (name @ ("regexr" | "ustrregexrf" | "ustrregexra"), args) => {
+                        Replaced::compile(name, args, session, forbid)
+                            .map(|replaced| Self::Replaced(Box::new(replaced)))
+                    }
                     (name, args) => {
                         let (function, number_at) = Made::named(name, args.len())?;
                         let (mut texts, mut number) = (Vec::new(), None);
@@ -820,11 +831,8 @@ impl BoundStrExpr {
             }
             Self::Number(x, format) => {
                 let start = stack.len();
-                if let Some(text) = format
-                    .as_ref()
-                    .and_then(|format| format_parsed(x.at(ctx, row), format))
-                {
-                    stack.extend_from_slice(text.as_bytes());
+                if let Some(format) = format {
+                    write_parsed(stack, x.at(ctx, row), format);
                 }
                 Piece::Stack(start, stack.len())
             }
@@ -877,6 +885,8 @@ impl BoundStrExpr {
                 };
                 chosen.eval(ctx, row, stack)
             }
+            Self::Group(texts) => Piece::Slice(texts.at(row)),
+            Self::Replaced(replaced) => replaced.eval(ctx, row, stack),
         }
     }
 
@@ -898,7 +908,8 @@ impl BoundStrExpr {
     /// Call `found(column, whether other rows of it are read)` for every column in `self`.
     fn for_each_col(&self, found: &mut dyn FnMut(usize, bool)) {
         match self {
-            Self::Const(_) => {}
+            Self::Const(_) | Self::Group(_) => {}
+            Self::Replaced(replaced) => replaced.for_each_col(found),
             Self::Col(col) => found(*col, false),
             Self::Element(col, index) => {
                 found(*col, true);
@@ -996,7 +1007,15 @@ pub(crate) fn subinstr_bytes(s: &[u8], from: &[u8], to: &[u8], limit: StataNum) 
 // ===========================================================================
 
 /// Reads a text with a mask and a top year: days or milliseconds since 1960.
-type ReadDate = fn(&[u8], &[u8], Option<f64>) -> Option<i64>;
+type ReadDate = fn(&DateMask, &[u8], Option<f64>) -> Option<i64>;
+
+/// The mask of a date.
+#[derive(Debug, Clone)]
+pub(crate) enum Mask {
+    /// The same in every row; `None` if no text fits it.
+    Known(Option<DateMask>),
+    Each(BoundStrExpr),
+}
 
 /// Pre-bound, infallible number that is computed from strings.
 #[derive(Debug, Clone)]
@@ -1015,9 +1034,11 @@ pub(crate) enum BoundStrNum {
     Date {
         parse: ReadDate,
         text: BoundStrExpr,
-        mask: BoundStrExpr,
+        mask: Mask,
         top_year: Option<BoundNumExpr>,
     },
+    /// `regexm()`, searched for in the rows of one command.
+    Found(Arc<RowFlags>),
 }
 
 thread_local! {
@@ -1066,14 +1087,18 @@ impl BoundStrNum {
             ("inrange", [s, low, high]) => {
                 Some(Self::InRange(Box::new([text(s)?, text(low)?, text(high)?])))
             }
+            ("regexm" | "ustrregexm", args) => matches::held_flags(args),
             ("date" | "daily" | "clock", [s, mask, rest @ ..]) if rest.len() <= 1 => {
                 Some(Self::Date {
                     parse: match lower {
-                        "clock" => parse_clock,
-                        _ => parse_date_with_mask,
+                        "clock" => DateMask::clock,
+                        _ => DateMask::date,
                     },
                     text: text(s)?,
-                    mask: text(mask)?,
+                    mask: match text(mask)? {
+                        BoundStrExpr::Const(mask) => Mask::Known(DateMask::new(&mask)),
+                        mask => Mask::Each(mask),
+                    },
                     top_year: match rest {
                         [year] => Some(number(year, session, forbid)?),
                         _ => None,
@@ -1091,6 +1116,12 @@ impl BoundStrNum {
         rows: impl Iterator<Item = usize>,
         out: &mut [f64],
     ) {
+        if let Self::Found(flags) = self {
+            for (value, row) in out.iter_mut().zip(rows) {
+                *value = f64::from(u8::from(flags.at(row)));
+            }
+            return;
+        }
         let mut stack = STACK.take();
         for (value, row) in out.iter_mut().zip(rows) {
             stack.clear();
@@ -1168,16 +1199,26 @@ impl BoundStrNum {
                 top_year,
             } => {
                 let text = text.eval(ctx, row, stack);
-                let mask = mask.eval(ctx, row, stack);
+                let of_row;
+                let mask = match mask {
+                    Mask::Known(mask) => mask,
+                    Mask::Each(mask) => {
+                        let mask = mask.eval(ctx, row, stack);
+                        of_row = DateMask::new(mask.bytes(stack));
+                        &of_row
+                    }
+                };
                 let top_year = top_year.as_ref().and_then(|year| match year.at(ctx, row) {
                     StataNum::Finite(year) => Some(year),
                     StataNum::Missing(_) => None,
                 });
-                parse(text.bytes(stack), mask.bytes(stack), top_year)
+                let time = mask.as_ref();
+                time.and_then(|mask| parse(mask, text.bytes(stack), top_year))
                     .map_or(StataNum::Missing(StataMissing::Dot), |time| {
                         StataNum::from_f64(time as f64)
                     })
             }
+            Self::Found(flags) => flag(flags.at(row)),
         }
     }
 
@@ -1198,6 +1239,7 @@ impl BoundStrNum {
                 items.iter().for_each(|item| item.for_each_col(found));
             }
             Self::InRange(args) => args.iter().for_each(|arg| arg.for_each_col(found)),
+            Self::Found(_) => {}
             Self::Date {
                 text,
                 mask,
@@ -1205,7 +1247,9 @@ impl BoundStrNum {
                 ..
             } => {
                 text.for_each_col(found);
-                mask.for_each_col(found);
+                if let Mask::Each(mask) = mask {
+                    mask.for_each_col(found);
+                }
                 if let Some(top_year) = top_year {
                     top_year.for_each_col(found);
                 }
@@ -1234,6 +1278,8 @@ impl Texts {
         threads: usize,
     ) -> Option<Self> {
         let chunk_texts = |rows: &[usize]| {
+            // The buffers of a regular expression serve one thread at a time.
+            let text = &text.clone();
             let mut bytes = Vec::with_capacity(rows.len() * 8);
             let mut lens = Vec::with_capacity(rows.len());
             for &row in rows {
@@ -1250,15 +1296,16 @@ impl Texts {
             Some((bytes, lens))
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let parallel: Option<Option<Vec<_>>> =
-            if threads > 1 && rows.len() >= PARALLEL_EXPR_THRESHOLD {
-                use rayon::prelude::*;
-                try_run_in_pool(threads, || {
-                    rows.par_chunks(CHUNK_SIZE).map(chunk_texts).collect()
-                })
-            } else {
-                None
-            };
+        let parallel: Option<Option<Vec<_>>> = if threads > 1
+            && crate::parallel::is_worth_threads(rows.len(), PARALLEL_EXPR_THRESHOLD)
+        {
+            use rayon::prelude::*;
+            try_run_in_pool(threads, || {
+                rows.par_chunks(CHUNK_SIZE).map(chunk_texts).collect()
+            })
+        } else {
+            None
+        };
         #[cfg(target_arch = "wasm32")]
         let parallel: Option<Option<Vec<_>>> = {
             let _ = threads;
@@ -2361,7 +2408,7 @@ mod tests {
         for storage in [StataStorageType::StrL, StataStorageType::Byte] {
             assert!(generate_text(&session, &parse("s"), Some(storage), &all).is_none());
         }
-        for source in ["x", "x[_n-1]", "s + x", "regexr(s, \"1\", \"\")", "nosuch"] {
+        for source in ["x", "x[_n-1]", "s + x", "regexr(s, \"(\", \"\")", "nosuch"] {
             assert!(generate_text(&session, &parse(source), None, &all).is_none());
             assert!(
                 replace_text(&session, column("s"), &parse(source), &all, None, true).is_none()

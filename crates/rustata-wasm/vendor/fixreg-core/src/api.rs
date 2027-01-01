@@ -177,18 +177,18 @@ pub struct Prep<'a> {
     pub sep_fe: bool,
 }
 
-/// Execution context. The callbacks are deliberately not `Sync`: they may only be called on the
-/// orchestration (Stata) thread, never inside a parallel kernel (plan D4).
+/// Execution context. The callbacks are called between the parallel kernels, never inside one, from
+/// the worker that runs the step ([`crate::par::with_pool`]).
 pub struct Ctx<'a> {
     /// Worker threads; 0 = all logical CPUs.
     pub threads: usize,
     /// 0 quiet, 1 summary, 2 per-phase timings.
     pub verbose: u8,
     /// Polled between kernels and iterations; `true` aborts with [`RfError::Interrupted`].
-    pub interrupt: &'a dyn Fn() -> bool,
+    pub interrupt: &'a (dyn Fn() -> bool + Sync),
     /// Real-time log sink (iteration logs, verbose output): one line per call, without a
     /// trailing newline (the plugin appends it).
-    pub log: &'a dyn Fn(&str),
+    pub log: &'a (dyn Fn(&str) + Sync),
 }
 
 fn never_interrupt() -> bool {

@@ -1,7 +1,8 @@
 //! Scoped thread pool and deterministic parallel primitives (plan D3, D4).
 //!
 //! Rules every kernel follows:
-//! - Orchestration runs on the calling thread; only kernels enter [`Pool::install`].
+//! - Orchestration runs on one worker of the pool ([`with_pool`]); [`Pool::install`] inside it
+//!   starts its kernel at once.
 //! - Work is split into fixed-size chunks ([`CHUNK`]) independent of the thread count, and
 //!   per-chunk results are combined in chunk order, so results are bit-identical for any
 //!   number of threads.
@@ -27,8 +28,7 @@ use crate::error::RfError;
 /// Fixed reduction/scatter chunk size (rows or cells).
 pub const CHUNK: usize = 16_384;
 
-/// A live worker pool. The workers are joined when [`with_pool`] returns, except the single worker
-/// of a one-thread pool, which waits for the calling thread's next pool ([`one_worker`]).
+/// A live worker pool, see [`with_pool`].
 pub struct Pool<'a> {
     pool: &'a rayon::ThreadPool,
 }
@@ -65,63 +65,94 @@ pub fn resolve_threads(threads: usize) -> usize {
 }
 
 /// Threads worth starting for `work` rows or cells: at most one per [`CHUNK`], since chunks are
-/// the unit of parallel work. A 16-thread scoped pool costs ~=0.2 ms to build and join, which
-/// dominates small problems. Results do not depend on the thread count (D3), so capping is safe.
+/// the unit of parallel work. Results do not depend on the thread count (D3), so capping is safe.
 pub fn threads_for(requested: usize, work: usize) -> usize {
     resolve_threads(requested).min(work.div_ceil(CHUNK)).max(1)
 }
 
-/// Runs `body` on the calling thread with a scoped pool of `threads` workers (0 = all CPUs).
-/// No worker of a pool of several outlives this call. Workers take the calling thread's [`FpEnv`]
-/// and, on Linux, one physical core each when there are as many workers as cores (the `cores`
-/// module).
-pub fn with_pool<R>(threads: usize, body: impl FnOnce(&Pool) -> R) -> Result<R, RfError> {
+/// Runs `body` with a pool of `threads` workers (0 = all CPUs), on one of them: every parallel step
+/// inside then starts at once, where a call from outside would wake a worker and wait for it each
+/// time. Workers take the calling thread's [`FpEnv`] and, on Linux, one physical core each when
+/// there are as many workers as cores (the `cores` module).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_pool<R: Send>(threads: usize, body: impl FnOnce(&Pool) -> R + Send) -> Result<R, RfError> {
     let env = FpEnv::current();
     let threads = resolve_threads(threads);
-    #[cfg(not(target_arch = "wasm32"))]
-    if threads == 1 {
-        let pool = one_worker(env)?;
-        return Ok(body(&Pool { pool: &pool }));
-    }
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    let cores = crate::cores::worker_sets(threads);
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .thread_name(|i| format!("fixreg-{i}"))
-        .build_scoped(
-            move |thread| {
-                env.apply();
-                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-                if let Some(sets) = &cores {
-                    sets[thread.index()].bind();
-                }
-                thread.run()
-            },
-            |pool| body(&Pool { pool }),
-        )
-        .map_err(|e| RfError::Internal(format!("cannot start thread pool: {e}")))
+    if let Some(cores) = crate::cores::worker_sets(threads) {
+        // The set of allowed cores can change, so these workers end with the call.
+        return rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("fixreg-{i}"))
+            .stack_size(STACK)
+            .build_scoped(
+                |thread| {
+                    env.apply();
+                    cores[thread.index()].bind();
+                    thread.run()
+                },
+                |pool| pool.install(|| body(&Pool { pool })),
+            )
+            .map_err(no_pool);
+    }
+    let kept = kept_pool(threads, env)?;
+    let pool: &rayon::ThreadPool = &kept;
+    Ok(pool.install(|| body(&Pool { pool })))
 }
 
-/// The calling thread's one-worker pool, started at its first use and again when the thread's
-/// [`FpEnv`] has changed. A small fit asks for several such pools; starting and joining a thread
-/// for each cost more than the fit on a busy machine. The worker ends with the calling thread.
+/// Runs `body` on the calling thread, the only one there is.
+#[cfg(target_arch = "wasm32")]
+pub fn with_pool<R: Send>(threads: usize, body: impl FnOnce(&Pool) -> R + Send) -> Result<R, RfError> {
+    let threads = resolve_threads(threads);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build_scoped(|thread| thread.run(), |pool| body(&Pool { pool }))
+        .map_err(no_pool)
+}
+
+fn no_pool(e: rayon::ThreadPoolBuildError) -> RfError {
+    RfError::Internal(format!("cannot start thread pool: {e}"))
+}
+
+/// Stack of a worker. A whole step runs there, not only its kernels.
 #[cfg(not(target_arch = "wasm32"))]
-fn one_worker(env: FpEnv) -> Result<Rc<rayon::ThreadPool>, RfError> {
+const STACK: usize = 16 << 20;
+
+/// Pools that a thread keeps: a fit asks for one of the size of its data before, and one of the
+/// size of its sample after observations were dropped.
+#[cfg(not(target_arch = "wasm32"))]
+const KEPT_POOLS: usize = 2;
+
+/// The calling thread's pool of `threads` workers in the state `env`, started at its first use. A
+/// fit asks for several pools; starting and joining threads for each cost more than a small fit.
+/// The workers end with the calling thread, or when it has used [`KEPT_POOLS`] others since.
+#[cfg(not(target_arch = "wasm32"))]
+fn kept_pool(threads: usize, env: FpEnv) -> Result<Rc<rayon::ThreadPool>, RfError> {
+    type Kept = (usize, FpEnv, Rc<rayon::ThreadPool>);
     thread_local! {
-        static WORKER: RefCell<Option<(FpEnv, Rc<rayon::ThreadPool>)>> = const { RefCell::new(None) };
+        /// The one used last is the last.
+        static POOLS: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
     }
-    WORKER.with_borrow_mut(|slot| {
-        if let Some((_, pool)) = slot.as_ref().filter(|(e, _)| *e == env) {
-            return Ok(Rc::clone(pool));
-        }
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .thread_name(|i| format!("fixreg-{i}"))
-            .start_handler(move |_| env.apply())
-            .build()
-            .map_err(|e| RfError::Internal(format!("cannot start thread pool: {e}")))?;
-        let pool = Rc::new(pool);
-        *slot = Some((env, Rc::clone(&pool)));
+    POOLS.with_borrow_mut(|pools| {
+        let known = pools.iter().position(|(size, state, _)| (*size, *state) == (threads, env));
+        let kept = match known {
+            Some(i) => pools.remove(i),
+            None => {
+                if pools.len() == KEPT_POOLS {
+                    pools.remove(0);
+                }
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .thread_name(|i| format!("fixreg-{i}"))
+                    .stack_size(STACK)
+                    .start_handler(move |_| env.apply())
+                    .build()
+                    .map_err(no_pool)?;
+                (threads, env, Rc::new(pool))
+            }
+        };
+        let pool = Rc::clone(&kept.2);
+        pools.push(kept);
         Ok(pool)
     })
 }
@@ -251,6 +282,11 @@ pub fn alloc_vec<T: Clone>(n: usize, value: T) -> Result<Vec<T>, RfError> {
     v.try_reserve_exact(n).map_err(|_| RfError::OutOfMemory)?;
     v.resize(n, value);
     Ok(v)
+}
+
+/// The bytes that a list holds, those without a value yet included.
+pub(crate) fn held<T>(list: &Vec<T>) -> usize {
+    list.capacity() * size_of::<T>()
 }
 
 /// Cached runtime check for AVX2 + FMA on x86-64 (`false` elsewhere). Constant across all threads
@@ -450,6 +486,34 @@ mod tests {
         let a = run(1);
         assert_eq!(a, run(3));
         assert_eq!(a, run(8));
+    }
+
+    /// The body runs on a worker, which is the same one in the next call with as many threads. An
+    /// error of the body and a panic in it leave a pool that still works.
+    #[test]
+    fn pools_last_between_calls() {
+        let worker = |threads| {
+            with_pool(threads, |pool| {
+                assert_eq!((pool.threads(), rayon::current_num_threads()), (threads, threads));
+                pool.rayon().broadcast(|_| std::thread::current().id())
+            })
+            .unwrap()
+        };
+        // No size that could be the number of cores of the machine: those workers are bound.
+        for threads in [1, 3] {
+            let first = worker(threads);
+            assert!(!first.contains(&std::thread::current().id()));
+            assert_eq!(worker(threads), first);
+            let panicked = std::panic::catch_unwind(|| with_pool(threads, |_| -> u8 { panic!("in the body") }));
+            assert!(panicked.is_err());
+            assert_eq!(worker(threads), first);
+        }
+        let (one, three) = (worker(1), worker(3));
+        assert_eq!((worker(1), worker(3)), (one.clone(), three.clone()));
+        // A third size takes the place of the one that was not used for longest.
+        worker(7);
+        assert_eq!(worker(3), three);
+        assert_ne!(worker(1), one);
     }
 
     /// Pool workers run with the creating thread's x87 precision (64 bits here,

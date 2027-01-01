@@ -1,0 +1,186 @@
+{
+  "schema_version": 1,
+  "case_id": "vce_parse_options_have_long_names",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 10,
+      "variables": [
+        {
+          "name": "id",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": null,
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 0.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 0.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 0.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            }
+          ]
+        },
+        {
+          "name": "x",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": null,
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "op(Robust OIM) : , vce(robust) -> 198  \nopt(Robust OIM) : , vce(robust) -> 0 vce(robust) \noptl(Robust OIM) : , vce(robust) -> 0 vce(robust) \noptlist(Robust OIM) : , vce(robust) -> 0 vce(robust) \noptlists(Robust OIM) : , vce(robust) -> 198  \nargop(CLuster) : , vce(cluster id) -> 198  \nargopt(CLuster) : , vce(cluster id) -> 0 vce(cluster id) id\nargoptl(CLuster) : , vce(cluster id) -> 0 vce(cluster id) id\nargoptlist(CLuster) : , vce(cluster id) -> 0 vce(cluster id) id\nargoptlists(CLuster) : , vce(cluster id) -> 198  \noptlist(Robust OIM) argoptlist(CLuster) pwallowed(oim) old : [pw=id], cluster(id) -> 0 vce(cluster id) id\noptlist(OIM) opt(Robust) : , vce(oim) -> 198  \nopt(Robust OIM) argopt(CLuster) old : , cluster() -> 0  \nopt(Robust OIM) argopt(CLuster) old : [pw=x], cluster() -> 0 vce(robust) \nopt(Robust OIM) argopt(CLuster) old : , robust cluster() -> 0 vce(robust) \nopt(Robust OIM) argopt(CLuster) old : [pw=x], robust cluster() -> 0 vce(robust) \nopt(Robust OIM) argopt(CLuster) old : , vce(cluster id) cluster() -> 0 vce(cluster id) id\nopt(Robust OIM) argopt(CLuster) old : [pw=x], vce(cluster id) cluster() -> 0 vce(cluster id) id\nopt(Robust OIM) argopt(CLuster) old : , vce(oim) cluster() -> 0 vce(oim) \nopt(Robust OIM) argopt(CLuster) old : [pw=x], vce(oim) cluster() -> 198  \nopt(Robust OIM) argopt(CLuster) old : , cluster() cluster(id) -> 198  \nopt(Robust OIM) argopt(CLuster) old : [pw=x], cluster() cluster(id) -> 198  \nopt(Robust OIM) argopt(CLuster) old : , cluster(id x) -> 103  \nopt(Robust OIM) argopt(CLuster) old : [pw=x], cluster(id x) -> 103  \nopt(Robust OIM) argopt(CLuster) old : , vce( ) -> 198  \nopt(Robust OIM) argopt(CLuster) old : [pw=x], vce( ) -> 198  \n",
+    "output_files": {},
+    "completed": true
+  }
+}

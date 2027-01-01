@@ -202,7 +202,7 @@ fn summarize_columns(
         let cells = dataset.n_obs().saturating_mul(columns.len());
         if threads >= 2
             && columns.len() >= 2
-            && cells >= PARALLEL_CELL_THRESHOLD
+            && crate::parallel::is_worth_threads(cells, PARALLEL_CELL_THRESHOLD)
             && let Some(out) = crate::parallel::try_run_in_pool(threads, || {
                 // Tall columns share their chunks with the same workers. A string column has none,
                 // so it takes one worker, beside the other columns.
@@ -337,6 +337,20 @@ fn neumaier_add(sum: &mut f64, comp: &mut f64, x: f64) {
         *comp += (x - t) + *sum;
     }
     *sum = t;
+}
+
+/// Several sums at once, each as [`compensated_sum`] gives it. They do not wait for each other, so
+/// three take about as long as one.
+pub(crate) fn compensated_sums<const N: usize>(
+    values: impl IntoIterator<Item = [f64; N]>,
+) -> [f64; N] {
+    let (mut sums, mut comps) = ([0.0; N], [0.0; N]);
+    for terms in values {
+        for ((sum, comp), x) in sums.iter_mut().zip(&mut comps).zip(terms) {
+            neumaier_add(sum, comp, x);
+        }
+    }
+    std::array::from_fn(|k| sums[k] + comps[k])
 }
 
 /// The sum of `values`, rounded once.
@@ -669,6 +683,17 @@ mod tests {
             count,
         })
         .collect()
+    }
+
+    #[test]
+    fn sums_side_by_side_are_the_single_sums() {
+        let values: Vec<f64> = (0..1000)
+            .map(|k: i32| f64::from(k * 7919 % 1000 - 499) * 10_f64.powi(k % 23 - 11))
+            .collect();
+        let three = compensated_sums(values.iter().map(|&x| [x, x * x, 1.0]));
+        let one = |f: fn(f64) -> f64| compensated_sum(values.iter().map(|&x| f(x)));
+        assert_eq!(three, [one(|x| x), one(|x| x * x), 1000.0]);
+        assert_eq!(compensated_sums(std::iter::empty::<[f64; 2]>()), [0.0; 2]);
     }
 
     /// Text columns beside numeric ones, on both sides of the number of rows from which numeric

@@ -66,6 +66,12 @@ scatter y x ~ addplot: twoway line hi x
 scatter y x ~ addplot: line nosuch x
 scatter y x ~ addplot: line hi x, name(g)
 scatter y x ~ addplot: line hi x, saving(g)
+scatter y x ~ addplot: line hi x, saving()
+scatter y x ~ addplot: line hi x, ytitle("Y2", axis(2))
+scatter y x ~ addplot: line hi x, ylabel(0 5, axis(2))
+scatter y x ~ addplot: line hi x, xline(5, axis(2))
+scatter y x ~ addplot: line hi x, yaxis(2) ytitle("Y2", axis(2))
+scatter y x, xaxis(3) ~ addplot: line hi x, xscale(range(0 20) axis(2))
 scatter y x ~ addplot: line hi x, by(b)
 scatter y x ~ addplot: line hi x, nodraw
 scatter y x ~ addplot: line hi x, norescale
@@ -213,11 +219,36 @@ fn addplot_adds_to_the_plots_of_the_graph() {
         assert_eq!([count(panels[0]), count(panels[1])], expected, "{command}");
     }
 
+    // Black-box Stata 19.5: these axes are there.
+    for (axes, option) in [
+        ("1 2", "xline(5, axis(2))"),
+        ("1 2", "xscale(range(0 20) axis(2))"),
+        ("3", "xscale(range(0 20) axis(3))"),
+    ] {
+        s.run_script(&format!(
+            "scatter y x, xaxis({axes})\naddplot: line hi x, {option}"
+        ))
+        .unwrap();
+    }
+
     // What is not drawn as Stata does stops.
     s.run_script("scatter y x, by(b)").unwrap();
     assert_eq!(rc(&mut s, "addplot: line hi x, title(new)"), 199);
     s.run_script("line y sq, xla(9)\naddplot: li y x").unwrap();
     assert!(s.latest_plot().unwrap().x_ticks.is_empty());
+    // The format of the labels says whether the axis has dates, not that of the variable.
+    for (drawn, kept) in [
+        (
+            "line y sq, xlabel(9, format(%9.0f))\naddplot: line hi sq",
+            1,
+        ),
+        ("line y x, xlabel(9, format(%td))\naddplot: line hi x", 0),
+        ("line y x, xlabel(9, format(%tw))\naddplot: line hi x", 0),
+        ("line y x, xlabel(9, format(%tq))\naddplot: line hi x", 1),
+    ] {
+        s.run_script(drawn).unwrap();
+        assert_eq!(s.latest_plot().unwrap().x_ticks.len(), kept, "{drawn}");
+    }
     s.run_script("scatter y x").unwrap();
     assert_eq!(rc(&mut s, "addplot: line hi x, yaxis(2) norescaling"), 199);
     assert_eq!(rc(&mut s, "addplot: , xlabel(, valuelabel)"), 199);
@@ -235,6 +266,7 @@ twoway bar y x, bartype(spanning a)
 twoway bar y x, bartype(a) bartype(spanning)
 twoway bar y x, bartype(\"\") bartype(spanning) bartype()
 twoway bar y x, bart(spanning)
+twoway bar y x, bartype(`\"spanning\"')
 twoway bar y sq, bartype(spanning)
 twoway bar y u, bartype(spanning)
 twoway bar y u, bartype(spanning) sort
@@ -330,9 +362,13 @@ fn bartype_belongs_to_bars() {
         assert_eq!(rc(&mut s, command), expected, "{command}");
     }
     // The last type counts, and the others are normal bars.
-    s.run_script("twoway bar y x, bartype(spanning) bartype( ) bartype()")
-        .unwrap();
-    assert!(matches!(&layers(&s)[..], [PlotLayer::Bar { .. }]));
+    for types in [
+        "bartype(spanning) bartype( ) bartype()",
+        "bartype(\"\" spanning)",
+    ] {
+        s.run_script(&format!("twoway bar y x, {types}")).unwrap();
+        assert!(matches!(&layers(&s)[..], [PlotLayer::Bar { .. }]));
+    }
 }
 
 /// The options of a model come before those of `p#()`, of `||` and of the whole graph; only the
@@ -390,6 +426,8 @@ m4, omitted keep(oL.z)
 m1, eform eform(x)
 m1, eform() noeform
 (m1, eform()) m2, eform(z)
+(m1, eform( )) m2, eform(x)
+m1 m2, eform( ) eform
 m1 m2, noeform nooffsets
 m1 m2, noomitted level(90) nobaselevels nooffsets
 m1 m2, p1(noomitted nobogus)

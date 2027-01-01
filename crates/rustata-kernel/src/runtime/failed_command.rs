@@ -220,6 +220,33 @@ mod tests {
         }
     }
 
+    /// A program remembers its lines after a few calls.
+    #[test]
+    fn a_program_called_often_names_the_same_command_as_one_called_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut session = StataSession::new(folder.path());
+        for (lines, command) in [
+            ("confirm number `1'", "confirm"),
+            ("if \"`1'\" != \"\" confirm number `1'", "confirm"),
+            ("local a = 1 + `1'", "local"),
+            ("display 1 + `1'", "display"),
+            ("if `1' {\n display 1\n}", "if"),
+            ("if 1 {\n display 1 + `1'\n}", "display"),
+            ("foreach v in `1' {\n display 1 + `v'\n}", "display"),
+            ("capture confirm number x\nassert `1' == 1", "assert"),
+        ] {
+            for calls in [1, 2, 3, 40] {
+                let code = format!(
+                    "capture program drop often\nprogram often\n{lines}\nend\n\
+                     forvalues i = 1/{calls} {{\n local a 1\n \
+                     if `i' == {calls} local a nosuch\n often `a'\n}}"
+                );
+                let name = failed(&mut session, &code);
+                assert_eq!(name.as_deref(), Some(command), "{calls} calls: {lines}");
+            }
+        }
+    }
+
     /// A loop runs some lines in a faster way after a few turns.
     #[test]
     fn a_long_loop_names_the_same_command_as_a_short_one() {
@@ -246,6 +273,15 @@ mod tests {
             ("if `i' >= 1 scalar a = 1 + `bad'", "scalar"),
             ("capture reg y x\n if `i' == `n' drop z", "drop"),
             ("if `i' >= 1 qui sum `v' [aw=`w']", "sum"),
+            ("confirm number `bad'", "confirm"),
+            ("qui assert `bad' == 0", "assert"),
+            ("if `i' >= 1 confirm number `bad'", "confirm"),
+            ("display 1 + `bad'", "display"),
+            ("global a = 1 + `bad'", "global"),
+            (
+                "capture confirm number y\n if `i' == `n' file write nofile \"`i'\"",
+                "file",
+            ),
         ] {
             for turns in [1, 2, 3, 20] {
                 let code = format!(

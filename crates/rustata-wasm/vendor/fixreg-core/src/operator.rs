@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use rayon::prelude::*;
 
 use crate::error::RfError;
-use crate::par::{CHUNK, MAX_DISPATCH_WIDTH, Pool, alloc_par, alloc_uninit, alloc_vec, assume_init, dispatch_width, has_avx2_fma, sum_chunks, width};
+use crate::par::{CHUNK, MAX_DISPATCH_WIDTH, Pool, alloc_par, alloc_uninit, alloc_vec, assume_init, dispatch_width, has_avx2_fma, held, sum_chunks, width};
 use crate::rng::SplitMix64;
 use crate::structure::{LevelCells, Structure, split_bounds};
 
@@ -63,6 +63,11 @@ pub struct WeightState {
 }
 
 impl WeightState {
+    pub fn bytes(&self) -> usize {
+        let numbers = [&self.n1, &self.nr, &self.diag].into_iter().chain(&self.w_rows).chain(&self.cell_sums).chain(&self.small_s);
+        numbers.map(held).sum::<usize>() + held(&self.redundant)
+    }
+
     /// Cell weights W_c (`None` = every W_c is 1).
     #[inline]
     pub fn cell_w(&self) -> Option<&[f64]> {
@@ -97,6 +102,10 @@ pub struct SegAgg {
 }
 
 impl SegAgg {
+    pub fn bytes(&self) -> usize {
+        held(&self.off) + held(&self.codes) + held(&self.sums)
+    }
+
     fn seg(&self, s: usize) -> (&[u32], &[f64]) {
         let r = self.off[s] as usize..self.off[s + 1] as usize;
         (&self.codes[r.clone()], &self.sums[r])
@@ -112,6 +121,10 @@ pub struct JointCells {
 }
 
 impl JointCells {
+    pub fn bytes(&self) -> usize {
+        held(&self.coord_block) + held(&self.cell_seg)
+    }
+
     /// Cells (ascending) whose code in the coordinate's (large) block is coordinate `k`.
     /// ([`Ops::joint_cells`] built the level-sorted cell lists.)
     fn cells<'a>(&'a self, st: &'a Structure, k: usize) -> &'a [u32] {
@@ -735,10 +748,19 @@ pub struct Ops<'a> {
 /// combine resets the entries it reads), so tasks start without a zeroing pass.
 #[derive(Default)]
 pub struct Scratch {
+    /// The columns of the whole solve when a call has only a part of them. The rows are then split
+    /// as for all, because the last bits of the sums depend on the split.
+    pub of: usize,
     zbuf: Vec<f64>,
     accs: Vec<Vec<f64>>,
     /// A call stopped between its tasks and the combine (a panic): the accumulators are not zero.
     dirty: bool,
+}
+
+impl Scratch {
+    pub fn bytes(&self) -> usize {
+        held(&self.zbuf) + held(&self.accs) + self.accs.iter().map(held).sum::<usize>()
+    }
 }
 
 /// One scatter task: segments `segs` (cells from `c0` on), the per-task accumulator of the
@@ -1240,17 +1262,13 @@ impl Ops<'_> {
         self.st.has_large() && self.st.m * r * 8 <= self.st.acc_bytes_max
     }
 
-    /// Whether [`Ops::apply`] / [`Ops::rhs`] need the M x r scratch.
-    pub fn needs_zbuf(&self, r: usize) -> bool {
-        self.st.has_large() && !self.accumulates_all(r)
-    }
-
-    /// Segment boundaries of the scatter tasks for accumulators of `acc_len` values: with every
-    /// block accumulated see [`acc_tasks`]; otherwise the fixed parts (grouped by
-    /// [`Structure::tasks`]). Depends only on the data, `r` and `acc_len` (never on the thread
-    /// count).
-    fn scatter_tasks(&self, r: usize, acc_len: usize, all: bool) -> Vec<u32> {
-        if all { acc_tasks(self.st, r, acc_len) } else { self.st.tasks(acc_len) }
+    /// How a solve for `r` columns splits its sums: whether every block goes through the
+    /// accumulators ([`Ops::accumulates_all`]), and the segment boundaries of the tasks: with every
+    /// block accumulated see [`acc_tasks`], otherwise the fixed parts (grouped by
+    /// [`Structure::tasks`]). Depends only on the data and `r` (never on the thread count).
+    pub fn split(&self, r: usize) -> (bool, Vec<u32>) {
+        let all = self.accumulates_all(r);
+        (all, if all { acc_tasks(self.st, r, self.st.m * r) } else { self.st.tasks(self.st.m_small * r) })
     }
 
     /// Runs `task` over the scatter tasks and scatters their per-cell values into the reduced
@@ -1270,12 +1288,11 @@ impl Ops<'_> {
         task: impl Fn(Task) + Sync,
     ) -> Result<Vec<f64>, RfError> {
         let st = self.st;
-        let all = self.accumulates_all(r);
-        let use_z = self.needs_zbuf(r);
+        let (all, tb) = self.split(r.max(sc.of));
+        let use_z = st.has_large() && !all;
         let acc_len = if all { st.m * r } else { st.m_small * r };
         // Blocks scattered through the accumulators: small ones (first), or all of them.
         let nacc = if all { st.nb } else { st.blocks.iter().filter(|b| b.small).count() };
-        let tb = self.scatter_tasks(r, acc_len, all);
         let cb = st.cell_bounds(&tb);
         let nt = tb.len() - 1;
         if use_z && sc.zbuf.len() < st.ncells * r {
@@ -1289,7 +1306,7 @@ impl Ops<'_> {
             sc.accs.iter_mut().for_each(|a| a.fill(0.0));
         }
         sc.dirty = true;
-        let Scratch { zbuf, accs, dirty } = sc;
+        let Scratch { zbuf, accs, dirty, .. } = sc;
         let zp: Vec<Option<&mut [f64]>> = if use_z {
             let zb: Vec<usize> = cb.iter().map(|c| c * r).collect();
             split_bounds(&mut zbuf[..st.ncells * r], &zb).into_iter().map(Some).collect()
@@ -2343,7 +2360,7 @@ mod tests {
                     let p: Vec<f64> = (0..ms).map(|_| rng.next_f64() - 0.5).collect();
                     let rr: Vec<f64> = (0..ms).map(|i| (0..ms).map(|k| a[i * ms + k] * p[k]).sum()).collect();
                     let mut z = vec![0.0; ms];
-                    d.apply(&rr, &mut z, ms, 1, pool);
+                    d.apply(&rr, &mut z, ms, 1, &crate::precond::Calls::new(&crate::absorber::Part::all(1), false), pool);
                     for i in 0..ms {
                         let back: f64 = (0..ms).map(|k| a[i * ms + k] * z[k]).sum();
                         assert!((back - rr[i]).abs() < 1e-9, "ginv row {i}: {back} vs {} (limit {limit})", rr[i]);

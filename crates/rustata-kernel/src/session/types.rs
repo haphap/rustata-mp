@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use super::StataSession;
+use super::scalar_map::{LaterNumber, ScalarMap};
 use crate::estimation::result::{MatrixNotes, NameNotes};
 
 /// Kind of non-builtin code executed by a session, recorded in the structured execution trace.
@@ -402,8 +403,8 @@ pub enum FileHandleMode {
     Write,
 }
 
-/// Open `file open` handle. Read handles buffer the whole file; write handles append each
-/// `file write` to disk immediately, so the session stays `Clone` and on-disk state is current.
+/// Open `file open` handle. Read handles buffer the whole file; what write handles have collected
+/// for their file is in [`super::write_file`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileHandle {
     pub path: PathBuf,
@@ -478,7 +479,7 @@ impl StataMatrix {
 /// Structured return namespace (`r()`, `e()`, or `s()`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReturnStore {
-    pub scalars: BTreeMap<String, StataScalar>,
+    pub scalars: ScalarMap,
     pub macros: BTreeMap<String, String>,
     pub matrices: BTreeMap<String, StataMatrix>,
     /// Order in which `scalars` were first posted through [`Self::set_scalar`] (Stata lists
@@ -591,6 +592,21 @@ impl ReturnStore {
         self.etable_display_eform
     }
 
+    /// A copy with other matrices.
+    pub(super) fn with_matrices(&self, matrices: BTreeMap<String, StataMatrix>) -> Self {
+        Self {
+            scalars: self.scalars.clone(),
+            macros: self.macros.clone(),
+            matrices,
+            scalar_order: self.scalar_order.clone(),
+            etable_display_level: self.etable_display_level,
+            etable_display_eform: self.etable_display_eform,
+            fit_notes: self.fit_notes.clone(),
+            is_from_file: self.is_from_file,
+            from_before: self.from_before,
+        }
+    }
+
     pub fn set_scalar(&mut self, name: impl Into<String>, value: StataScalar) {
         let name = name.into();
         if !self.scalars.contains_key(&name) {
@@ -598,6 +614,17 @@ impl ReturnStore {
             self.scalar_order.push(name.clone());
         }
         self.scalars.insert(name, value);
+    }
+
+    /// Posts a number that is worked out when somebody reads it, in the place that the order of the
+    /// names gives it.
+    pub(crate) fn set_later_scalar(&mut self, name: &str, number: Arc<LaterNumber>) {
+        self.scalar_order.retain(|known| known != name);
+        let before = |known: &String| known.as_str() < name;
+        let place = self.scalar_order.iter().rposition(before);
+        let place = place.map_or(0, |at| at + 1);
+        self.scalar_order.insert(place, name.to_string());
+        self.scalars.insert_later(name, number);
     }
 
     /// Scalar names in posting order: those posted through [`Self::set_scalar`] first (in the

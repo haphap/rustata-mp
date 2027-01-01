@@ -461,13 +461,13 @@ fn exec_fast_readonly_call(
             "BcStageArg referenced BcReg::Uninit after touch".into(),
         ));
     }
-    if let Some(of_reals) = entry.of_reals
-        && let (Some(x), y, None) = (staged.first(), staged.get(1), staged.get(2))
+    if let (Some(x), y, None) = (staged.first(), staged.get(1), staged.get(2))
+        && let Some(of_reals) = entry.of_scalars(y.is_some())
         && let Some(x) = staged_real(vm, regs, x)
         && let y_real = y.and_then(|y| staged_real(vm, regs, y))
         && y.is_some() == y_real.is_some()
-        && let Some(value) = of_reals.call(x, y_real)
     {
+        let value = of_reals.call(x, y_real);
         if host.is_interrupted() {
             return Err(MataError::Interrupted);
         }
@@ -743,6 +743,38 @@ impl MataVm {
         }
         let old = std::mem::replace(&mut regs[li], BcReg::from_value(v));
         self.bc_recycle_reg(old);
+        Ok(())
+    }
+
+    /// Prepare the value of the class variable `from` for the class variable `target`.
+    #[inline(never)]
+    fn bc_copy_class(
+        &mut self,
+        bf: &BytecodeFunc,
+        sc: &mut BcExecScratch,
+        value: u16,
+        from: u16,
+        target: u16,
+    ) -> MataResult<()> {
+        let BcReg::Value(v) = &mut sc.regs[value as usize] else {
+            return Ok(());
+        };
+        let v = std::mem::take(v);
+        let name = |local: u16| bf.local_names[local as usize].as_ref();
+        let is_class = self
+            .static_nominal_of_ident(name(from), self.current_scope())
+            .is_some_and(|n| n.kind == NominalKind::Class && n.ptr_depth == 0);
+        let v = if is_class {
+            self.slice_to_class_of(name(target), v)?
+        } else {
+            v
+        };
+        if self.has_live_member_refs()
+            && let BcReg::Slot(id) = sc.regs[target as usize]
+        {
+            self.renew_class_instances(&Loc::slot(id), &v)?;
+        }
+        sc.regs[value as usize] = BcReg::Value(v);
         Ok(())
     }
 
@@ -1535,6 +1567,13 @@ impl MataVm {
                 BcOp::LoadVoid { dst } => {
                     sc.regs[dst as usize] = BcReg::Value(MataValue::Void);
                 }
+                BcOp::Display { src } => {
+                    let is_void = matches!(sc.regs[src as usize], BcReg::Value(MataValue::Void));
+                    if !is_void && host.display_line_size()?.is_some() {
+                        let v = self.bc_read_reg_value(host, &mut sc.regs, bf, src, false)?;
+                        crate::display::display(host, &v)?;
+                    }
+                }
                 BcOp::LoadFuncAddr { dst, name_idx } => {
                     let name = bf.callee_names[name_idx as usize].as_ref();
                     let ptr = self.resolve_function_addr(host, name)?;
@@ -1604,6 +1643,11 @@ impl MataVm {
                         }
                     }
                 }
+                BcOp::CopyClass {
+                    value,
+                    from,
+                    target,
+                } => self.bc_copy_class(bf, sc, value, from, target)?,
                 BcOp::DeclLocals { decl_idx } => {
                     let grp = &bf.decl_groups[decl_idx as usize];
                     if grp.external {
@@ -1833,8 +1877,14 @@ impl MataVm {
                     if host.is_interrupted() {
                         return Err(MataError::Interrupted);
                     }
-                    if !PARALLEL_WORKER
-                        && let Some(next) = self.bc_number_loop(host, fn_id, bf, sc, pc)?
+                    // What a worker writes for all of them is collected instruction by instruction.
+                    let is_collected = |local| {
+                        PARALLEL_WORKER
+                            && (capture.as_deref())
+                                .is_some_and(|cap| cap.disjoint_target(local).is_some())
+                    };
+                    if let Some(next) =
+                        self.bc_number_loop(host, fn_id, bf, sc, pc, is_collected)?
                     {
                         pc = next;
                         continue;
@@ -3569,9 +3619,7 @@ impl MataVm {
                             &sc.regs,
                             rhs,
                         ),
-                    ) && !a.has_missing()
-                        && !b.has_missing()
-                        && !a.is_scalar()
+                    ) && !a.is_scalar()
                         && !b.is_scalar()
                     {
                         let fast_res: Option<MataResult<(RealMatrix, bool)>> =
@@ -3582,7 +3630,7 @@ impl MataVm {
                                         && a.rows() >= 1
                                         && b.cols() >= 1 =>
                                 {
-                                    Some(crate::simd_kernels::matmul_tn_finite_simd(
+                                    Some(crate::simd_kernels::matmul_tn_simd(
                                         a,
                                         b,
                                         Some(&mut self.scratch_pool),
@@ -3595,9 +3643,10 @@ impl MataVm {
                                         && b.rows() >= 1 =>
                                 {
                                     Some(
-                                        crate::simd_kernels::matmul_nt_finite(
+                                        crate::simd_kernels::matmul_with_turned_rhs(
                                             a,
                                             b,
+                                            false,
                                             Some(&mut self.scratch_pool),
                                         )
                                         .map(|m| (m, false)),
@@ -3610,9 +3659,10 @@ impl MataVm {
                                         && b.rows() >= 1 =>
                                 {
                                     Some(
-                                        crate::simd_kernels::matmul_tt_finite(
+                                        crate::simd_kernels::matmul_with_turned_rhs(
                                             a,
                                             b,
+                                            true,
                                             Some(&mut self.scratch_pool),
                                         )
                                         .map(|m| (m, false)),
@@ -4212,8 +4262,6 @@ impl MataVm {
         transpose_rhs: bool,
     ) -> MataResult<MataValue> {
         if let (MataValue::RealMatrix(a), MataValue::RealMatrix(b)) = (&av, &bv)
-            && !a.has_missing()
-            && !b.has_missing()
             && !a.is_scalar()
             && !b.is_scalar()
         {
@@ -4221,11 +4269,8 @@ impl MataVm {
                 (true, false)
                     if a.rows() == b.rows() && a.cols() >= 1 && a.rows() >= 1 && b.cols() >= 1 =>
                 {
-                    let (out, used_simd) = crate::simd_kernels::matmul_tn_finite_simd(
-                        a,
-                        b,
-                        Some(&mut self.scratch_pool),
-                    )?;
+                    let (out, used_simd) =
+                        crate::simd_kernels::matmul_tn_simd(a, b, Some(&mut self.scratch_pool))?;
                     self.record_lazy_transpose_op();
                     if used_simd {
                         self.record_simd_op();
@@ -4241,8 +4286,12 @@ impl MataVm {
                 (false, true)
                     if a.cols() == b.cols() && a.rows() >= 1 && a.cols() >= 1 && b.rows() >= 1 =>
                 {
-                    let out =
-                        crate::simd_kernels::matmul_nt_finite(a, b, Some(&mut self.scratch_pool))?;
+                    let out = crate::simd_kernels::matmul_with_turned_rhs(
+                        a,
+                        b,
+                        false,
+                        Some(&mut self.scratch_pool),
+                    )?;
                     self.record_lazy_transpose_op();
                     if let MataValue::RealMatrix(a) = av {
                         self.recycle_real_matrix_bounded(a);
@@ -4255,8 +4304,12 @@ impl MataVm {
                 (true, true)
                     if a.rows() == b.cols() && a.cols() >= 1 && a.rows() >= 1 && b.rows() >= 1 =>
                 {
-                    let out =
-                        crate::simd_kernels::matmul_tt_finite(a, b, Some(&mut self.scratch_pool))?;
+                    let out = crate::simd_kernels::matmul_with_turned_rhs(
+                        a,
+                        b,
+                        true,
+                        Some(&mut self.scratch_pool),
+                    )?;
                     self.record_lazy_transpose_op();
                     if let MataValue::RealMatrix(a) = av {
                         self.recycle_real_matrix_bounded(a);
@@ -5225,7 +5278,7 @@ impl MataVm {
             return Ok(false);
         };
         let (id, name) = (entry.id, entry.name);
-        let Some(of_reals) = entry.of_reals else {
+        let Some(of_reals) = entry.of_scalars(y.is_some()) else {
             return Ok(false);
         };
         let Some(x) = self.bc_operand(bf, &sc.regs, x) else {
@@ -5238,9 +5291,7 @@ impl MataVm {
             },
             None => None,
         };
-        let Some(value) = of_reals.call(x, y) else {
-            return Ok(false);
-        };
+        let value = of_reals.call(x, y);
         if host.is_interrupted() {
             return Err(MataError::Interrupted);
         }
@@ -6059,6 +6110,109 @@ pb = &b
         vm.run(host, src.as_bytes(), &RunOptions::abort())
             .unwrap_or_else(|e| panic!("{expr}: {e}"));
         scalar(host, "out")
+    }
+
+    #[test]
+    fn copies_of_class_variables_run_as_bytecode() {
+        let program = r#"
+class Base {
+ public:
+ real scalar v
+ real rowvector m
+ virtual real scalar kind()
+}
+real scalar Base::kind() return(1)
+class Derived extends Base {
+ public:
+ real scalar w
+ virtual real scalar kind()
+}
+real scalar Derived::kind() return(2)
+real rowvector copies() {
+ class Base scalar a, b
+ a.v = 1
+ a.m = (1, 2)
+ b = a
+ a.v = 5
+ b.m[2] = 7
+ return((a.v, b.v, a.m, b.m))
+}
+real rowvector slices() {
+ class Derived scalar d
+ class Base scalar b
+ d.v = 3
+ d.w = 4
+ b = d
+ d.v = 6
+ return((b.v, d.v, b.kind(), d.kind()))
+}
+real rowvector renews() {
+ class Base scalar a, b
+ pointer(real scalar) scalar p, q
+ a.v = 1
+ p = &(a.v)
+ b = a
+ *p = 2
+ a = a
+ *p = 3
+ q = &(a.v)
+ *q = 4
+ a = b
+ *q = 8
+ return((a.v, b.v, *p, *q))
+}
+real scalar repeats(real scalar n) {
+ class Base scalar a, b
+ real scalar i, s
+ s = 0
+ a.v = 2
+ for (i = 1; i <= n; i++) {
+  b = a
+  a.v = a.v + 1
+  s = s + b.v
+ }
+ return(s)
+}
+void take(class Base scalar x, class Base scalar y) {
+ x = y
+ y.v = 40
+}
+real rowvector arguments() {
+ class Base scalar a
+ class Derived scalar d
+ a.v = 1
+ d.v = 2
+ take(a, d)
+ return((a.v, d.v, a.kind(), d.kind()))
+}
+"#;
+        // Black-box Stata 19.5
+        let calls = [
+            ("copies()", "5 1 1 2 1 7"),
+            ("slices()", "3 6 1 2"),
+            ("renews()", "1 1 3 8"),
+            ("repeats(10)", "65"),
+            ("arguments()", "2 40 1 2"),
+        ];
+        for engine in ALL_TWO_MODES {
+            let mut vm = MataVm::new();
+            vm.set_engine_mode(engine);
+            let mut host = TestHost::default();
+            vm.run(&mut host, program.as_bytes(), &RunOptions::abort())
+                .unwrap();
+            for name in ["copies", "slices", "renews", "repeats", "take", "arguments"] {
+                let f = vm.lookup_function(name).expect("function defined");
+                assert!(f.bytecode.is_some(), "{name} is not compiled");
+            }
+            for (call, want) in calls {
+                let same = format!("invtokens(strofreal({call})) == \"{want}\"");
+                assert_eq!(
+                    join_value(&mut vm, &mut host, &same),
+                    1.0,
+                    "{engine:?} {call}"
+                );
+            }
+        }
     }
 
     #[test]

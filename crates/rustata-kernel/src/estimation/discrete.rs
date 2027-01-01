@@ -24,24 +24,27 @@ use rustata_mata::vmath;
 use statrs::distribution::{Continuous, ContinuousCDF, Normal};
 
 use crate::commands::split_options;
-use crate::dataset::StataStorageType;
 use crate::dataset::ts_ops::with_ts_columns;
+use crate::dataset::{StataNum, StataStorageType, StataVariable};
 use crate::estimation::design_rows::DesignRows;
-use crate::estimation::factor::{FittedColumnSpec, FittedComponent, UnseenLevelPolicy};
+use crate::estimation::factor::{FittedColumnSpec, FittedComponent, FittedDesignSpec};
 use crate::estimation::ml_common::{
-    MlDerivs, MlProblem, ModelData, ModelDataSpec, Technique, VceSpec, abbrev, build_model_data,
-    chi2_tail, cluster_groups, effective_n, embed, fmt_value, gather_x, invert_sym,
-    is_ignorable_ml_option, kept_values, maximize, maximize_as_ml, parse_iterate, parse_vce, put,
-    put_macros, put_weight_macros, row_matrix, sandwich, sandwich_rows, screen_collinear, wald,
+    Bread, MlDerivs, MlProblem, ModelData, ModelDataSpec, Technique, VceSpec, abbrev,
+    build_model_data, chi2_tail, cluster_groups, effective_n, embed, fmt_value, gather_x,
+    invert_sym, is_ignorable_ml_option, kept_values, maximize, maximize_as_ml, parse_iterate,
+    parse_vce, put, put_macros, put_weight_macros, reject_blocks_for_groups, row_matrix, sandwich,
+    sandwich_rows, screen_collinear, wald,
 };
 use crate::estimation::ml_constraints::{Restricted, is_constraints};
 use crate::estimation::ordered_products::{Cells, Products, Table};
 use crate::estimation::predict::{
     add_prediction_variable, parse_predict_targets, predict_head_and_mask,
 };
+use crate::estimation::product_factor::{MIN_LISTED, reject_blocks, settle};
 use crate::estimation::result::{EstimationResult, PredictionLink};
 use crate::estimation::sample::WeightKind;
 use crate::estimation::selection_multi::MlTolerances;
+use crate::estimation::xb_rows::{Covariance, XbRows};
 use crate::runtime::ado_loader::split_option_tokens;
 use crate::session::{SessionError, StataSession};
 
@@ -283,6 +286,10 @@ impl OrderedProblem {
 impl MlProblem for OrderedProblem {
     fn dim(&self) -> usize {
         self.k + self.ncut
+    }
+
+    fn has_probabilities(&self) -> bool {
+        true
     }
 
     fn loglik(&self, b: &[f64]) -> f64 {
@@ -563,14 +570,14 @@ fn resolve_vce(
 
 /// Execute `ologit depvar [indepvars] [if] [in] [weight] [, options]`.
 pub fn exec_ologit(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
-    run_guarded(session, rest, |s, r| exec_ordered(s, r, OrderedLink::Logit))
+    let run = |s: &mut StataSession, r: &str| exec_ordered(s, r, OrderedLink::Logit);
+    settle(session, |session| run_guarded(session, rest, run))
 }
 
 /// Execute `oprobit depvar [indepvars] [if] [in] [weight] [, options]`.
 pub fn exec_oprobit(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
-    run_guarded(session, rest, |s, r| {
-        exec_ordered(s, r, OrderedLink::Probit)
-    })
+    let run = |s: &mut StataSession, r: &str| exec_ordered(s, r, OrderedLink::Probit);
+    settle(session, |session| run_guarded(session, rest, run))
 }
 
 /// Execute `mlogit depvar [indepvars] [if] [in] [weight] [, options]`.
@@ -634,6 +641,28 @@ fn push_vce_macros(macros: &mut BTreeMap<String, String>, vce: &VceSpec) {
             macros.insert("vce".into(), other.stata_name().into());
         }
     }
+}
+
+/// Whether all rows at the base of a factor have the lowest outcome, or all the highest.
+///
+/// The coefficients of the other levels then run to infinity together. That ends in variances which are
+/// too large for blocks, and a fit that began with them would have to start again.
+fn has_separated_base(spec: &FittedDesignSpec, cols: &[usize], problem: &OrderedProblem) -> bool {
+    let mut factors: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (at, &c) in cols.iter().enumerate() {
+        if let [FittedComponent::FactorLevel { var, .. }] = &spec.columns[c].components[..] {
+            factors.entry(var).or_default().push(at);
+        }
+    }
+    factors.values().any(|levels| {
+        let mut outcomes = (problem.x.chunks_exact(problem.k).zip(&problem.yidx))
+            .filter(|(row, _)| levels.iter().all(|&at| row[at] == 0.0))
+            .map(|(_, &outcome)| outcome);
+        let first = outcomes.next();
+        first.is_some_and(|first| {
+            (first == 0 || first == problem.ncut) && outcomes.all(|outcome| outcome == first)
+        })
+    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -785,6 +814,12 @@ fn exec_ordered(
             .map(|&c| c * (c / sw).ln())
             .sum()
     };
+    if k >= MIN_LISTED && has_separated_base(&md.expanded.spec, &cols, &problem) {
+        reject_blocks();
+    } else {
+        let x = DesignRows::all(&problem.x, n, k);
+        reject_blocks_for_groups(session, &vce, &md.sample, k, &x);
+    }
     session.clear_estimation();
     let fit = match &restricted {
         Some(r) => r.maximize(&problem, &b0, true, opts.max_iter, &cancel)?,
@@ -792,13 +827,13 @@ fn exec_ordered(
     };
     let p = k + ncut;
     let v_oim = match &restricted {
-        Some(r) => r.inverse(&fit.derivs.neg_h)?,
-        None => invert_sym(&fit.derivs.neg_h, p)
+        Some(r) => r.inverse(&fit.derivs.neg_h)?.into(),
+        None => Bread::of_information(&fit.derivs.neg_h, p)
             .ok_or_else(|| SessionError::runtime(430, "Hessian is not negative semidefinite"))?,
     };
     let n_eff = effective_n(&md.w, &rows, md.sample.weight_kind());
     let (v, n_clust) = match &vce {
-        VceSpec::Oim => (v_oim.clone(), None),
+        VceSpec::Oim => (v_oim.to_vec(), None),
         VceSpec::Robust => {
             let s = problem.scores(&fit.b);
             (
@@ -2162,36 +2197,56 @@ pub(crate) fn predict_discrete(
     };
     let n_obs = session.dataset().n_obs();
     let mut values: Vec<Vec<Option<f64>>> = vec![vec![None; n_obs]; nvars];
-    for (row, &active) in mask.iter().enumerate() {
+    let ds = session.dataset();
+    let offset = (offset_var.as_deref()).map(|name| ds.variable(name).map(StataVariable::data));
+    // The columns of each linear prediction, and none for a base outcome without an equation.
+    let equations: Vec<Option<Range<usize>>> = if is_mlogit {
+        let slots = mlogit_eq_slots.iter();
+        slots
+            .map(|slot| slot.map(|slot| slot * eq_width..(slot + 1) * eq_width))
+            .collect()
+    } else {
+        vec![Some(0..kx)]
+    };
+    let rows_of = |columns: &Range<usize>| {
+        XbRows::of_columns(&est.design, session.dataset(), &est.b, columns.clone())
+    };
+    let mut rows: Vec<Option<XbRows<'_>>> = (equations.iter())
+        .map(|columns| columns.as_ref().map(rows_of))
+        .collect();
+    let mut etas = vec![0.0; equations.len()];
+    let covariance = Covariance::new(&est.v, k_total);
+    let mut x = Vec::new();
+    // `x_i' V x_i` of an equation, `None` without one.
+    let mut variance = |rows: &mut [Option<XbRows<'_>>], equation: usize, row: usize| {
+        let (Some(rows), Some(columns)) = (&mut rows[equation], &equations[equation]) else {
+            return Ok::<_, SessionError>(None);
+        };
+        rows.nonzeros(row, &mut x)?;
+        let columns: Vec<usize> = columns.clone().collect();
+        Ok(Some(covariance.quad_form(&x, &columns).max(0.0)))
+    };
+    'rows: for (row, &active) in mask.iter().enumerate() {
         if !active {
             continue;
         }
-        let Some(xrow) =
-            est.design
-                .evaluate_row(session.dataset(), row, UnseenLevelPolicy::Zero)?
-        else {
-            continue;
-        };
-        let off = match &offset_var {
-            Some(o) => match session
-                .dataset()
-                .variable(o)
-                .and_then(|v| v.data().get_num(row))
-            {
-                Some(crate::dataset::StataNum::Finite(v)) => v,
+        // The whole design decides whether a row is missing, so all equations are or none.
+        for (rows, eta) in rows.iter_mut().zip(&mut etas) {
+            if let Some(rows) = rows {
+                match rows.get(row)? {
+                    Some(xb) => *eta = xb,
+                    None => continue 'rows,
+                }
+            }
+        }
+        let off = match offset {
+            Some(data) => match data.and_then(|data| data.get_num(row)) {
+                Some(StataNum::Finite(v)) => v,
                 _ => continue,
             },
             None => 0.0,
         };
         if is_mlogit {
-            let etas: Vec<f64> = (0..outs.len())
-                .map(|j| match mlogit_eq_slots[j] {
-                    Some(slot) => (slot * eq_width..(slot + 1) * eq_width)
-                        .map(|c| xrow[c] * est.b[c])
-                        .sum::<f64>(),
-                    None => 0.0,
-                })
-                .collect();
             match stat {
                 DiscreteStat::Pr => {
                     let m = etas.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -2202,19 +2257,12 @@ pub(crate) fn predict_discrete(
                 }
                 DiscreteStat::Xb => values[0][row] = Some(etas[outcomes[0]]),
                 DiscreteStat::Stdp => {
-                    let j = outcomes[0];
-                    values[0][row] = Some(match mlogit_eq_slots[j] {
-                        Some(slot) => {
-                            let range: Vec<usize> =
-                                (slot * eq_width..(slot + 1) * eq_width).collect();
-                            quad_form(&xrow, &est.v, k_total, &range).sqrt()
-                        }
-                        None => 0.0,
-                    });
+                    let variance = variance(&mut rows, outcomes[0], row)?;
+                    values[0][row] = Some(variance.map_or(0.0, f64::sqrt));
                 }
             }
         } else {
-            let xb: f64 = (0..kx).map(|c| xrow[c] * est.b[c]).sum::<f64>() + off;
+            let xb = etas[0] + off;
             match stat {
                 DiscreteStat::Pr => {
                     let cuts = &est.b[kx..];
@@ -2234,12 +2282,13 @@ pub(crate) fn predict_discrete(
                 }
                 DiscreteStat::Xb => values[0][row] = Some(xb),
                 DiscreteStat::Stdp => {
-                    let range: Vec<usize> = (0..kx).collect();
-                    values[0][row] = Some(quad_form(&xrow, &est.v, k_total, &range).sqrt());
+                    let variance = variance(&mut rows, 0, row)?;
+                    values[0][row] = Some(variance.map_or(0.0, f64::sqrt));
                 }
             }
         }
     }
+    drop(rows);
     let depvar = &est.depvar;
     for (vi, (name, ty)) in targets.vars.iter().enumerate() {
         let j = outcomes[vi];
@@ -2268,23 +2317,11 @@ pub(crate) fn predict_discrete(
     Ok(())
 }
 
-/// `x_S' V_SS x_S` over the coefficient subset `range`.
-pub(crate) fn quad_form(x: &[f64], v: &[f64], k: usize, range: &[usize]) -> f64 {
-    let mut acc = 0.0;
-    for &a in range {
-        if x[a] == 0.0 {
-            continue;
-        }
-        for &c in range {
-            acc += x[a] * v[a * k + c] * x[c];
-        }
-    }
-    acc.max(0.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::estimation::product_factor::{SECOND_RUNS, has_fused_instructions};
+    use crate::session::StataScalar;
 
     #[test]
     fn ordered_interval_is_accurate_in_both_tails() {
@@ -2557,5 +2594,65 @@ mod tests {
         let (c, idx) = categorize(&[3.0, 1.0, 5.0, 1.0]);
         assert_eq!(c, vec![1.0, 3.0, 5.0]);
         assert_eq!(idx, vec![1, 0, 2, 0]);
+    }
+
+    /// Data for `script`: 3,000 rows in 300 groups `g`, the outcome `o` from 1 to 3 and the count `c`.
+    fn session_with_groups(script: &str) -> StataSession {
+        let mut session = StataSession::new(".");
+        let data = "set seed 7
+            set obs 3000
+            gen int g = 1 + mod(_n - 1, 300)
+            gen double x = rnormal()
+            gen double index = x / 2 + sin(g) / 3
+            gen byte o = 1 + (index + rlogistic() > -0.6) + (index + rlogistic() > 1)
+            gen int c = rpoisson(2 * exp(index) * rgamma(2, 0.5))";
+        for line in data.lines().chain(script.lines()) {
+            session.run_script(&format!("{}\n", line.trim())).unwrap();
+        }
+        session
+    }
+
+    #[test]
+    fn a_fit_that_would_start_again_does_not_begin_with_blocks() {
+        let second_runs = |script: &str| {
+            let before = SECOND_RUNS.get();
+            session_with_groups(script);
+            SECOND_RUNS.get() - before
+        };
+        for command in ["ologit o", "oprobit o"] {
+            let fit = |change: &str, terms: &str| {
+                second_runs(&format!("{change}\n{command} x {terms}\n"))
+            };
+            assert_eq!(fit("", "i.g"), 0, "{command}");
+            // Clusters of whole groups, and others.
+            let clusters = |k: &str| fit(&format!("gen s = mod({k}, 30)"), "i.g, vce(cluster s)");
+            assert_eq!(clusters("g"), 0, "{command}");
+            assert_eq!(clusters("_n + g"), 0, "{command}");
+            // All rows of a base level with the lowest outcome, or the highest.
+            assert_eq!(fit("replace o = 1 if g == 1", "i.g"), 0, "{command}");
+            assert_eq!(fit("replace o = 3 if g == 5", "ib5.g"), 0, "{command}");
+            let year = "gen t = mod(_n, 7)\nreplace o = 1 if t == 0";
+            assert_eq!(fit(year, "i.g i.t"), 0, "{command}");
+        }
+        assert_eq!(
+            second_runs("gen s = mod(g, 30)\nnbreg c x i.g, vce(cluster s)"),
+            0
+        );
+    }
+
+    #[test]
+    fn a_command_that_starts_again_keeps_the_rows_of_its_condition() {
+        // A base level without a single count.
+        let before = SECOND_RUNS.get();
+        let session = session_with_groups(
+            "replace c = 0 if g == 1
+            gen s = cond(_n == 1, \"cat\", \"dog\")
+            scalar found = regexm(\"seed\", \"(seed)\")
+            poisson c x i.g if _n > 1 | (regexs(1) == \"seed\" & regexm(s, \"(cat)\"))",
+        );
+        let again = usize::from(has_fused_instructions());
+        assert_eq!(SECOND_RUNS.get() - before, again);
+        let n = session.e_returns().get_scalar("N").cloned();
+        assert_eq!(n, Some(StataScalar::from_f64(3_000.0)));
     }
 }

@@ -34,7 +34,8 @@ pub(crate) use rustata_mata::vectors::add_scaled;
 
 use crate::estimation::design_column::{DesignColumn, for_each_listed, write_centered};
 use crate::estimation::product_factor::{
-    ExactFactor, ONLY_COMBINATIONS, exact_factor, mostly_zero,
+    ExactFactor, MIN_LISTED, ONLY_COMBINATIONS, exact_factor, mostly_zero, no_weight_is_negative,
+    stands_in,
 };
 use crate::parallel::{CHUNK_SIZE, for_each_task};
 #[cfg(not(target_arch = "wasm32"))]
@@ -486,32 +487,23 @@ fn compute_chan_chunk<'a, C: DesignColumn<'a>>(
                     continue;
                 }
                 let slice = cols[j].part(lo, hi, &mut buffer);
-                let mut s0 = 0.0f64;
-                let mut s1 = 0.0f64;
-                let mut s2 = 0.0f64;
-                let mut s3 = 0.0f64;
-                let mut ma = 0.0f64;
-                let mut i = 0usize;
-                while i + 4 <= len {
-                    let d0 = slice[i] - p0;
-                    let d1 = slice[i + 1] - p0;
-                    let d2 = slice[i + 2] - p0;
-                    let d3 = slice[i + 3] - p0;
-                    s0 += d0;
-                    s1 += d1;
-                    s2 += d2;
-                    s3 += d3;
-                    ma = ma.max(d0.abs()).max(d1.abs()).max(d2.abs()).max(d3.abs());
-                    i += 4;
+                let mut lanes = [0.0f64; 4];
+                let mut largest = [0.0f64; 4];
+                let (fours, rest) = slice.as_chunks::<4>();
+                for four in fours {
+                    for k in 0..4 {
+                        let d = four[k] - p0;
+                        lanes[k] += d;
+                        largest[k] = larger(largest[k], d.abs());
+                    }
                 }
-                while i < len {
-                    let d = slice[i] - p0;
-                    s0 += d;
-                    ma = ma.max(d.abs());
-                    i += 1;
+                for v in rest {
+                    let d = v - p0;
+                    lanes[0] += d;
+                    largest[0] = larger(largest[0], d.abs());
                 }
-                sums[j] = (s0 + s1) + (s2 + s3);
-                max_abs[j] = ma;
+                sums[j] = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+                max_abs[j] = largest.into_iter().fold(0.0, larger);
             }
         }
         (None, Some(ws)) => {
@@ -1016,6 +1008,45 @@ pub(crate) fn stream_centered_gram<'a, C: DesignColumn<'a>>(
     Ok(cg)
 }
 
+/// The larger number, `a` if `b` is missing. Unlike `f64::max` it is a single instruction.
+#[inline(always)]
+fn larger(a: f64, b: f64) -> f64 {
+    if b > a { b } else { a }
+}
+
+/// The largest `|x - from|`, or `start` if that is larger. NaN does not count.
+///
+/// Which number is the largest does not depend on the order, so eight searches run side by side.
+#[inline]
+pub(crate) fn largest_distance(values: &[f64], from: f64, start: f64) -> f64 {
+    let mut largest = [start; 8];
+    let (blocks, rest) = values.as_chunks::<8>();
+    for block in blocks {
+        for (largest, x) in largest.iter_mut().zip(block) {
+            *largest = larger(*largest, (x - from).abs());
+        }
+    }
+    let largest = largest.into_iter().fold(start, larger);
+    rest.iter()
+        .fold(largest, |most, x| larger(most, (x - from).abs()))
+}
+
+/// `out[i] = roots[i] * values[i]`, and the largest absolute value among those
+/// whose root is not zero, or `start`.
+#[inline]
+fn weighted_copy(roots: &[f64], values: &[f64], out: &mut [f64], start: f64) -> f64 {
+    let mut largest = [start; 8];
+    let blocks = roots.chunks(8).zip(values.chunks(8));
+    for ((roots, values), out) in blocks.zip(out.chunks_mut(8)) {
+        let rows = roots.iter().zip(values).zip(out);
+        for (largest, ((&root, &v), out)) in largest.iter_mut().zip(rows) {
+            *largest = larger(*largest, if root != 0.0 { v.abs() } else { 0.0 });
+            *out = root * v;
+        }
+    }
+    largest.into_iter().fold(start, larger)
+}
+
 fn compute_uncentered_chunk<'a, C: DesignColumn<'a>>(
     cols: &[C],
     rows: Option<&[usize]>,
@@ -1113,14 +1144,7 @@ fn compute_uncentered_chunk<'a, C: DesignColumn<'a>>(
                     match rows {
                         None => {
                             let src = cols[j].part(cursor, t_hi, &mut buffer);
-                            for i in 0..tlen {
-                                let sw = sqrt_w_buf[i];
-                                let v = src[i];
-                                if sw != 0.0 {
-                                    ma = ma.max(v.abs());
-                                }
-                                dst[i] = sw * v;
-                            }
+                            ma = weighted_copy(&sqrt_w_buf[..tlen], src, dst, ma);
                         }
                         Some(ridx) => {
                             let src = cols[j].whole();
@@ -1144,11 +1168,8 @@ fn compute_uncentered_chunk<'a, C: DesignColumn<'a>>(
                     match rows {
                         None => {
                             let src = cols[j].part(cursor, t_hi, &mut buffer);
-                            for i in 0..tlen {
-                                let v = src[i];
-                                ma = ma.max(v.abs());
-                                dst[i] = v;
-                            }
+                            dst[..tlen].copy_from_slice(src);
+                            ma = largest_distance(src, 0.0, ma);
                         }
                         Some(ridx) => {
                             let src = cols[j].whole();
@@ -1208,14 +1229,7 @@ fn compute_uncentered_chunk<'a, C: DesignColumn<'a>>(
                 match rows {
                     None => {
                         let src = cols[j].part(cursor, t_hi, &mut buffer);
-                        for i in 0..tlen {
-                            let sw = sqrt_w_buf[i];
-                            let v = src[i];
-                            if sw != 0.0 {
-                                ma = ma.max(v.abs());
-                            }
-                            dst[i] = sw * v;
-                        }
+                        ma = weighted_copy(&sqrt_w_buf[..tlen], src, dst, ma);
                     }
                     Some(ridx) => {
                         let src = cols[j].whole();
@@ -1239,11 +1253,8 @@ fn compute_uncentered_chunk<'a, C: DesignColumn<'a>>(
                 match rows {
                     None => {
                         let src = cols[j].part(cursor, t_hi, &mut buffer);
-                        for i in 0..tlen {
-                            let v = src[i];
-                            ma = ma.max(v.abs());
-                            dst[i] = v;
-                        }
+                        dst[..tlen].copy_from_slice(src);
+                        ma = largest_distance(src, 0.0, ma);
                     }
                     Some(ridx) => {
                         let src = cols[j].whole();
@@ -2308,6 +2319,86 @@ fn is_mostly_dummies<'a, C: DesignColumn<'a>>(cols: &[C], regressors: usize) -> 
     regressors >= EXACT_FIRST_MIN_WIDTH && mostly_zero(cols)
 }
 
+/// Whether it is likely that [`try_gram_ols_pivoted`] refuses the plain products of a design with many
+/// dummies, judged by some of its rows.
+///
+/// In the browser the exact factor of such a design takes a fraction of the time of its plain products,
+/// so it goes first then.
+fn plain_products_look_useless<'a, C: DesignColumn<'a>>(
+    aug_cols: &[C],
+    candidates: &[usize],
+    weights: Option<&[f64]>,
+    centered: bool,
+    tol: f64,
+    cancel: &CancelToken,
+) -> Result<bool, SessionError> {
+    const PARTS: usize = 16;
+    let n = aug_cols[0].n_rows();
+    let rows = (n / 8).min(2_048) / PARTS;
+    if rows < 32 || aug_cols.len() <= SMALL_SYRK_MAX_P || !mostly_zero(aug_cols) {
+        return Ok(false);
+    }
+    let parts = || (0..PARTS).map(|part| part * (n / PARTS)..part * (n / PARTS) + rows);
+    let mut buffer = Vec::new();
+    let some: Vec<Vec<f64>> = (aug_cols.iter())
+        .map(|column| {
+            let mut some = Vec::with_capacity(PARTS * rows);
+            parts().for_each(|part| {
+                some.extend_from_slice(column.part(part.start, part.end, &mut buffer));
+            });
+            some
+        })
+        .collect();
+    let some: Vec<&[f64]> = some.iter().map(Vec::as_slice).collect();
+    let weights: Option<Vec<f64>> = weights.map(|weights| {
+        let parts = parts().flat_map(|part| &weights[part]);
+        parts.copied().collect()
+    });
+    let weights = weights.as_deref();
+    let (gram, max_abs) = if centered {
+        let products = stream_centered_gram(&some, None, weights, 1, cancel)?;
+        (products.gram, products.max_abs_dev)
+    } else {
+        let products = stream_uncentered_gram(&some, None, weights, 1, cancel)?;
+        (products.gram, products.max_abs)
+    };
+    Ok(try_gram_ols_pivoted(candidates, &gram, &max_abs, tol, true).is_none())
+}
+
+/// Whether [`try_gram_ols_pivoted`] certainly refuses the plain products of the `m` regressors in their
+/// order: their condition is too large, but not so large that a regressor could seem to be a
+/// combination of others.
+fn plain_products_are_useless(factor: &ExactFactor, m: usize) -> bool {
+    let Some(r) = factor.triangle() else {
+        return false;
+    };
+    let kept = &factor.kept;
+    let is_constant = |j: usize| factor.squares[j] == 0.0;
+    if (0..m).filter(|&j| !is_constant(j)).ne(kept.iter().copied()) {
+        return false;
+    }
+    let k = kept.len();
+    let lengths: Vec<f64> = kept.iter().map(|&j| factor.squares[j].sqrt()).collect();
+    let mut triangle = vec![0.0; k * k];
+    for (a, &i) in kept.iter().enumerate() {
+        for (b, &j) in kept.iter().enumerate().skip(a) {
+            triangle[a * k + b] = r[(i, j)];
+        }
+    }
+    // The rounding of plain products grows at most by the sum of these, to far below 1e-4.
+    let Some(inverse) = invert_upper_triangular_row_major(&triangle, k) else {
+        return false;
+    };
+    let growth: f64 = (inverse.chunks_exact(k.max(1)).zip(&lengths))
+        .map(|(row, length)| row.iter().map(|v| v * v).sum::<f64>() * length * length)
+        .sum();
+    let mut left = (0..k).map(|a| (triangle[a * k + a] / lengths[a]).powi(2));
+    growth < 1e6
+        && left.all(|left| left > 1e-4)
+        && scaled_upper_triangular_cond_inf(&triangle, &lengths, k)
+            .is_some_and(|cond| cond > 1.1 * GRAM_MAX_COND)
+}
+
 /// The regression of the last column of `factor` on the others. Of regressors that are combinations of
 /// each other, `screen` says which are omitted: those with the least left, or the later ones.
 fn exact_solution(
@@ -2453,12 +2544,33 @@ pub(crate) fn solve_ols_ordered<'a, C: DesignColumn<'a>>(
     aug_cols.push(y.into());
 
     let limit = Some(omission_limit(screen));
-    let exact = || -> Result<Option<OlsPivotedSolution>, SessionError> {
-        let factor = exact_factor(&aug_cols, m, weights, centered, limit, threads, cancel)?;
+    let exact_first = is_mostly_dummies(&aug_cols, m);
+    let mut early = None;
+    if !exact_first
+        && sequential
+        && stands_in()
+        && no_weight_is_negative(weights)
+        && plain_products_look_useless(&aug_cols, candidates, weights, centered, tol, cancel)?
+    {
+        early = exact_factor(
+            &aug_cols, m, weights, centered, limit, None, threads, cancel,
+        )?;
+        if let Some(factor) = early.take_if(|factor| plain_products_are_useless(factor, m))
+            && let Some(solution) = exact_solution(factor, candidates, centered, screen)
+        {
+            return Ok(solution);
+        }
+    }
+    let mut exact = |plain: Option<&[f64]>| -> Result<Option<OlsPivotedSolution>, SessionError> {
+        let factor = match early.take() {
+            Some(factor) => Some(factor),
+            None => exact_factor(
+                &aug_cols, m, weights, centered, limit, plain, threads, cancel,
+            )?,
+        };
         Ok(factor.and_then(|factor| exact_solution(factor, candidates, centered, screen)))
     };
-    let exact_first = is_mostly_dummies(&aug_cols, m);
-    if exact_first && let Some(solution) = exact()? {
+    if exact_first && let Some(solution) = exact(None)? {
         return Ok(solution);
     }
 
@@ -2526,7 +2638,7 @@ pub(crate) fn solve_ols_ordered<'a, C: DesignColumn<'a>>(
                 });
             }
 
-            if !exact_first && let Some(solution) = exact()? {
+            if !exact_first && let Some(solution) = exact(Some(&cg.gram))? {
                 return Ok(solution);
             }
 
@@ -2599,7 +2711,7 @@ pub(crate) fn solve_ols_ordered<'a, C: DesignColumn<'a>>(
             });
         }
 
-        if !exact_first && let Some(solution) = exact()? {
+        if !exact_first && let Some(solution) = exact(Some(&cg.gram))? {
             return Ok(solution);
         }
 
@@ -2705,7 +2817,7 @@ pub(crate) fn solve_ols_ordered<'a, C: DesignColumn<'a>>(
                 });
             }
 
-            if !exact_first && let Some(solution) = exact()? {
+            if !exact_first && let Some(solution) = exact(Some(&ug.gram))? {
                 return Ok(solution);
             }
 
@@ -2767,7 +2879,7 @@ pub(crate) fn solve_ols_ordered<'a, C: DesignColumn<'a>>(
             });
         }
 
-        if !exact_first && let Some(solution) = exact()? {
+        if !exact_first && let Some(solution) = exact(Some(&ug.gram))? {
             return Ok(solution);
         }
 
@@ -2980,6 +3092,35 @@ fn screen_is_certain(r: &[f64], kept_reach: &[f64], omitted: &[OmittedColumn]) -
         }
         column.rest + e * length * length <= 0.5 * column.limit
     })
+}
+
+/// The `weights` with a zero for every row that is not one of `rows`: a pass over all rows then gives
+/// what one over `rows` does. `None` if such a row has a value that times zero is not zero, or if `rows`
+/// are not in order.
+fn weights_in_all_rows<'a, C: DesignColumn<'a>>(
+    x_cols: &[C],
+    rows: &[usize],
+    weights: Option<&[f64]>,
+) -> Option<Vec<f64>> {
+    let n = x_cols.first()?.n_rows();
+    if !rows.is_sorted_by(|a, b| a < b) {
+        return None;
+    }
+    let mut all = vec![0.0; n];
+    let mut counts = vec![false; n];
+    for &row in rows {
+        all[row] = weights.map_or(1.0, |w| w[row]);
+        counts[row] = true;
+    }
+    let others: Vec<usize> = (0..n).filter(|&row| !counts[row]).collect();
+    let is_finite = |column: &C| match column.listed(0, n) {
+        Some((_, values)) => values.iter().all(|v| v.is_finite()),
+        None => {
+            let values = column.whole();
+            others.iter().all(|&row| values[row].is_finite())
+        }
+    };
+    x_cols.iter().all(is_finite).then_some(all)
 }
 
 /// The slots that [`screen_collinear_sequential`] keeps, from the exact factor of all its columns.
@@ -3330,9 +3471,20 @@ pub(crate) fn screen_collinear_sequential<'a, C: DesignColumn<'a>>(
         });
     }
 
-    let exact = || -> Result<Option<SequentialScreenResult>, SessionError> {
+    let exact = |weights: Option<&[f64]>,
+                 plain: Option<&[f64]>|
+     -> Result<Option<SequentialScreenResult>, SessionError> {
         let limit = Some(sq_tol);
-        let factor = exact_factor(x_cols, m, weights, has_constant, limit, threads, cancel)?;
+        let factor = exact_factor(
+            x_cols,
+            m,
+            weights,
+            has_constant,
+            limit,
+            plain,
+            threads,
+            cancel,
+        )?;
         let kept = factor
             .and_then(|factor| screen_by_exact_factor(factor, compare_against_centered, sq_tol));
         Ok(kept.map(|kept_slots| SequentialScreenResult {
@@ -3342,7 +3494,15 @@ pub(crate) fn screen_collinear_sequential<'a, C: DesignColumn<'a>>(
         }))
     };
     let exact_first = rows.is_none() && is_mostly_dummies(x_cols, m);
-    if exact_first && let Some(screened) = exact()? {
+    if exact_first && let Some(screened) = exact(weights, None)? {
+        return Ok(screened);
+    }
+    if let Some(rows) = rows
+        && m >= MIN_LISTED
+        && is_mostly_dummies(x_cols, m)
+        && let Some(weights) = weights_in_all_rows(x_cols, rows, weights)
+        && let Some(screened) = exact(Some(&weights), None)?
+    {
         return Ok(screened);
     }
 
@@ -3423,7 +3583,7 @@ pub(crate) fn screen_collinear_sequential<'a, C: DesignColumn<'a>>(
 
         if rows.is_none()
             && !exact_first
-            && let Some(screened) = exact()?
+            && let Some(screened) = exact(weights, Some(&cg.gram))?
         {
             return Ok(screened);
         }
@@ -3502,7 +3662,7 @@ pub(crate) fn screen_collinear_sequential<'a, C: DesignColumn<'a>>(
         }
         if rows.is_none()
             && !exact_first
-            && let Some(screened) = exact()?
+            && let Some(screened) = exact(weights, Some(&ug.gram))?
         {
             return Ok(screened);
         }
@@ -3564,12 +3724,14 @@ pub(crate) fn solve_wls_gram_or_tsqr(
     aug_cols.extend_from_slice(x_cols);
     aug_cols.push(y);
 
-    let exact = || -> Result<Option<WlsGramSolution>, SessionError> {
-        let factor = exact_factor(&aug_cols, k, weights, centered, None, threads, cancel)?;
+    let exact = |plain: Option<&[f64]>| -> Result<Option<WlsGramSolution>, SessionError> {
+        let factor = exact_factor(
+            &aug_cols, k, weights, centered, None, plain, threads, cancel,
+        )?;
         Ok(factor.map(|factor| exact_full_rank(&factor, centered)))
     };
     let exact_first = is_mostly_dummies(&aug_cols, k);
-    if exact_first && let Some(solution) = exact()? {
+    if exact_first && let Some(solution) = exact(None)? {
         return Ok(solution);
     }
     let (g_aug, max_abs, x_means, y_mean, pivots, shifted_means) = if centered {
@@ -3591,7 +3753,7 @@ pub(crate) fn solve_wls_gram_or_tsqr(
         return Ok((b, xtx_inv, x_means, y_mean, false));
     }
 
-    if !exact_first && let Some(solution) = exact()? {
+    if !exact_first && let Some(solution) = exact(Some(&g_aug))? {
         return Ok(solution);
     }
     let r_all = chunked_tsqr_factor(
@@ -3689,12 +3851,14 @@ pub(crate) fn solve_wls_gram_normal_eq_or_tsqr(
     aug_cols.extend_from_slice(x_cols);
     aug_cols.push(y);
 
-    let exact = || -> Result<Option<WlsGramSolution>, SessionError> {
-        let factor = exact_factor(&aug_cols, k, weights, centered, None, threads, cancel)?;
+    let exact = |plain: Option<&[f64]>| -> Result<Option<WlsGramSolution>, SessionError> {
+        let factor = exact_factor(
+            &aug_cols, k, weights, centered, None, plain, threads, cancel,
+        )?;
         Ok(factor.map(|factor| exact_full_rank(&factor, centered)))
     };
     let exact_first = is_mostly_dummies(&aug_cols, k);
-    if exact_first && let Some(solution) = exact()? {
+    if exact_first && let Some(solution) = exact(None)? {
         return Ok(solution);
     }
     let (g_aug, max_abs, x_means, y_mean, pivots, shifted_means) = if centered {
@@ -3740,7 +3904,7 @@ pub(crate) fn solve_wls_gram_normal_eq_or_tsqr(
         }
     }
 
-    if !exact_first && let Some(solution) = exact()? {
+    if !exact_first && let Some(solution) = exact(Some(&g_aug))? {
         return Ok(solution);
     }
     let r_all = chunked_tsqr_factor(
@@ -3773,15 +3937,15 @@ pub(crate) fn invert_gram_or_tsqr(
     if k == 0 {
         return Ok((Mat::<f64>::zeros(0, 0), Vec::new(), false));
     }
-    let exact = || -> Result<Option<InverseAndMeans>, SessionError> {
-        let factor = exact_factor(x_cols, k, weights, centered, None, threads, cancel)?;
+    let exact = |plain: Option<&[f64]>| -> Result<Option<InverseAndMeans>, SessionError> {
+        let factor = exact_factor(x_cols, k, weights, centered, None, plain, threads, cancel)?;
         Ok(factor.map(|factor| {
             let means = if centered { factor.means() } else { Vec::new() };
             (factor.inverse_products(), means, true)
         }))
     };
     let exact_first = is_mostly_dummies(x_cols, k);
-    if exact_first && let Some(inverse) = exact()? {
+    if exact_first && let Some(inverse) = exact(None)? {
         return Ok(inverse);
     }
     let (g, max_abs, x_means, pivots, shifted_means) = if centered {
@@ -3802,7 +3966,7 @@ pub(crate) fn invert_gram_or_tsqr(
         return Ok((inv, x_means, false));
     }
 
-    if !exact_first && let Some(inverse) = exact()? {
+    if !exact_first && let Some(inverse) = exact(Some(&g))? {
         return Ok(inverse);
     }
     let r_all = chunked_tsqr_factor(
@@ -4000,12 +4164,12 @@ pub(crate) fn pooled_centered_rss_share(
     aug.extend_from_slice(xs);
     aug.push(y);
 
-    let exact = || -> Result<Option<(f64, f64)>, SessionError> {
-        let factor = exact_factor(&aug, m, weights, true, Some(1e-18), threads, cancel)?;
+    let exact = |plain: Option<&[f64]>| -> Result<Option<(f64, f64)>, SessionError> {
+        let factor = exact_factor(&aug, m, weights, true, Some(1e-18), plain, threads, cancel)?;
         Ok(factor.and_then(|factor| Some((factor.rest(m)?, factor.squares[m]))))
     };
     let exact_first = is_mostly_dummies(&aug, m);
-    if exact_first && let Some(shares) = exact()? {
+    if exact_first && let Some(shares) = exact(None)? {
         return Ok(Some(shares));
     }
     let cg = stream_centered_gram(&aug, None, weights, threads, cancel)?;
@@ -4064,7 +4228,7 @@ pub(crate) fn pooled_centered_rss_share(
         }
     }
 
-    if !exact_first && let Some(shares) = exact()? {
+    if !exact_first && let Some(shares) = exact(Some(&cg.gram))? {
         return Ok(Some(shares));
     }
     // TSQR fallback: Householder `R_all` preserves `||y_c - Q Q' y_c||_2^2` without cancellation!
@@ -4275,6 +4439,34 @@ mod tests {
             y.push(1.5 + 2.25 * a - 0.75 * b + 0.4 * c + noise + 0.0 * t);
         }
         (x1, x2, x3, y)
+    }
+
+    #[test]
+    fn largest_values_are_found_side_by_side() {
+        let (x, _, _, _) = make_synthetic_data(61);
+        for n in 0..x.len() {
+            let mut x = x[..n].to_vec();
+            for missing in [false, true] {
+                if missing && n > 3 {
+                    x[n / 2] = f64::NAN;
+                    x[n - 1] = -0.0;
+                }
+                for (from, start) in [(0.0, 0.0), (0.7, 0.0), (0.0, 3.3), (0.0, 1e9)] {
+                    let wanted = x.iter().fold(start, |a: f64, v| a.max((v - from).abs()));
+                    assert_eq!(largest_distance(&x, from, start), wanted);
+                }
+                let roots: Vec<f64> = (0..n).map(|i| [0.0, 0.5, 2.0][i * i % 3]).collect();
+                let used = |i: &usize| roots[*i] != 0.0;
+                let wanted = (0..n).filter(used).fold(1.1, |a: f64, i| a.max(x[i].abs()));
+                // More room than rows, as in the last tile.
+                let mut out = vec![7.0; n + 5];
+                assert_eq!(weighted_copy(&roots, &x, &mut out, 1.1), wanted);
+                for (i, out) in out.iter().enumerate() {
+                    let wanted = if i < n { roots[i] * x[i] } else { 7.0 };
+                    assert!(out.to_bits() == wanted.to_bits() || out.is_nan() && wanted.is_nan());
+                }
+            }
+        }
     }
 
     /// Blocks where many dummies are constant take a shorter way that must not change a bit.
@@ -4625,7 +4817,7 @@ mod tests {
                 let label = format!("{label}, setting {setting}");
                 let factor = |threads| {
                     let limit = Some(omission_limit(screen));
-                    exact_factor(&cols, m, weights, centered, limit, threads, &cancel)
+                    exact_factor(&cols, m, weights, centered, limit, None, threads, &cancel)
                         .expect("factor")
                 };
                 let (one, four) = (factor(1), factor(4));
@@ -4815,7 +5007,7 @@ mod tests {
                 without_qr += u64::from(!screened.used_tsqr_fallback);
                 let limit = Some(tol);
                 let m = cols.len();
-                let exact = exact_factor(&cols, m, weights, has_constant, limit, 1, &cancel);
+                let exact = exact_factor(&cols, m, weights, has_constant, limit, None, 1, &cancel);
                 by_plain_products +=
                     u64::from(!screened.used_tsqr_fallback && exact.expect("factor").is_none());
             }
@@ -4826,6 +5018,206 @@ mod tests {
             4 * designs
         );
         assert!(without_qr > 2 * designs && by_plain_products > designs / 4 && omitted > designs);
+    }
+
+    /// In the browser the exact products of many dummies come before the plain ones, and those of a few
+    /// dense columns not at all if the plain ones say that they are not exact enough.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_order_of_the_browser_gives_the_same_regression() {
+        use crate::estimation::product_factor::{STANDS_IN, is_beyond_plain};
+        faer::set_global_parallelism(faer::Par::Seq);
+        let cancel = CancelToken::new();
+        let designs = std::env::var("SCREEN_DESIGNS").map_or(60, |n| n.parse().expect("a number"));
+        let (mut looks, mut certain, mut beyond, mut exact) = (0_u64, 0_u64, 0_u64, 0_u64);
+        for seed in 0_u64..designs {
+            let mut state = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut uniform = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 11) as f64 / (1u64 << 53) as f64
+            };
+            let n = 4_100 + (uniform() * 3_000.0) as usize;
+            let mut level = |levels: usize, skew: f64| -> Vec<usize> {
+                let draws = (0..n).map(|_| uniform().powf(skew) * levels as f64);
+                draws.map(|v| v as usize).collect()
+            };
+            let (k, h) = (level(8 + seed as usize % 13, 1.0), level(12, 1.5));
+            let (year, age) = (level(40, 1.0), level(60, 1.0));
+            let x: Vec<f64> = (0..n).map(|_| uniform() * 6.0 - 3.0).collect();
+            let u: Vec<f64> = (0..n).map(|_| uniform()).collect();
+            let dummies = |of: &[usize], value: Option<&[f64]>| -> Vec<Vec<f64>> {
+                let column = |level: usize| {
+                    let cells = of.iter().enumerate();
+                    let cells = cells.map(|(row, &own)| {
+                        f64::from(u8::from(own == level)) * value.map_or(1.0, |v| v[row])
+                    });
+                    cells.collect()
+                };
+                (1..=*of.iter().max().expect("rows")).map(column).collect()
+            };
+            let powers = |of: &[usize], shift: f64, most: i32| -> Vec<Vec<f64>> {
+                let power = |e| of.iter().map(|&v| (v as f64 + shift).powi(e)).collect();
+                (1..=most).map(power).collect()
+            };
+            let mut cols = match seed % 6 {
+                0 | 1 => [dummies(&k, None), vec![x.clone()], dummies(&k, Some(&x))].concat(),
+                2 => [dummies(&k, None), vec![vec![2.0; n]]].concat(),
+                3 => [powers(&year, 1980.0, 2), powers(&age, 18.0, 2)].concat(),
+                4 => [powers(&age, 18.0, 1 + seed as i32 / 6 % 4), vec![x.clone()]].concat(),
+                _ => {
+                    let close: Vec<f64> = x.iter().zip(&u).map(|(x, u)| x + u / 30.0).collect();
+                    vec![x.clone(), close, u.clone()]
+                }
+            };
+            if seed % 6 < 3 {
+                cols.extend(dummies(&h, None));
+            }
+            if seed % 5 == 4 {
+                let again = cols[0].iter().zip(&cols[1]).map(|(a, b)| a - b).collect();
+                cols.push(again);
+            }
+            let m = cols.len();
+            cols.push(x.iter().zip(&u).map(|(x, u)| x / 3.0 + u).collect());
+            let cols: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+            let slots: Vec<usize> = (0..m).collect();
+            let whole: Vec<f64> = u.iter().map(|u: &f64| (u * 4.0).floor()).collect();
+            for (centered, weights) in [
+                (true, None),
+                (false, None),
+                (true, Some(&u[..])),
+                (false, Some(&whole[..])),
+            ] {
+                let regress = |screen: RegressScreen, stands_in: bool| {
+                    STANDS_IN.set(stands_in);
+                    let y = cols[m];
+                    let solution = solve_ols_ordered(
+                        &slots,
+                        &cols[..m],
+                        y,
+                        weights,
+                        centered,
+                        screen,
+                        1,
+                        &cancel,
+                    )
+                    .expect("solution");
+                    STANDS_IN.set(false);
+                    let mut numbers = solution.b.clone();
+                    numbers.extend(solution.xtx_inv.col_iter().flat_map(|c| c.iter()));
+                    numbers.extend([&solution.x_means[..], &solution.x_centered_sq_norms].concat());
+                    numbers.extend([solution.y_mean, solution.tss]);
+                    numbers.extend(solution.rss_gram);
+                    let bits: Vec<u64> = numbers.iter().map(|v| v.to_bits()).collect();
+                    (solution.kept_slots, solution.used_tsqr_fallback, bits)
+                };
+                for screen in [RegressScreen::ByClass, RegressScreen::BySize] {
+                    let label = format!("seed {seed}, {centered}, {}", weights.is_some());
+                    assert!(regress(screen, false) == regress(screen, true), "{label}");
+                }
+                let screen = RegressScreen::ByClass;
+                let (tol, limit) = (screen.tol(), Some(omission_limit(screen)));
+                let look =
+                    plain_products_look_useless(&cols, &slots, weights, centered, tol, &cancel);
+                looks += u64::from(look.expect("not cancelled"));
+                let factor = exact_factor(&cols, m, weights, centered, limit, None, 1, &cancel)
+                    .expect("sum");
+                certain += u64::from(
+                    factor
+                        .as_ref()
+                        .is_some_and(|factor| plain_products_are_useless(factor, m)),
+                );
+                let plain = if centered {
+                    let products = stream_centered_gram(&cols, None, weights, 1, &cancel);
+                    products.expect("sum").gram
+                } else {
+                    let products = stream_uncentered_gram(&cols, None, weights, 1, &cancel);
+                    products.expect("sum").gram
+                };
+                if seed % 6 >= 3 {
+                    beyond += u64::from(is_beyond_plain(&plain, m));
+                    exact += u64::from(factor.is_some());
+                }
+            }
+        }
+        println!("{looks} look useless, {certain} are, {beyond} beyond plain sums, {exact} not");
+        assert!(looks > designs / 2 && certain > designs / 4);
+        assert!(beyond > designs / 4 && exact > designs / 4);
+    }
+
+    /// Around the conditions at which plain products are no longer exact enough: whatever is said to be
+    /// certain without them must be what they say.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn what_is_certain_without_plain_products_is_true() {
+        use crate::estimation::product_factor::is_beyond_plain;
+        faer::set_global_parallelism(faer::Par::Seq);
+        let cancel = CancelToken::new();
+        let n = 3_000;
+        let mut state = 11_u64;
+        let mut uniform = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let [x, u, y] = [(); 3].map(|()| (0..n).map(|_| uniform()).collect::<Vec<f64>>());
+        let (mut useless, mut refused, mut beyond, mut inexact) = (0, 0, 0, 0);
+        // The condition grows in steps of 6% over more than two powers of ten.
+        for step in 0..100 {
+            let far = 1.06_f64.powi(step);
+            // A slope in each of eight groups, whose values are far from zero.
+            let mut cols = Vec::new();
+            for group in 0..8 {
+                let cell = |row: usize| f64::from(u8::from(row % 8 == group));
+                if group > 0 {
+                    cols.push((0..n).map(cell).collect::<Vec<f64>>());
+                }
+                cols.push((0..n).map(|row| cell(row) * (x[row] + far)).collect());
+            }
+            cols.push(y.clone());
+            let cols: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+            let m = cols.len() - 1;
+            let slots: Vec<usize> = (0..m).collect();
+            let screen = RegressScreen::ByClass;
+            let limit = Some(omission_limit(screen));
+            for centered in [true, false] {
+                let (gram, sizes) = if centered {
+                    let products = stream_centered_gram(&cols, None, None, 1, &cancel);
+                    let products = products.expect("sum");
+                    (products.gram, products.max_abs_dev)
+                } else {
+                    let products = stream_uncentered_gram(&cols, None, None, 1, &cancel);
+                    let products = products.expect("sum");
+                    (products.gram, products.max_abs)
+                };
+                let is_refused =
+                    try_gram_ols_pivoted(&slots, &gram, &sizes, screen.tol(), true).is_none();
+                let factor = exact_factor(&cols, m, None, centered, limit, None, 1, &cancel);
+                let is_useless = (factor.expect("sum").as_ref())
+                    .is_some_and(|factor| plain_products_are_useless(factor, m));
+                assert!(is_refused || !is_useless, "{far}, {centered}");
+                refused += usize::from(is_refused);
+                useless += usize::from(is_useless);
+            }
+
+            // Three dense columns, two of them close to each other.
+            let near: Vec<f64> = x.iter().zip(&u).map(|(x, u)| x + u / far).collect();
+            let cols = [&x[..], &near, &u, &y];
+            let products = stream_centered_gram(&cols, None, None, 1, &cancel);
+            let plain = products.expect("sum").gram;
+            let factor = exact_factor(&cols, 3, None, true, limit, None, 1, &cancel);
+            let is_inexact = factor.expect("sum").is_none();
+            let is_beyond = is_beyond_plain(&plain, 3);
+            assert!(is_inexact || !is_beyond, "{far}");
+            inexact += usize::from(is_inexact);
+            beyond += usize::from(is_beyond);
+        }
+        println!("{useless} of {refused} refused, {beyond} of {inexact} not exact enough");
+        // The conditions reach from those that both accept to those where both are certain.
+        assert!(useless >= 10 && useless < refused && refused < 190);
+        assert!(beyond >= 10 && beyond < inexact && inexact < 95);
     }
 
     /// Regressors that have about as much left as the limit allows, before others that depend on
@@ -4893,7 +5285,7 @@ mod tests {
                         cols.push(&y);
                         let screen = RegressScreen::ByClass;
                         let limit = Some(omission_limit(screen));
-                        let factor = exact_factor(&cols, m, None, true, limit, 1, &cancel);
+                        let factor = exact_factor(&cols, m, None, true, limit, None, 1, &cancel);
                         let Some(factor) = factor.expect("factor") else {
                             continue;
                         };

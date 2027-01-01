@@ -14,6 +14,7 @@ use crate::dataset::StataNum;
 use crate::dataset::ts_ops::{ts_delta, with_ts_columns};
 use crate::estimation::count_censored::wald_model_test;
 use crate::estimation::factor::FittedComponent;
+use crate::estimation::group_numbers::places_by_key;
 use crate::estimation::heavy_math::weighted_ols;
 use crate::estimation::ml_common::{
     ModelDataSpec, abbrev, build_model_data, cross, embed, gather_x, invert_sym,
@@ -21,7 +22,7 @@ use crate::estimation::ml_common::{
     symmetrize,
 };
 use crate::estimation::result::{
-    DEFAULT_CONFIDENCE_LEVEL, DisplayOptions, EstimationResult, FeKeyAtom, PredictionLink,
+    DEFAULT_CONFIDENCE_LEVEL, DisplayOptions, EstimationResult, PredictionLink,
     abbreviated_display_option, is_level_option, parse_level_option,
 };
 use crate::estimation::sample::{SampleIndexMap, WeightKind};
@@ -209,32 +210,31 @@ fn build_panels(
         None
     };
 
-    let mut by_key: BTreeMap<FeKeyAtom, Vec<(usize, Option<f64>)>> = BTreeMap::new();
-    for (ki, &orig_row) in sample.kept_rows().iter().enumerate() {
-        let Some(cell) = pcol.data().get(orig_row) else {
-            return Err(SessionError::runtime(459, "missing panel variable value"));
-        };
-        let Some(atom) = FeKeyAtom::from_stata_value(&cell) else {
-            return Err(SessionError::runtime(459, "missing panel variable value"));
-        };
-        let tv = if let Some(tc) = tcol {
-            match tc.data().get_num(orig_row) {
-                Some(StataNum::Finite(v)) => Some(v),
-                _ => {
-                    if check_repeated_time {
-                        return Err(SessionError::runtime(459, "missing time variable value"));
-                    }
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        by_key.entry(atom).or_default().push((ki, tv));
-    }
-
+    let kept = sample.kept_rows();
+    let by_key = places_by_key(pcol.data(), kept);
     let mut panels = Vec::with_capacity(by_key.len());
-    for (_, mut entries) in by_key {
+    for (key, places) in by_key {
+        if key.is_none() {
+            return Err(SessionError::runtime(459, "missing panel variable value"));
+        }
+        let mut entries: Vec<(usize, Option<f64>)> = Vec::with_capacity(places.len());
+        for ki in places {
+            let orig_row = kept[ki];
+            let tv = if let Some(tc) = tcol {
+                match tc.data().get_num(orig_row) {
+                    Some(StataNum::Finite(v)) => Some(v),
+                    _ => {
+                        if check_repeated_time {
+                            return Err(SessionError::runtime(459, "missing time variable value"));
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            entries.push((ki, tv));
+        }
         let has_all_times = tcol.is_some() && entries.iter().all(|e| e.1.is_some());
         if has_all_times {
             entries.sort_by(|a, b| a.1.unwrap_or(0.0).total_cmp(&b.1.unwrap_or(0.0)));

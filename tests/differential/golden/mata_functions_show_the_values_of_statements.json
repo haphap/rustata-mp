@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "case_id": "mata_functions_show_the_values_of_statements",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 0,
+      "variables": [],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "  5\n  8\n       1   2\n    +---------+\n  1 |  1   2  |\n  2 |  3   4  |\n    +---------+\n       1   2\n    +---------+\n  1 |  3   4  |\n    +---------+\n          1      2\n    +---------------+\n  1 |  tail    two  |\n    +---------------+\n  yes\n  -7\n  1\n  2\n  3\n  2\n  1\n  1i\n  6\n  9\n  3\n  b\n  4\nno line end   12\ntext\n  6\n5\n  29998\n  59998\n  59998\n",
+    "output_files": {},
+    "completed": true
+  }
+}

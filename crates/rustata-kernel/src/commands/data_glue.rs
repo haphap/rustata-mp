@@ -20,18 +20,23 @@
 //!   `cumul` (float ECDF labelled `ECDF of var`);
 //! - the file and session commands documented on their functions below.
 
+use std::collections::HashMap;
+
 use rustata_mata::pairwise::place_of_pair;
 use statrs::distribution::{Binomial, Continuous, ContinuousCDF, DiscreteCDF, Normal, StudentsT};
 
+use crate::commands::by_group::ByGroup;
+use crate::commands::nonparam::midranks;
 use crate::commands::result_tables::{self, CentileRow, CentileRows};
-use crate::commands::stats::resolve_varlist_as_listed;
+use crate::commands::stats::{UsedRows, resolve_varlist_as_listed};
 use crate::commands::vars_egen::lookup_value_label;
 use crate::commands::{
     RowSelection, eval_row_selection, extract_if_in, parse_options, resolve_varlist, split_options,
 };
+use crate::dataset::types::stata_f64_sort_key;
 use crate::dataset::{
-    ColumnData, PackedByte, PackedCol, PackedDouble, PackedInt, PackedLong, PackedNum, StataNum,
-    StataValue, StataVariable,
+    ColumnData, FxBuildHasher, PackedByte, PackedCol, PackedDouble, PackedInt, PackedLong,
+    PackedNum, StataNum, StataValue, StataVariable, sort_key_row_pairs_with_threads, sort_numbers,
 };
 use crate::estimation::pairwise::sums_of_pairs;
 use crate::estimation::sample::{WeightKind, WeightSpec, extract_weight_clause};
@@ -49,7 +54,7 @@ mod putdocx;
 mod unzip;
 pub mod windows;
 
-pub(crate) use files::{PostHandle, exec_type};
+pub(crate) use files::{PostHandle, exec_post, exec_type, post_expressions, post_row};
 pub(crate) use misc::{c_setting, exec_set_option};
 
 /// Session state of the data-glue commands ([`StataSession::data_glue_state`]).
@@ -199,6 +204,30 @@ impl SampleValues<'_> {
     }
 }
 
+/// The values of `bound`, which neither draws numbers nor adds them up, in some rows.
+pub(crate) fn values_in_rows(
+    bound: &BoundNumExpr,
+    context: &BoundEvalCtx<'_>,
+    mut rows: impl Iterator<Item = usize>,
+) -> Vec<StataNum> {
+    let columns = bound.prepare_cols(context);
+    let mut values = Vec::with_capacity(rows.size_hint().0);
+    let (mut block, mut cells) = ([0; FLAT_BLOCK_LEN], [0.0; FLAT_BLOCK_LEN]);
+    loop {
+        let mut n = 0;
+        for (place, row) in block.iter_mut().zip(&mut rows) {
+            *place = row;
+            n += 1;
+        }
+        if n == 0 {
+            return values;
+        }
+        bound.eval_rows_packed_prepared(&columns, context, &block[..n], &mut cells[..n]);
+        let cells = cells[..n].iter().map(|&cell| PackedDouble::from_raw(cell));
+        values.extend(cells.map(PackedDouble::to_stata_num));
+    }
+}
+
 /// The values of a numeric expression in the rows of `sample`. The errors are those of
 /// [`eval_numeric`], also from other rows.
 pub(crate) fn eval_numeric_in<'a>(
@@ -223,23 +252,7 @@ pub(crate) fn eval_numeric_in<'a>(
             return Ok(few(vec![value; count]));
         }
         let context = BoundEvalCtx::from_session(session);
-        let columns = bound.prepare_cols(&context);
-        let mut values = Vec::with_capacity(count);
-        let mut rows = sample.rows();
-        let (mut block, mut cells) = ([0; FLAT_BLOCK_LEN], [0.0; FLAT_BLOCK_LEN]);
-        loop {
-            let mut n = 0;
-            for (place, row) in block.iter_mut().zip(&mut rows) {
-                *place = row;
-                n += 1;
-            }
-            if n == 0 {
-                return Ok(few(values));
-            }
-            bound.eval_rows_packed_prepared(&columns, &context, &block[..n], &mut cells[..n]);
-            let cells = cells[..n].iter().map(|&cell| PackedDouble::from_raw(cell));
-            values.extend(cells.map(PackedDouble::to_stata_num));
-        }
+        return Ok(few(values_in_rows(&bound, &context, sample.rows())));
     }
     Ok(SampleValues {
         sample,
@@ -350,13 +363,6 @@ fn cells<'a>(session: &'a StataSession, name: &str) -> &'a ColumnData {
 
 fn finite_cell(cells: &ColumnData, row: usize) -> Option<f64> {
     cells.get_num(row).and_then(StataNum::finite)
-}
-
-fn finite_at(session: &StataSession, var: &str, row: usize) -> Option<f64> {
-    match session.dataset().variable(var)?.data().get_num(row)? {
-        StataNum::Finite(v) => Some(v),
-        StataNum::Missing(_) => None,
-    }
 }
 
 fn numeric_vars(session: &StataSession, raw: &str) -> Result<Vec<String>, SessionError> {
@@ -503,7 +509,7 @@ fn exec_centile(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
     if centiles.iter().any(|c| !(0.0..=100.0).contains(c)) {
         return Err(SessionError::runtime(125, "centile() out of range"));
     }
-    let front = parse_front(session, main)?;
+    let front = parse_front_rows(session, main)?;
     if front.weight.is_some() {
         return Err(SessionError::runtime(101, "weights not allowed"));
     }
@@ -515,14 +521,14 @@ fn exec_centile(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
     let mut n_last = 0usize;
     let mut tables: Vec<CentileRows> = Vec::new();
     for var in &vars {
-        let mut xs: Vec<f64> = (0..front.mask.len())
-            .filter(|&row| front.mask[row])
-            .filter_map(|row| finite_at(session, var, row))
-            .collect();
-        if front.mask.contains(&true) {
-            session.inner_sort_of_kept(&front.mask, std::slice::from_ref(var));
-        } else {
+        let column = cells(session, var);
+        let rows = || front.sample.rows();
+        let mut xs: Vec<f64> = rows().filter_map(|row| finite_cell(column, row)).collect();
+        if front.sample.is_empty() {
             session.inner_sort_by_names(std::slice::from_ref(var));
+        } else {
+            let n_obs = session.dataset().n_obs();
+            session.inner_sort_of_rows(n_obs, rows(), std::slice::from_ref(var));
         }
         xs.sort_by(f64::total_cmp);
         n_last = xs.len();
@@ -612,26 +618,6 @@ fn exec_centile(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
 // signrank
 // =============================================================================================
 
-/// Average ranks (1-based, ties averaged) of `values`.
-fn average_ranks(values: &[f64]) -> Vec<f64> {
-    let mut order: Vec<usize> = (0..values.len()).collect();
-    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
-    let mut ranks = vec![0.0; values.len()];
-    let mut i = 0;
-    while i < order.len() {
-        let mut j = i;
-        while j + 1 < order.len() && values[order[j + 1]] == values[order[i]] {
-            j += 1;
-        }
-        let avg = (i + j) as f64 / 2.0 + 1.0;
-        for &k in &order[i..=j] {
-            ranks[k] = avg;
-        }
-        i = j + 1;
-    }
-    ranks
-}
-
 /// `signrank varname = exp [if] [in] [, exact noexact]`.
 ///
 /// Black-box Stata 19.5: the exact p-value is printed without `exact` for up to 200
@@ -675,7 +661,7 @@ fn exec_signrank(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
         return Err(SessionError::runtime(459, what));
     }
     let abs: Vec<f64> = diffs.iter().map(|d| d.abs()).collect();
-    let ranks = average_ranks(&abs);
+    let (ranks, _) = midranks(&abs);
     let (mut n_pos, mut n_neg, mut n_tie) = (0usize, 0usize, 0usize);
     let (mut sum_pos, mut sum_neg, mut var_a) = (0.0, 0.0, 0.0);
     let mut nonzero_ranks: Vec<f64> = Vec::new();
@@ -783,15 +769,22 @@ fn exact_signrank_tails(ranks: &[f64], observed: f64, limit: usize) -> Option<(f
     }
     let doubled: Vec<usize> = ranks.iter().map(|r| (r * 2.0).round() as usize).collect();
     let total: usize = doubled.iter().sum();
+    // The probability of each sum of the ranks so far. Both vectors are 0 beyond `reach`.
     let mut dist = vec![0.0_f64; total + 1];
+    let mut next = dist.clone();
     dist[0] = 1.0;
     let mut reach = 0usize;
     for &r in &doubled {
         reach += r;
-        for s in (0..=reach).rev() {
-            let with = if s >= r { dist[s - r] } else { 0.0 };
-            dist[s] = 0.5 * dist[s] + 0.5 * with;
+        for (to, without) in next[..r].iter_mut().zip(&dist) {
+            *to = 0.5 * without;
         }
+        let with = &dist[..=reach - r];
+        let sums = dist[r..=reach].iter().zip(with);
+        for (to, (without, with)) in next[r..=reach].iter_mut().zip(sums) {
+            *to = 0.5 * without + 0.5 * with;
+        }
+        std::mem::swap(&mut dist, &mut next);
     }
     let t = (observed * 2.0).round() as usize;
     let lower: f64 = dist[..=t.min(total)].iter().sum();
@@ -987,52 +980,51 @@ fn exec_ksmirnov(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
         let [by_var] = by_vars.as_slice() else {
             return Err(SessionError::syntax("by() requires one variable"));
         };
-        let mut obs: Vec<(StataValue, f64)> = Vec::new();
+        let data = session.dataset();
         let (values, group_of) = (cells(session, var), cells(session, by_var));
-        for row in front.sample.rows() {
-            let Some(x) = finite_cell(values, row) else {
-                continue;
-            };
-            let Some(g) = group_of.get(row) else {
-                continue;
-            };
-            if matches!(g, StataValue::Numeric(StataNum::Missing(_))) {
-                continue;
-            }
-            obs.push((g, x));
+        let mut used = UsedRows::new(front.sample, data.n_obs());
+        used.unselect_missing(values);
+        // The empty text is a group.
+        if !matches!(group_of, ColumnData::Str(_) | ColumnData::StrL(_)) {
+            used.unselect_missing(group_of);
         }
-        let mut groups: Vec<StataValue> = Vec::new();
-        for (g, _) in &obs {
-            if !groups.contains(g) {
-                groups.push(g.clone());
-            }
-        }
-        groups.sort_by(compare_values);
-        if groups.len() != 2 {
+        let by_index = data.variable_index(by_var).expect("resolved");
+        let levels = used.levels(data, by_index, session.processors());
+        let mut groups: Vec<(StataValue, u32)> = (levels.first_rows.iter())
+            .filter_map(|&row| group_of.get(row))
+            .zip(0..)
+            .collect();
+        groups.sort_by(|a, b| compare_values(&a.0, &b.0));
+        let [(first, code), (second, _)] = groups.as_slice() else {
             return Err(SessionError::runtime(
                 450,
                 format!("{by_var} takes on {} values, not 2", groups.len()),
             ));
-        }
-        let sample = |g: &StataValue| -> Vec<f64> {
-            let mut v: Vec<f64> = obs
-                .iter()
-                .filter(|(k, _)| k == g)
-                .map(|(_, x)| *x)
-                .collect();
-            v.sort_by(f64::total_cmp);
-            v
         };
-        let (a, b) = (sample(&groups[0]), sample(&groups[1]));
+        let of_group = levels.parted(&used.values_or_nan(values));
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for (part, own) in of_group.into_iter().zip(0..) {
+            *(if own == *code { &mut a } else { &mut b }) = part;
+        }
+        sort_numbers(&mut a);
+        sort_numbers(&mut b);
         let (n1, n2) = (a.len() as f64, b.len() as f64);
-        let mut points: Vec<f64> = a.iter().chain(&b).copied().collect();
-        points.sort_by(f64::total_cmp);
-        ordered = points.clone();
-        points.dedup();
+        ordered = Vec::with_capacity(a.len() + b.len());
         let (mut d1, mut d2) = (0.0_f64, 0.0_f64);
-        for x in points {
-            let fa = a.partition_point(|v| *v <= x) as f64 / n1;
-            let fb = b.partition_point(|v| *v <= x) as f64 / n2;
+        // How many values of each group are not above the point.
+        let (mut below_a, mut below_b) = (0, 0);
+        while let Some(&point) = match (a.get(below_a), b.get(below_b)) {
+            (Some(x), Some(y)) => Some(if x <= y { x } else { y }),
+            (x, y) => x.or(y),
+        } {
+            for (values, below) in [(&a, &mut below_a), (&b, &mut below_b)] {
+                while values.get(*below).is_some_and(|x| *x <= point) {
+                    ordered.push(values[*below]);
+                    *below += 1;
+                }
+            }
+            let fa = below_a as f64 / n1;
+            let fb = below_b as f64 / n2;
             d1 = d1.max(fa - fb);
             d2 = d2.min(fa - fb);
         }
@@ -1053,11 +1045,11 @@ fn exec_ksmirnov(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
             out.push(("p_cor", ks_corrected(p, n1.min(n2), Some(n1.max(n2)), m)));
         }
         r_out = out;
-        group1 = value_text(&groups[0]);
-        group2 = value_text(&groups[1]);
+        group1 = value_text(first);
+        group2 = value_text(second);
         shown = [group1.clone(), group2.clone()];
         let by = session.dataset().variable(by_var).expect("resolved");
-        for (name, group) in shown.iter_mut().zip(&groups) {
+        for (name, group) in shown.iter_mut().zip([first, second]) {
             if let StataValue::Numeric(value) = group {
                 *name = match (lookup_value_label(session.dataset(), by, *value), value) {
                     (Some(label), _) => label.to_string(),
@@ -1142,7 +1134,7 @@ fn exec_pwcorr(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
     if bonferroni && sidak {
         return Err(SessionError::runtime(198, "invalid syntax"));
     }
-    let front = parse_front(session, main)?;
+    let front = parse_front_rows(session, main)?;
     let weights = weight_values(
         session,
         front.weight.as_ref(),
@@ -1165,19 +1157,17 @@ fn exec_pwcorr(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
         .iter()
         .filter_map(|v| Some(session.dataset().variable(v)?.data()))
         .collect();
-    let mut usable = front.mask;
+    let mut usable = UsedRows::new(front.sample, session.dataset().n_obs());
     if let Some(ws) = &weights {
-        for (on, w) in usable.iter_mut().zip(ws) {
-            *on &= w.is_some_and(|w| w > 0.0);
-        }
+        usable.keep_where(|row| ws[row].is_some_and(|w| w > 0.0));
     }
     if listwise {
         for column in &columns {
-            column.unselect_missing(&mut usable);
+            usable.unselect_missing(column);
         }
     }
-    let values: Vec<Vec<f64>> = columns.iter().map(|c| c.values_or_nan(&usable)).collect();
-    let weights: Option<Vec<f64>> = weights.map(|w| w.iter().map(|w| w.unwrap_or(1.0)).collect());
+    let values = usable.values_of(session.processors(), &columns);
+    let weights: Option<Vec<f64>> = weights.map(|w| usable.map(|row| w[row].unwrap_or(1.0)));
     let pairs = sums_of_pairs(session.processors(), &values, weights.as_deref());
     let mut corr = vec![MatrixCell::Missing(StataMissing::Dot); k * k];
     let mut nobs = vec![MatrixCell::Finite(0.0); k * k];
@@ -1287,6 +1277,40 @@ fn detail_positions(n: usize, p: f64) -> (usize, usize) {
     }
     let only = (target.max(0.0) as usize).min(n - 1);
     (only, only)
+}
+
+/// Moves the values that [`detail_percentile`] reads for `percentiles` to their places in the
+/// order, and with `ends` the first and the last four, without a full sort.
+pub(crate) fn place_percentiles(values: &mut [f64], percentiles: &[u32], ends: bool) {
+    /// Part of the values from place `first` on, with the `places` to fill.
+    fn place(values: &mut [f64], first: usize, places: &[usize]) {
+        let Some(&middle) = places.get(places.len() / 2) else {
+            return;
+        };
+        let (_, _, behind) = values.select_nth_unstable_by(middle - first, f64::total_cmp);
+        place(behind, middle + 1, &places[places.len() / 2 + 1..]);
+        place(
+            &mut values[..middle - first],
+            first,
+            &places[..places.len() / 2],
+        );
+    }
+    let n = values.len();
+    if n <= 64 {
+        values.sort_unstable_by(f64::total_cmp);
+        return;
+    }
+    let mut places = Vec::with_capacity(2 * percentiles.len() + 8);
+    for &p in percentiles {
+        let (low, high) = detail_positions(n, f64::from(p));
+        places.extend([low, high]);
+    }
+    if ends {
+        places.extend((0..4).chain(n - 4..n));
+    }
+    places.sort_unstable();
+    places.dedup();
+    place(values, 0, &places);
 }
 
 /// [`detail_percentile`] of values in any order, without a full sort; `values` get another order.
@@ -1620,8 +1644,7 @@ fn exec_xtile(session: &mut StataSession, rest: &str) -> Result<(), SessionError
         Some(cv) => format!("{} categorized by {}", exp_text.trim_end(), cv.trim()),
         None => format!("{nq} quantiles of {exp_text}"),
     });
-    session.dataset_mut().add_variable(var)?;
-    Ok(())
+    session.dataset_mut().add_variable_unchecked_valid(var)
 }
 
 /// `cumul varname [if] [in] [weight], generate(newvar) [freq equal by(varlist)]`.
@@ -1654,65 +1677,65 @@ fn exec_cumul(session: &mut StataSession, rest: &str) -> Result<(), SessionError
         return Err(SessionError::syntax("cumul requires one variable"));
     };
     let n_obs = front.mask.len();
-    let group_key = |row: usize| -> Vec<String> {
-        by.iter()
-            .map(|b| {
-                session
-                    .dataset()
-                    .variable(b)
-                    .and_then(|v| v.data().get(row))
-                    .map_or_else(String::new, |v| value_text(&v))
-            })
-            .collect()
-    };
-    let mut groups: std::collections::BTreeMap<Vec<String>, Vec<(usize, f64, f64)>> =
-        std::collections::BTreeMap::new();
-    for row in 0..n_obs {
-        if !front.mask[row] {
-            continue;
-        }
-        let Some(x) = finite_at(session, var, row) else {
-            continue;
-        };
-        let w = match &weights {
-            Some(ws) => match ws[row] {
-                Some(w) => w,
-                None => continue,
-            },
-            None => 1.0,
-        };
-        groups.entry(group_key(row)).or_default().push((row, x, w));
+    let data = session.dataset();
+    let values = cells(session, var);
+    let mut used = UsedRows::new(RowSelection::Mask(front.mask), n_obs);
+    used.unselect_missing(values);
+    if let Some(weights) = &weights {
+        used.keep_where(|row| weights[row].is_some());
     }
+    // The number of the group at each place. Values with the same text are the same group.
+    let mut group_at: Vec<u32> = used.map(|_| 0);
+    let mut n_groups = 1;
+    for column in by.iter().filter_map(|name| data.variable_index(name)) {
+        let levels = used.levels(data, column, session.processors());
+        let cells = data.variables()[column].data();
+        let mut texts: HashMap<String, u32> = HashMap::new();
+        let text_of = |&row: &usize| {
+            let text = cells.get(row).map_or_else(String::new, |v| value_text(&v));
+            let number = texts.len() as u32;
+            *texts.entry(text).or_insert(number)
+        };
+        let text_of_level: Vec<u32> = levels.first_rows.iter().map(text_of).collect();
+        let mut numbers: HashMap<(u32, u32), u32, FxBuildHasher> = HashMap::default();
+        for (place, _) in used.places() {
+            let text = text_of_level[levels.codes[place] as usize];
+            let number = numbers.len() as u32;
+            let pair = numbers.entry((group_at[place], text));
+            group_at[place] = *pair.or_insert(number);
+        }
+        n_groups = numbers.len();
+    }
+    // The value of each row as a key that sorts like it, and the row.
+    let numbers = used.values_or_nan(values);
+    let members = used.places().map(|(place, row)| {
+        let member = (stata_f64_sort_key(numbers[place]), row as u32);
+        (group_at[place] as usize, member)
+    });
+    let mut groups: ByGroup<(u64, u32)> = ByGroup::new(n_groups, members);
+    groups.for_each_group(session.processors(), |members| {
+        sort_key_row_pairs_with_threads(members, false, 1);
+    });
     let mut keys = by.clone();
     keys.push(var.clone());
     session.inner_sort_by_names(&keys);
     let mut out = PackedCol::filled_missing(n_obs);
-    for members in groups.values_mut() {
-        members.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-        let total: f64 = members.iter().map(|m| m.2).sum();
+    let weight = |row: u32| {
+        let weights = weights.as_ref();
+        weights.map_or(1.0, |weights| weights[row as usize].unwrap_or(0.0))
+    };
+    for members in groups.iter() {
+        let total: f64 = members.iter().map(|m| weight(m.1)).sum();
         let mut cum = 0.0;
-        let mut i = 0;
-        while i < members.len() {
-            let mut j = i;
-            if equal {
-                while j + 1 < members.len() && members[j + 1].1 == members[i].1 {
-                    j += 1;
-                }
+        // With `equal`, rows with the same value all get the sum behind the last of them.
+        for step in members.chunk_by(|a, b| equal && a.0 == b.0) {
+            for (_, row) in step {
+                cum += weight(*row);
             }
-            let start_cum = cum;
-            for m in &members[i..=j] {
-                cum += m.2;
+            let value = if freq { cum } else { cum / total };
+            for (_, row) in step {
+                out.set(*row as usize, StataNum::from_f64(value).to_packed_float());
             }
-            for (k, m) in members[i..=j].iter().enumerate() {
-                let c = if equal {
-                    cum
-                } else {
-                    start_cum + members[i..=i + k].iter().map(|q| q.2).sum::<f64>()
-                };
-                let value = if freq { c } else { c / total };
-                out.set(m.0, StataNum::from_f64(value).to_packed_float());
-            }
-            i = j + 1;
         }
     }
     let mut var_out = StataVariable::new(newvar, ColumnData::Float(out));
@@ -1778,6 +1801,67 @@ generate str4 s = \"n\" + string(g)
     fn key(value: &StataNum) -> (u64, String) {
         let bits = value.finite().map_or(0, f64::to_bits);
         (bits, format!("{value:?}"))
+    }
+
+    /// Against a full sort, for many sizes and with many equal values.
+    #[test]
+    fn placed_percentiles_are_those_of_sorted_values() {
+        let mut state = 5_u64;
+        let mut draw = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            state >> 33
+        };
+        let all = [1, 5, 10, 25, 50, 75, 90, 95, 99];
+        for n in [0, 1, 2, 7, 8, 9, 64, 65, 66, 100, 101, 200, 999, 1000] {
+            for distinct in [1, 3, 50, 1 << 30] {
+                let unsorted: Vec<f64> = (0..n).map(|_| (draw() % distinct) as f64 - 1.0).collect();
+                let mut sorted = unsorted.clone();
+                sorted.sort_by(f64::total_cmp);
+                for (percentiles, ends) in [(&all[..], true), (&all[..], false), (&[50], false)] {
+                    let mut placed = unsorted.clone();
+                    place_percentiles(&mut placed, percentiles, ends);
+                    for &p in percentiles {
+                        let (is, wanted) = (&placed, &sorted);
+                        let of = |values: &[f64]| detail_percentile(values, f64::from(p)).to_bits();
+                        assert_eq!(of(is), of(wanted), "p{p} of {n} with {distinct}");
+                    }
+                    if ends {
+                        let four = n.min(4);
+                        assert_eq!(placed[..four], sorted[..four]);
+                        assert_eq!(placed[n - four..], sorted[n - four..]);
+                    }
+                    placed.sort_by(f64::total_cmp);
+                    assert_eq!(placed, sorted);
+                }
+            }
+        }
+    }
+
+    /// Every way to give the ranks a sign, counted one by one. The shares are exact binary fractions.
+    #[test]
+    fn exact_signrank_tails_count_all_signs() {
+        for ranks in [
+            vec![1.0],
+            vec![1.5, 1.5, 3.0],
+            vec![7.0, 2.0, 1.0, 4.5, 4.5, 3.0, 6.0, 8.0, 10.0, 10.0, 10.0],
+        ] {
+            let ways = 1_usize << ranks.len();
+            let sum = |way: usize| -> f64 {
+                let chosen = ranks.iter().enumerate().filter(|(i, _)| way >> i & 1 == 1);
+                chosen.map(|(_, rank)| rank).sum()
+            };
+            let sums: Vec<f64> = (0..ways).map(sum).collect();
+            for observed in [0.0, 1.0, 3.0, sums[ways / 3], sums[ways - 1]] {
+                let share = |kept: &dyn Fn(f64) -> bool| {
+                    sums.iter().filter(|sum| kept(**sum)).count() as f64 / ways as f64
+                };
+                let expected = (share(&|sum| sum <= observed), share(&|sum| sum >= observed));
+                let found = exact_signrank_tails(&ranks, observed, 20);
+                assert_eq!(found, Some(expected), "{ranks:?} {observed}");
+            }
+        }
     }
 
     #[test]

@@ -1,0 +1,76 @@
+# Checks the commits of a pull request with the guard on `master` (scripts/pr-guard.sh), before
+# anyone builds or runs them. It looks for files and text that must not be in this repository, and
+# for changes that need an owner's approval.
+#
+# `pull_request_target` takes this file and the guard from `master`, so a pull request can't change
+# either. That event is dangerous in a workflow that runs code of the pull request. This one never
+# does: it fetches the commits into a bare repository and only reads them. It uses no action, no
+# secret and no cache, and its token can only read. Keep it that way.
+#
+# After an owner approved a commit, run this check again: nothing starts it by itself. An event for
+# reviews would take the workflow from the pull request.
+name: External pull request guard
+
+on:
+  pull_request_target:
+    branches: [master]
+    # `edited` covers a pull request that is moved to `master` from another branch.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  # By hand, should GitHub not start the event above.
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Number of the pull request"
+        required: true
+        type: string
+      expected_head_sha:
+        description: "Full id of its last commit, as you reviewed it"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: external-pr-guard-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  # No `if` here: GitHub counts a skipped job as passed.
+  guard:
+    name: Clean room and protected files
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Two values of the event and no more. Names, titles and branches are the contributor's text.
+      PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || inputs.expected_head_sha }}
+    steps:
+      - name: Fetch the commits into a bare repository
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "Not a pull request number and a full commit id" >&2
+            exit 1
+          }
+          git init --quiet --bare "$RUNNER_TEMP/pr.git"
+          # The full history: the guard refuses a shallow one.
+          git -C "$RUNNER_TEMP/pr.git" fetch --quiet --no-tags --no-recurse-submodules \
+            "https://github.com/$GITHUB_REPOSITORY.git" \
+            "+refs/heads/master:refs/heads/master" \
+            "+refs/pull/$PR_NUMBER/head:refs/pull/$PR_NUMBER/head"
+
+      - name: Run the guard of master
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/pr.git"
+          BASE_SHA="$(git rev-parse --verify "refs/heads/master^{commit}")"
+          git cat-file blob "$BASE_SHA:scripts/pr-guard.sh" > "$RUNNER_TEMP/pr-guard.sh"
+          bash "$RUNNER_TEMP/pr-guard.sh" --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --pr "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"

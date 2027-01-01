@@ -1,0 +1,208 @@
+{
+  "schema_version": 1,
+  "case_id": "ties_mata_uniqrows",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {
+      "scalar(rows0)": {
+        "kind": "float",
+        "value": 7.0
+      },
+      "scalar(rows1)": {
+        "kind": "float",
+        "value": 7.0
+      },
+      "scalar(rows10)": {
+        "kind": "float",
+        "value": 7.0
+      },
+      "scalar(rows11)": {
+        "kind": "float",
+        "value": 2.0
+      },
+      "scalar(rows12)": {
+        "kind": "float",
+        "value": 14.0
+      },
+      "scalar(rows13)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(rows14)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(rows15)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(rows16)": {
+        "kind": "float",
+        "value": 7.0
+      },
+      "scalar(rows17)": {
+        "kind": "float",
+        "value": 3.0
+      },
+      "scalar(rows18)": {
+        "kind": "float",
+        "value": 3.0
+      },
+      "scalar(rows19)": {
+        "kind": "float",
+        "value": 7.0
+      },
+      "scalar(rows2)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(rows20)": {
+        "kind": "float",
+        "value": 7.0
+      },
+      "scalar(rows21)": {
+        "kind": "float",
+        "value": 7.0
+      },
+      "scalar(rows22)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(rows23)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(rows3)": {
+        "kind": "float",
+        "value": 3.0
+      },
+      "scalar(rows4)": {
+        "kind": "float",
+        "value": 3.0
+      },
+      "scalar(rows5)": {
+        "kind": "float",
+        "value": 3.0
+      },
+      "scalar(rows6)": {
+        "kind": "float",
+        "value": 3.0
+      },
+      "scalar(rows7)": {
+        "kind": "float",
+        "value": 9.0
+      },
+      "scalar(rows8)": {
+        "kind": "float",
+        "value": 10.0
+      },
+      "scalar(rows9)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(state0)": {
+        "kind": "float",
+        "value": 956990473.0
+      },
+      "scalar(state1)": {
+        "kind": "float",
+        "value": 956990473.0
+      },
+      "scalar(state10)": {
+        "kind": "float",
+        "value": 1673793321.0
+      },
+      "scalar(state11)": {
+        "kind": "float",
+        "value": 1673793321.0
+      },
+      "scalar(state12)": {
+        "kind": "float",
+        "value": 1316610217.0
+      },
+      "scalar(state13)": {
+        "kind": "float",
+        "value": 1316610217.0
+      },
+      "scalar(state14)": {
+        "kind": "float",
+        "value": 1316610217.0
+      },
+      "scalar(state15)": {
+        "kind": "float",
+        "value": 1316610217.0
+      },
+      "scalar(state16)": {
+        "kind": "float",
+        "value": 1201140265.0
+      },
+      "scalar(state17)": {
+        "kind": "float",
+        "value": 1201140265.0
+      },
+      "scalar(state18)": {
+        "kind": "float",
+        "value": 5759673.0
+      },
+      "scalar(state19)": {
+        "kind": "float",
+        "value": 5759673.0
+      },
+      "scalar(state2)": {
+        "kind": "float",
+        "value": 956990473.0
+      },
+      "scalar(state20)": {
+        "kind": "float",
+        "value": 5759673.0
+      },
+      "scalar(state21)": {
+        "kind": "float",
+        "value": 817402809.0
+      },
+      "scalar(state22)": {
+        "kind": "float",
+        "value": 817402809.0
+      },
+      "scalar(state23)": {
+        "kind": "float",
+        "value": 817402809.0
+      },
+      "scalar(state3)": {
+        "kind": "float",
+        "value": 956990473.0
+      },
+      "scalar(state4)": {
+        "kind": "float",
+        "value": 2047595161.0
+      },
+      "scalar(state5)": {
+        "kind": "float",
+        "value": 2047595161.0
+      },
+      "scalar(state6)": {
+        "kind": "float",
+        "value": 5696041.0
+      },
+      "scalar(state7)": {
+        "kind": "float",
+        "value": 5696041.0
+      },
+      "scalar(state8)": {
+        "kind": "float",
+        "value": 605105193.0
+      },
+      "scalar(state9)": {
+        "kind": "float",
+        "value": 504790441.0
+      }
+    },
+    "matrices": {},
+    "sample": null,
+    "dataset": null,
+    "stdout": "",
+    "output_files": {},
+    "completed": true
+  }
+}

@@ -10,8 +10,10 @@ use crate::session::{MatrixCell, SessionError, StataMatrix, StataSession};
 
 /// A value with the `(equation, name)` it is for.
 type Entry = ((String, String), MatrixCell);
-/// The equation and name of a column, and its [`marks`].
-type Column<'a> = (&'a str, String, Option<[bool; 2]>);
+/// The equation of a parameter, and the parts of its name between `#`, in a fixed order: each
+/// without marks, whether it is marked as omitted (`o`) or as base (`b`), and whether its level is
+/// a base anywhere in the list.
+type Parameter = (String, Vec<(String, [bool; 3])>);
 
 /// `_mkvec name [, from(spec [, copy skip]) update colnames(names) first error(text)]`, where `spec`
 /// lists matrices and `name=#`, or numbers with `copy`. The rules are those of black-box Stata 19.5.
@@ -121,13 +123,15 @@ fn fill(
         vector.values = entries.into_iter().map(|(_, value)| value).collect();
         return Ok((vector, k));
     }
-    let columns = vector.col_stripes.iter();
-    let columns: Vec<_> = columns
-        .map(|(eq, name)| (eq.as_str(), canon_coef_name(name), marks(name)))
-        .collect();
+    let (columns, _) = parameters(vector.col_stripes.iter());
+    let (names, has_two_bases) = parameters(entries.iter().map(|(stripe, _)| stripe));
+    if has_two_bases {
+        return Err(SessionError::syntax("initial vector: more than one base"));
+    }
+    let abbreviates = varabbrev_enabled() && session.version_num() >= 16.0;
     let mut filled = vec![false; columns.len()];
-    for (stripe, value) in entries {
-        match find_column(&columns, &stripe) {
+    for ((stripe, value), wanted) in entries.into_iter().zip(names) {
+        match find_column(&columns, &wanted, abbreviates) {
             None if skip => {}
             None => {
                 let ((eq, name), colon) = (&stripe, if stripe.0.is_empty() { "" } else { ":" });
@@ -135,7 +139,7 @@ fn fill(
                 return Err(SessionError::runtime(111, message));
             }
             // A second value of an omitted parameter is ignored.
-            Some(at) if filled[at] && marks(&stripe.1).is_some() => {}
+            Some(at) if filled[at] && is_omitted(&wanted) => {}
             Some(at) if filled[at] => {
                 let message = format!("initial vector: {} is given twice", stripe.1);
                 return Err(SessionError::runtime(507, message));
@@ -147,50 +151,103 @@ fn fill(
     Ok((vector, k_fill))
 }
 
-/// Whether the marks `o` and `b` (not `bn`) are in a name in which every part has one of them.
-fn marks(name: &str) -> Option<[bool; 2]> {
-    let mut found = [false; 2];
-    for part in name.split('#') {
-        let (mark, _) = part.split_once('.')?;
-        let is_base = mark.contains('b') && !mark.contains("bn");
-        (mark.contains('o') || is_base).then_some(())?;
-        found = [found[0] || mark.contains('o'), found[1] || is_base];
+/// The parameters of a list of names, and whether a variable has two bases in it. A base mark
+/// counts for the same level in the whole list.
+fn parameters<'a>(stripes: impl Iterator<Item = &'a (String, String)>) -> (Vec<Parameter>, bool) {
+    let mut found: Vec<Parameter> = Vec::new();
+    let mut bases: Vec<String> = Vec::new();
+    let mut has_two_bases = false;
+    for (eq, name) in stripes {
+        let mut parts: Vec<_> = (name.split('#').map(str::to_lowercase))
+            .zip(canonical_parts(name))
+            .map(|(part, canon)| {
+                let mark = part.rsplit_once('.').map_or("", |(mark, _)| mark);
+                let is_base = mark.contains('b') && !mark.contains("bn");
+                (canon, [mark.contains('o'), is_base, is_base])
+            })
+            .collect();
+        for (canon, [is_omitted, is_base, _]) in &parts {
+            if *is_base {
+                let variable = |name: &str| name.trim_start_matches(char::is_numeric).to_string();
+                let is_other = |base: &String| base != canon && variable(base) == variable(canon);
+                has_two_bases |= *is_omitted || bases.iter().any(is_other);
+                bases.push(canon.clone());
+            }
+        }
+        parts.sort_by_key(|(canon, _)| (canon.starts_with("c."), canon.clone()));
+        found.push((if eq == "_" { String::new() } else { eq.clone() }, parts));
     }
-    Some(found)
+    for (canon, [.., is_base]) in found.iter_mut().flat_map(|(_, parts)| parts) {
+        *is_base = bases.contains(canon);
+    }
+    (found, has_two_bases)
 }
 
-/// The column for `(equation, name)`. An omitted parameter looks among the omitted columns first.
-/// Without an equation the first column of that name counts, and `/name` can be the constant of the
-/// equation `name`. A short name or equation counts where only one column fits.
-fn find_column(columns: &[Column], (eq, name): &(String, String)) -> Option<usize> {
-    let eq = if eq == "_" { "" } else { eq.as_str() };
-    let omitted = marks(name).filter(|marks| marks[0]);
-    let name = canon_coef_name(name);
-    let is_short_for = |short: &str, full: &str| {
-        let part = |part| str::rsplit_once(part, '.').unwrap_or(("", part));
-        let (mut short, mut full) = (short.split('#').map(part), full.split('#').map(part));
-        short.all(|(op, name)| {
-            let own = full.next();
-            own.is_some_and(|(own_op, own)| own_op == op && own.starts_with(name))
-        }) && full.next().is_none()
+/// The parts of a name between `#` as [`canon_coef_name`] writes them, in the order of `name`.
+fn canonical_parts(name: &str) -> Vec<String> {
+    let parts: Vec<&str> = name.split('#').collect();
+    if parts.len() == 1 {
+        return vec![canon_coef_name(name)];
+    }
+    let twice = |part: &&str| canon_coef_name(&format!("{part}#{part}"));
+    let one = |part: &&str| {
+        twice(part)
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .to_string()
     };
-    let find = |eq: &str, name: &str, is_omitted: bool, is_short: bool| {
-        let fits = |(own_eq, own, marks): &Column| {
-            (eq.is_empty() || *own_eq == eq || is_short && eq != "/" && own_eq.starts_with(eq))
-                && (own == name || is_short && is_short_for(name, own))
-                && (!is_omitted
-                    || marks.is_some_and(|own| own[1] || omitted == Some([true, false])))
+    parts.iter().map(one).collect()
+}
+
+fn is_omitted((_, parts): &Parameter) -> bool {
+    parts.iter().all(|(_, marks)| marks[0] || marks[2])
+}
+
+/// The column of a parameter. One with a base or omitted level looks for a column with such marks,
+/// and only if all its parts are marked for another one after that. Without an equation the first
+/// column of that name counts, and `/name` can be the constant of the equation `name`. If it
+/// `abbreviates`, a short name or equation counts where only one column fits.
+fn find_column(columns: &[Parameter], wanted: &Parameter, abbreviates: bool) -> Option<usize> {
+    let (eq, parts) = wanted;
+    let has_base = parts.iter().any(|(_, marks)| marks[2]);
+    // A short interaction with only marked parts, and `o.` alone, go by the marks as written.
+    let as_written = |is_short| is_omitted(wanted) && (!has_base || is_short && parts.len() > 1);
+    let find = |eq: &str, parts: &[(String, [bool; 3])], by_mark: bool, is_short: bool| {
+        let base = if as_written(is_short) { 1 } else { 2 };
+        let is_short_for = |short: &str, full: &str| {
+            let part = |part| str::rsplit_once(part, '.').unwrap_or(("", part));
+            let ((op, name), (own_op, own)) = (part(short), part(full));
+            op == own_op && !name.is_empty() && own.starts_with(name)
+        };
+        let fits = |(own_eq, own): &Parameter| {
+            (eq.is_empty() || own_eq == eq || is_short && eq != "/" && own_eq.starts_with(eq))
+                && own.len() == parts.len()
+                && parts
+                    .iter()
+                    .zip(own)
+                    .all(|((name, marks), (own, own_marks))| {
+                        (own == name || is_short && is_short_for(name, own))
+                            && (!by_mark
+                                || own_marks[base]
+                                || !marks[2] && (own_marks[0] || !marks[0]))
+                    })
         };
         let mut fits = (0..columns.len()).filter(|&at| fits(&columns[at]));
         let first = fits.next();
         first.filter(|_| !is_short || fits.next().is_none())
     };
-    let ways = [(true, false), (true, true), (false, false), (false, true)].into_iter();
-    ways.filter(|way| (!way.0 || omitted.is_some()) && (!way.1 || varabbrev_enabled()))
-        .find_map(|(is_omitted, is_short)| {
-            let constant = || find(&name, "_cons", is_omitted, is_short).filter(|_| eq == "/");
-            find(eq, &name, is_omitted, is_short).or_else(constant)
-        })
+    let ways: &[_] = match (is_omitted(wanted), has_base) {
+        (true, _) => &[(true, false), (true, true), (false, false), (false, true)],
+        (false, true) => &[(true, false), (true, true)],
+        (false, false) => &[(false, false), (false, true)],
+    };
+    let constant = [("_cons".to_string(), [false; 3])];
+    let mut ways = ways.iter().filter(|way| !way.1 || abbreviates);
+    ways.find_map(|&(by_mark, is_short)| {
+        let as_constant = || find(&parts[0].0, &constant, by_mark, is_short);
+        find(eq, parts, by_mark, is_short).or_else(|| as_constant().filter(|_| eq == "/"))
+    })
 }
 
 /// The values that `from()` lists.
@@ -214,10 +271,42 @@ fn entries(session: &StataSession, values: &str, copy: bool) -> Result<Vec<Entry
                 SessionError::runtime(7, format!("'{text}' found where number expected"))
             })?;
             let stripe = match (word.split_once(':'), word.strip_prefix('/')) {
-                (Some((eq, name)), _) => (eq.to_string(), name.to_string()),
+                (Some((eq, "")), _) if eq.len() > 1 && eq.starts_with('/') => {
+                    (eq.to_string(), "c1".to_string())
+                }
+                // What follows a second colon does not count.
+                (Some((eq, name)), _) => {
+                    let first = name.split(':').next().filter(|name| !name.is_empty());
+                    (eq.to_string(), first.unwrap_or(name).to_string())
+                }
                 (None, Some(name)) => ("/".to_string(), name.to_string()),
                 (None, None) => (String::new(), word.to_string()),
             };
+            let (eq, name) = &stripe;
+            let rc = match (word.starts_with(':'), name.as_str()) {
+                (true, _) => 101,
+                (_, "") if word.is_empty() => 198,
+                (_, "") if word == "/" => 111,
+                (_, "") => 102,
+                (_, name) if name.contains(':') => 101,
+                (_, name) => {
+                    let mut parts = name.split('#');
+                    // Marks of factor variables need a level and a name in every part.
+                    let is_half = |part: &str| {
+                        part.is_empty() || part.starts_with('.') || part.ends_with('.')
+                    };
+                    let has_marks = name.contains('#') && name.contains('.');
+                    let is_invalid = has_marks && parts.clone().any(is_half)
+                        || parts.any(|part| part.starts_with("i."));
+                    if is_invalid { 198 } else { 0 }
+                }
+            };
+            if rc != 0 {
+                return Err(SessionError::runtime(
+                    rc,
+                    format!("{eq}:{name} invalid name"),
+                ));
+            }
             entries.push((stripe, value));
             at += 2;
         } else if let Some(value) = number(word) {

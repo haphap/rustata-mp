@@ -10,14 +10,16 @@
 
 use rustata_mata::sort_order::SortStream;
 
-use super::ColumnData;
+use super::{ColumnData, PackedNum};
 
 /// Puts rows with equal keys in the order of Stata. `order` holds the rows
-/// `first..first + order.len()` sorted by `keys`, equal ones as they were.
+/// `first..first + order.len()` sorted by `keys`, equal ones as they were, and `changes` what
+/// [`changes_between`] finds in them, if it is known.
 pub(crate) fn place_ties(
     order: &mut [usize],
     first: usize,
     keys: &[&ColumnData],
+    changes: Option<Vec<u16>>,
     stream: &mut SortStream,
     threads: usize,
 ) {
@@ -26,7 +28,12 @@ pub(crate) fn place_ties(
         stream.skip_rows(n);
         return;
     };
-    let Some(sorted) = Sorted::new(order, first, keys, threads) else {
+    #[cfg(not(target_arch = "wasm32"))]
+    let parallel = threads > 1 && crate::parallel::is_worth_threads(n, PARALLEL_ROWS);
+    #[cfg(target_arch = "wasm32")]
+    let parallel = false;
+    let threads = if parallel { threads } else { 1 };
+    let Some(sorted) = Sorted::new(order, first, keys, changes, threads) else {
         stream.skip_rows(n);
         return;
     };
@@ -42,13 +49,12 @@ pub(crate) fn place_ties(
         }
     };
     stream.shuffle(&mut shuffled);
-    let parallel = threads > 1 && n >= PARALLEL_ROWS;
     #[cfg(not(target_arch = "wasm32"))]
     let done = parallel
         && crate::parallel::try_run_in_pool(threads, || sorted.sort(&mut shuffled, 0, 0, true))
             .is_some();
     #[cfg(target_arch = "wasm32")]
-    let done = parallel && false;
+    let done = parallel;
     if !done {
         sorted.sort(&mut shuffled, 0, 0, false);
     }
@@ -150,6 +156,50 @@ const fn row_of(x: u64) -> usize {
     x as u32 as usize
 }
 
+/// For each place in `order` the first of the `columns` in which its row differs from the row
+/// before, or the number of columns if they are equal. The first place differs in the first one.
+fn changes_between(
+    order: &[usize],
+    columns: &[&ColumnData],
+    keys: u16,
+    threads: usize,
+) -> Vec<u16> {
+    fn note<P: PackedNum>(cells: &[P], rows: &[usize], changes: &mut [u16], key: u16, keys: u16) {
+        let mut before = cells[rows[0]].sort_key();
+        for (&row, change) in rows[1..].iter().zip(changes) {
+            let now = cells[row].sort_key();
+            if *change == keys && now != before {
+                *change = key;
+            }
+            before = now;
+        }
+    }
+    let mut changes = vec![keys; order.len()];
+    changes[0] = 0;
+    let parts = changes[1..].chunks_mut(PARALLEL_ROWS);
+    let parts = (0..).step_by(PARALLEL_ROWS).zip(parts).collect();
+    crate::parallel::for_each_task(threads, parts, |(start, part): (usize, &mut [u16])| {
+        let rows = &order[start..=start + part.len()];
+        for (key, column) in (0..).zip(columns) {
+            match column {
+                ColumnData::Byte(cells) => note(cells, rows, part, key, keys),
+                ColumnData::Int(cells) => note(cells, rows, part, key, keys),
+                ColumnData::Long(cells) => note(cells, rows, part, key, keys),
+                ColumnData::Float(cells) => note(cells, rows, part, key, keys),
+                ColumnData::Double(cells) => note(cells, rows, part, key, keys),
+                ColumnData::Str(_) | ColumnData::StrL(_) => {
+                    for (pair, change) in rows.windows(2).zip(&mut *part) {
+                        if *change == keys && column.cmp_rows(pair[0], pair[1]).is_ne() {
+                            *change = key;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    changes
+}
+
 /// Rows sorted by all keys: which of them are equal, and where the sort has to end.
 struct Sorted {
     /// The rows in a stable order, counted from the first one.
@@ -165,24 +215,24 @@ struct Sorted {
 
 impl Sorted {
     /// `None` when no two rows are equal.
-    fn new(order: &[usize], first: usize, columns: &[&ColumnData], threads: usize) -> Option<Self> {
+    fn new(
+        order: &[usize],
+        first: usize,
+        columns: &[&ColumnData],
+        changes: Option<Vec<u16>>,
+        threads: usize,
+    ) -> Option<Self> {
         let keys = u16::try_from(columns.len()).ok()?;
         if order.len() < 2 {
             return None;
         }
-        let mut change = vec![keys; order.len()];
-        change[0] = 0;
-        let parts = change[1..].chunks_mut(PARALLEL_ROWS);
-        let parts = (0..).step_by(PARALLEL_ROWS).zip(parts).collect();
-        crate::parallel::for_each_task(threads, parts, |(start, part): (usize, &mut [u16])| {
-            for (key, column) in (0..).zip(columns) {
-                for (pair, change) in order[start..].windows(2).zip(&mut *part) {
-                    if *change == keys && column.cmp_rows(pair[0], pair[1]).is_ne() {
-                        *change = key;
-                    }
-                }
+        let change = match changes {
+            Some(changes) => {
+                debug_assert_eq!(changes, changes_between(order, columns, keys, 1));
+                changes
             }
-        });
+            None => changes_between(order, columns, keys, threads),
+        };
         if !change.contains(&keys) {
             return None;
         }
@@ -338,7 +388,9 @@ fn partition(a: &mut [u64]) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dataset::PackedLong;
+    use crate::dataset::{
+        PackedByte, PackedDouble, PackedFloat, PackedInt, PackedLong, StataDataset, StataVariable,
+    };
 
     fn long(values: impl Iterator<Item = usize>) -> ColumnData {
         let cell = |v| PackedLong::try_finite(v as i32).expect("in range");
@@ -354,7 +406,7 @@ mod tests {
         });
         let mut stream = SortStream::from_seed(seed).expect("valid seed");
         let keys: Vec<&ColumnData> = keys.iter().collect();
-        place_ties(&mut order, 0, &keys, &mut stream, threads);
+        place_ties(&mut order, 0, &keys, None, &mut stream, threads);
         (order, stream.code())
     }
 
@@ -421,6 +473,88 @@ mod tests {
                 sum,
                 "{n} rows, {threads} threads"
             );
+        }
+    }
+
+    /// The packed keys of the sort tell which rows are equal, or the columns do.
+    #[test]
+    fn equal_rows_are_found_in_the_packed_keys() {
+        const ROWS: usize = 40_000;
+        macro_rules! column {
+            ($type:ident, $cell:expr) => {
+                ColumnData::$type((0..ROWS).map($cell).collect::<Vec<_>>().into())
+            };
+        }
+        let level = |row: usize, levels: usize| (row * 7919 + row * row / 3) % levels;
+        // The last levels are missing values, and the zeros have both signs.
+        let double = |row: usize| match level(row, 60) {
+            0 => PackedDouble::from_raw(-0.0),
+            1 => PackedDouble::from_raw(0.0),
+            58 => PackedDouble::MISSING_DOT,
+            59 => PackedDouble::missing(crate::session::StataMissing::A),
+            value => PackedDouble::from_raw(value as f64 * 0.37 - 9.0),
+        };
+        let float = |row: usize| match level(row, 9) {
+            0 => PackedFloat::from_raw(-0.0),
+            1 => PackedFloat::from_raw(0.0),
+            value => PackedFloat::from_raw(value as f32 * 0.7 - 2.0),
+        };
+        let texts = |start: &str, levels: usize| {
+            let text = |row| format!("{start}{}", level(row, levels));
+            let texts: Vec<String> = (0..ROWS).map(text).collect();
+            let texts: Vec<&[u8]> = texts.iter().map(|text| text.as_bytes()).collect();
+            ColumnData::of_texts(&texts, 1)
+        };
+        let columns = [
+            column!(Byte, |i| PackedByte::finite(level(i, 5) as i8)),
+            column!(Int, |i| PackedInt::finite(level(i, 300) as i16 - 9)),
+            long((0..ROWS).map(|i| level(i, 9000))),
+            column!(Float, float),
+            column!(Double, double),
+            long((0..ROWS).map(|i| i * 7919 % ROWS)),
+            texts("a", 30),
+            texts("firm no ", 70),
+            texts("group ", 400),
+            texts("a long name, no ", 90),
+        ];
+        let mut data = StataDataset::with_obs(ROWS);
+        for (number, column) in columns.into_iter().enumerate() {
+            data.add_variable(StataVariable::new(format!("v{number}"), column))
+                .unwrap();
+        }
+        let all: [&[usize]; 17] = [
+            &[8],
+            &[9],
+            &[9, 0],
+            &[0],
+            &[1],
+            &[2],
+            &[3],
+            &[4],
+            &[5],
+            &[6],
+            &[7],
+            &[0, 1],
+            &[2, 0],
+            &[4, 3],
+            &[6, 1, 0],
+            &[4, 1, 0, 6],
+            &[4, 4, 1],
+        ];
+        for keys in all {
+            for (rows, threads) in [(0..ROWS, 1), (0..ROWS, 4), (17..3000, 1), (5..7, 1)] {
+                let mut apart = SortStream::from_seed(31.0).expect("valid seed");
+                let mut together = apart;
+                let order = data
+                    .sort_order_for_keys_with_threads(keys, rows.start, rows.end, threads)
+                    .map(|mut order| {
+                        data.place_ties(&mut order, keys, rows.clone(), &mut apart, threads);
+                        order
+                    });
+                let at_once = data.sort_order_with_ties(keys, rows, &mut together, threads);
+                assert!(order == at_once, "{keys:?} with {threads} threads");
+                assert_eq!(apart.code(), together.code());
+            }
         }
     }
 

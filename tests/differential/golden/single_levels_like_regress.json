@@ -1,0 +1,344 @@
+{
+  "schema_version": 1,
+  "case_id": "single_levels_like_regress",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 27,
+      "variables": [
+        {
+          "name": "names",
+          "storage_type": {
+            "kind": "str",
+            "width": 244
+          },
+          "label": null,
+          "display_format": "%244s",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "str",
+              "value": "3: 2bn.h 3.h x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "3: t:2bn.h t:3.h t:x t:_cons"
+            },
+            {
+              "kind": "str",
+              "value": "3: 2b.g 1b.h 2.h 3.h 2b.g#1b.h 2b.g#2o.h 2b.g#3o.h x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "5: d:2b.g d:1b.h d:2.h d:3.h d:2b.g#1b.h d:2b.g#2.h d:2b.g#3.h d:x d:_cons"
+            },
+            {
+              "kind": "str",
+              "value": "3: 2b.g 1b.h 2.h 3.h 2b.g#1b.h 2b.g#2o.h 2b.g#3o.h x _cons"
+            },
+            {
+              "kind": "str",
+              "value": ": x"
+            },
+            {
+              "kind": "str",
+              "value": "5: 2b.g 1b.h 2.h 3.h 2b.g#1b.h 2b.g#2.h 2b.g#3.h x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "5: 2b.g 1b.h 2.h 3.h 2b.g#1b.h 2b.g#2.h 2b.g#3.h x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "3: 2b.g 1b.h 2.h 3.h 2b.g#1b.h 2b.g#2.h 2b.g#3.h x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "5: 2bn.h 3.h 2.g#2bn.h 2.g#3.h x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "5: t:2bn.h t:3.h t:2.g#2bn.h t:2.g#3.h t:x t:_cons"
+            },
+            {
+              "kind": "str",
+              "value": "5: 2b.g 1b.h 2.h 3.h 2b.g#1b.h 2b.g#2.h 2b.g#3.h x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "5: d:2b.g d:1b.h d:2.h d:3.h d:2b.g#1b.h d:2b.g#2.h d:2b.g#3.h d:x d:_cons"
+            },
+            {
+              "kind": "str",
+              "value": "5: 2b.g 1b.h 2.h 3.h 2b.g#1b.h 2b.g#2.h 2b.g#3.h x _cons"
+            },
+            {
+              "kind": "str",
+              "value": ": x"
+            },
+            {
+              "kind": "str",
+              "value": "5: 2b.g 1b.h 2.h 3.h 2b.g#1b.h 2b.g#2.h 2b.g#3.h x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "5: 2b.g 1b.h 2.h 3.h 2b.g#1b.h 2b.g#2.h 2b.g#3.h x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "3: 2b.g 1b.h 2.h 3.h 2b.g#1b.h 2b.g#2.h 2b.g#3.h x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "2: 3.g x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "2: t:3.g t:x t:_cons"
+            },
+            {
+              "kind": "str",
+              "value": "2: 2b.g 3.g x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "2: d:2b.g d:3.g d:x d:_cons"
+            },
+            {
+              "kind": "str",
+              "value": "2: 2b.g 3.g x _cons"
+            },
+            {
+              "kind": "str",
+              "value": ": x"
+            },
+            {
+              "kind": "str",
+              "value": "2: 2b.g 3.g x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "2: 2b.g 3.g x _cons"
+            },
+            {
+              "kind": "str",
+              "value": "2: 2b.g 3.g x _cons"
+            }
+          ]
+        },
+        {
+          "name": "x",
+          "storage_type": {
+            "kind": "double"
+          },
+          "label": null,
+          "display_format": "%10.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.01913418867702
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 0.035954428452505544
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.037788948416442
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 0.028250600841805962
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0189173206947966
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 34.619487027095005
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.082740548705833
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.9986924825692316
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.8738364138818762
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.9809842308068435
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 0.036037173896338405
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.9801280234867857
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 0.02825060084180596
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.9808419357913265
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 34.619487027095005
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.082740548705833
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.9986924825692316
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.8738364138818762
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.8682347653107054
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 0.0354664253039248
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.927114118704095
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 0.029537739275989256
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.8673892797037934
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.6189407772683304
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.8268957003346846
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.9003590292060664
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.8371637249161552
+              }
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "Number of observations (_N) was 0, now 120.\n(7 real changes made)\n(11 real changes made)\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n.     local names : colfullnames e(b)\n.     post `fits' (\"`e(df_m)': `names'\") (_b[x] + _se[x])\n. }\n",
+    "output_files": {},
+    "completed": true
+  }
+}

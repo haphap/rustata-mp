@@ -40,6 +40,16 @@ const COMMANDS: &[&str] = &[
     "reghdfe y x IF, absorb(t)",
     "xtreg y x IF, fe",
     "xtreg y x IF, re",
+    "centile y IF, centile(5 50 77.7)",
+    "pwcorr y x d IF",
+    "pwcorr y x [aw=id] IF, listwise",
+    "inspect y IF",
+    "codebook d s IF",
+    "codebook d s IF, compact",
+    "estpost summarize y x IF",
+    "estpost summarize y x IF, listwise detail",
+    "nl (y = {a} + {b=.1} * x) IF",
+    "nl (y = {a} + {b=.1} * x + {c} * d) IF",
 ];
 
 fn session() -> StataSession {
@@ -56,7 +66,7 @@ fn results(session: &mut StataSession, command: &str) -> String {
         .unwrap_or_else(|error| panic!("{command}: {error}"));
     let (r, e) = (session.r_returns(), session.e_returns());
     let mut all = format!("{:?}\n{:?}", r.scalars, r.matrices);
-    if ["anova", "reghdfe", "xtreg"]
+    if ["anova", "reghdfe", "xtreg", "estpost", "nl"]
         .iter()
         .any(|name| command.starts_with(name))
     {

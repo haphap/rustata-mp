@@ -125,6 +125,10 @@ pub(crate) enum BcOp {
     LoadVoid {
         dst: u16,
     },
+    /// Prints the value of an expression statement, unless it is void.
+    Display {
+        src: u16,
+    },
     LoadFuncAddr {
         dst: u16,
         name_idx: u16,
@@ -144,6 +148,13 @@ pub(crate) enum BcOp {
         expr_dst: Option<u16>,
         /// See [`is_stored`].
         is_stored: Option<bool>,
+    },
+    /// `b = a` with two variables that are declared as classes: what becomes of the value of `a`,
+    /// in the temporary `value`, before [`Self::StoreLocal`] writes it to `target`.
+    CopyClass {
+        value: u16,
+        from: u16,
+        target: u16,
     },
 
     // -- Declarations -------------------------------------------------------------------------
@@ -703,8 +714,8 @@ pub(crate) fn compile_bytecode(def: &FunctionDef) -> Option<BytecodeFunc> {
 
 /// Compile `def` (free function when `method_ctx` is `None`, or class method when `Some`) into
 /// [`BytecodeFunc`]. Falls back cleanly (`None`) on duplicate parameters, static literal type
-/// errors, direct `this` reassignment, direct value-class assignment (preserving
-/// `slice_to_declared`), complex non-identifier method receivers under nominal types, or
+/// errors, direct `this` reassignment, value-class assignment from anything but another variable
+/// (preserving `slice_to_declared`), complex non-identifier method receivers under nominal types, or
 /// `u16`/`u32` table overflow.
 pub(crate) fn compile_bytecode_with_class(
     def: &FunctionDef,
@@ -1165,6 +1176,14 @@ impl<'m> BcCompiler<'m> {
         Some((this_local, idx))
     }
 
+    /// The name of a variable that is declared as a class, if `value` is one.
+    fn class_variable<'e>(&self, value: &'e Expr) -> Option<&'e str> {
+        match &value.kind {
+            ExprKind::Ident(name) if self.class_value_locals.contains(name) => Some(name),
+            _ => None,
+        }
+    }
+
     /// True if `name` is an unshadowed visible instance field of `this` (read-only predicate).
     fn is_bare_this_field(&self, name: &str) -> bool {
         self.this_local.is_some()
@@ -1473,6 +1492,7 @@ impl<'m> BcCompiler<'m> {
                     }
                     if op.binary_op().is_none()
                         && self.class_value_locals.contains(name)
+                        && self.class_variable(value).is_none()
                         && expr_may_have_static_nominal(value, self.method_ctx)
                     {
                         self.has_class_value_assign = true;
@@ -1605,6 +1625,10 @@ impl<'m> BcCompiler<'m> {
 
     fn compile_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
+            StmtKind::Expr(e) if crate::display::is_displayed(e) => {
+                let src = self.compile_expr_operand(e);
+                self.emit(BcOp::Display { src });
+            }
             StmtKind::Expr(e) => self.compile_discard_expr(e),
             StmtKind::Decl(_) => {
                 // Function-scoped declarations are hoisted and emitted once in the prologue.
@@ -1897,6 +1921,30 @@ impl<'m> BcCompiler<'m> {
         value: &Expr,
         expr_dst: Option<u16>,
     ) {
+        if op.binary_op().is_none()
+            && (self.class_value_locals).contains(&*self.local_names[local as usize])
+            && let Some(from) = self.class_variable(value)
+        {
+            let from = self.resolve_local(from);
+            let value = self.alloc_temp();
+            self.emit(BcOp::LoadLocal {
+                dst: value,
+                local: from,
+            });
+            self.emit(BcOp::CopyClass {
+                value,
+                from,
+                target: local,
+            });
+            self.emit(BcOp::StoreLocal {
+                local,
+                src: value,
+                consume_src: false,
+                expr_dst,
+                is_stored: Some(true),
+            });
+            return;
+        }
         match op.binary_op() {
             None => {
                 // Fast direct-destination lowering for `x = expr` when `expr` is a direct binary
@@ -3976,6 +4024,16 @@ pub(crate) fn op_use_def(
                 add_def(d);
             }
         }
+        BcOp::CopyClass {
+            value,
+            from,
+            target,
+        } => {
+            add_use(value);
+            add_use(from);
+            add_use(target);
+            add_def(value);
+        }
         BcOp::AddrOfLocal { dst, local } => {
             add_use(local);
             add_def(dst);
@@ -4067,7 +4125,7 @@ pub(crate) fn op_use_def(
         }
         BcOp::CallIndirectBegin { fp_reg, .. } => add_use(fp_reg),
         BcOp::JumpIfFalse { cond, .. } => add_use(cond),
-        BcOp::Return { src: Some(src), .. } => add_use(src),
+        BcOp::Return { src: Some(src), .. } | BcOp::Display { src } => add_use(src),
         BcOp::TouchLocal { local } => add_use(local),
         BcOp::ValidateTransposable { reg } => add_use(reg),
         BcOp::ValidateElemConform { lhs, rhs, .. } => {

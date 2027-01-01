@@ -10,14 +10,20 @@
 
 use crate::dataset::StataNum;
 use crate::estimation::postest::contains_matrix_scalar_func;
-use crate::runtime::control_flow::{holds_as_condition, leading_word, split_condition};
-use crate::runtime::expr::{Expr, UnaryOp, eval_expr, parse_expr, stata_value_to_scalar};
-use crate::runtime::macros::{is_direct_safe_value, is_local_macro_name, is_macro_name_byte};
+use crate::runtime::control_flow::{
+    holds_as_condition, leading_word, opens_if_block, split_condition,
+};
+use crate::runtime::expr::{BinaryOp, Expr, UnaryOp, eval_expr, parse_expr, stata_value_to_scalar};
+use crate::runtime::macros::{
+    closes_compound_quote, contains_any, escapes_behind, global_name_len, hold_no_reference,
+    is_local_macro_name, is_macro_name_byte, split_function_name,
+};
 use crate::runtime::source::is_valid_stata_name;
 use crate::runtime::stmt_cache::CachedStmtSlot;
+use crate::runtime::stmt_cache::command_plan::Items;
 use crate::runtime::{
-    SmallPrefixes, expression_text, increment_local, macro_literal_value, peel_prefixes,
-    split_command_word,
+    DisplayTarget, SmallPrefixes, expression_text, increment_local, macro_literal_value,
+    peel_prefixes, split_command_word,
 };
 use crate::session::{SessionError, StataMissing, StataScalar, StataSession};
 
@@ -28,48 +34,146 @@ const RUNS_BEFORE: u8 = 3;
 /// After this many passes in a row that the general way had to run, a line is no longer tried here.
 const MAX_MISSES: u8 = 8;
 
-/// A piece of a line: text as typed, or the name of a local macro.
-#[derive(Debug, Clone, PartialEq)]
-enum Piece {
-    Text(String),
-    Macro(String),
+/// The bytes that a text may take up while it waits for the next call of its program. Room for a
+/// longer one is given back: a session can hold thousands of lines that each saw a long macro once.
+const KEPT_BYTES: usize = 256;
+
+/// Give back the room of a long `text` whose contents are no longer needed.
+pub(crate) fn forget_text(text: &mut String) {
+    if text.capacity() > KEPT_BYTES {
+        *text = String::new();
+    }
 }
 
-/// The pieces of `text`, `None` where it holds any other reference than `` `name' ``.
-fn pieces(text: &str) -> Option<Vec<Piece>> {
-    if text.contains(['$', '\\']) {
-        return None;
+/// A piece of a line: text as typed, or a macro.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Piece {
+    /// A backtick in it opens a compound quote.
+    Text(String),
+    Macro(Reference),
+}
+
+/// A reference to a macro by its name alone.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Reference {
+    name: String,
+    form: Form,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Form {
+    /// `` `name' ``
+    Local,
+    /// `$name`
+    Global,
+    /// `${name}`
+    Braced,
+}
+
+impl Reference {
+    /// The reference at the start of `text`, a backtick or `$`.
+    fn read(text: &str) -> Option<Self> {
+        let (form, name) = match text.as_bytes() {
+            [b'`', ..] => (Form::Local, &text[1..]),
+            [_, b'{', ..] => (Form::Braced, &text[2..]),
+            _ => (Form::Global, &text[1..]),
+        };
+        let (len, close) = match form {
+            Form::Local => {
+                let name = name.bytes().take_while(|b| is_macro_name_byte(*b));
+                (name.count(), "'")
+            }
+            Form::Global => (global_name_len(name), ""),
+            Form::Braced => (global_name_len(name), "}"),
+        };
+        let (name, rest) = name.split_at(len);
+        // Stata itself supplies `$S_DATE` and the like.
+        let is_system = form != Form::Local && name.starts_with("S_");
+        (len > 0 && rest.starts_with(close) && !is_system).then(|| Self {
+            name: name.to_string(),
+            form,
+        })
     }
+
+    /// How many bytes it takes in the line.
+    fn typed_len(&self) -> usize {
+        let around = match self.form {
+            Form::Local => 2,
+            Form::Global => 1,
+            Form::Braced => 3,
+        };
+        self.name.len() + around
+    }
+
+    fn value<'a>(&self, session: &'a StataSession) -> &'a str {
+        let value = match self.form {
+            Form::Local => session.local_macro(&self.name),
+            Form::Global | Form::Braced => session.global_macro(&self.name),
+        };
+        value.unwrap_or_default()
+    }
+
+    /// Whether it holds one of the `wanted` characters.
+    fn has<const N: usize>(&self, session: &StataSession, wanted: [u8; N]) -> bool {
+        contains_any(self.value(session), wanted)
+    }
+
+    /// Whether its contents can be all of a string literal ([`is_literal`]).
+    fn is_literal(&self, session: &StataSession, compound: bool) -> bool {
+        let text = self.value(session);
+        hold_no_reference(text) && is_literal(text, compound)
+    }
+
+    /// Whether it holds text that needs no more expansion, and nothing that looks like a weight or
+    /// an element.
+    fn is_plain(&self, session: &StataSession) -> bool {
+        !self.has(session, *b"`$[")
+    }
+}
+
+/// The pieces of `text`, `None` where it holds a reference by more than a name, or a backslash that
+/// may escape one.
+pub(super) fn pieces(text: &str) -> Option<Vec<Piece>> {
     let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(at) = rest.find('`') {
-        let (before, reference) = (&rest[..at], &rest[at + 1..]);
-        let end = reference.bytes().take_while(|b| is_macro_name_byte(*b));
-        let end = end.count();
-        if end == 0 || reference.as_bytes().get(end) != Some(&b'\'') {
+    let (mut start, mut at) = (0, 0);
+    while let Some(next) = text[at..].find(['`', '$']) {
+        at += next;
+        if text[..at].ends_with('\\') {
             return None;
         }
-        if !before.is_empty() {
-            out.push(Piece::Text(before.to_string()));
+        if text[at..].starts_with("`\"") {
+            at += 2;
+            continue;
         }
-        out.push(Piece::Macro(reference[..end].to_string()));
-        rest = &reference[end + 1..];
+        let reference = Reference::read(&text[at..])?;
+        if start < at {
+            out.push(Piece::Text(text[start..at].to_string()));
+        }
+        at += reference.typed_len();
+        start = at;
+        out.push(Piece::Macro(reference));
     }
-    if !rest.is_empty() {
-        out.push(Piece::Text(rest.to_string()));
+    if start < text.len() {
+        out.push(Piece::Text(text[start..].to_string()));
     }
     Some(out)
 }
 
 /// Append `pieces` with the contents of their macros to `out`, unless one of them needs more than to
 /// be copied.
-fn fill_text(session: &StataSession, pieces: &[Piece], out: &mut String) -> Option<()> {
-    for piece in pieces {
+pub(super) fn fill_text(session: &StataSession, pieces: &[Piece], out: &mut String) -> Option<()> {
+    for (i, piece) in pieces.iter().enumerate() {
         match piece {
             Piece::Text(text) => out.push_str(text),
-            Piece::Macro(name) => {
-                let value = session.local_macro(name).unwrap_or_default();
-                if !is_direct_safe_value(value, 0) {
+            Piece::Macro(reference) => {
+                let value = reference.value(session);
+                // A backslash at the end may escape what comes next.
+                let may_escape = || match pieces.get(i + 1) {
+                    None => false,
+                    Some(Piece::Text(text)) => text.starts_with('`'),
+                    Some(Piece::Macro(_)) => true,
+                };
+                if !hold_no_reference(value) || escapes_behind(value) > 0 && may_escape() {
                     return None;
                 }
                 out.push_str(value);
@@ -79,9 +183,39 @@ fn fill_text(session: &StataSession, pieces: &[Piece], out: &mut String) -> Opti
     Some(())
 }
 
-/// What a pass puts into an expression, and where: the numbers of the operands on the way down.
+/// Whether a macro of `pieces` holds a brace, which can open a block in a line of a stream.
+pub(super) fn holds_brace(session: &StataSession, pieces: &[Piece]) -> bool {
+    pieces.iter().any(|piece| match piece {
+        Piece::Text(_) => false,
+        Piece::Macro(reference) => reference.has(session, *b"{"),
+    })
+}
+
+/// Text with macros in it.
+#[derive(Debug)]
+pub(crate) struct Filled(Vec<Piece>);
+
+impl Filled {
+    /// `text`, if it has macros and they are plain references.
+    pub(crate) fn new(text: &str) -> Option<Self> {
+        let pieces = pieces(text)?;
+        let has_macro = pieces.iter().any(|piece| !matches!(piece, Piece::Text(_)));
+        has_macro.then_some(Self(pieces))
+    }
+
+    /// The text with the contents of its macros, unless one of them needs more than to be copied.
+    pub(crate) fn text(&self, session: &StataSession) -> Option<String> {
+        let mut text = String::new();
+        fill_text(session, &self.0, &mut text)?;
+        Some(text)
+    }
+}
+
+/// What a pass puts into an expression, and where: the number of the expression, and those of the
+/// operands on the way down.
 #[derive(Debug)]
 struct Slot {
+    exp: usize,
     path: Vec<usize>,
     value: SlotValue,
 }
@@ -90,21 +224,47 @@ struct Slot {
 enum SlotValue {
     /// The number in this macro, which may have a sign if `signed`, or the name if `named`.
     Operand {
-        name: String,
+        reference: Reference,
         signed: bool,
         named: bool,
     },
-    /// The text of a string literal.
-    Text(Vec<Piece>),
+    /// The text of a string literal, which may be in `compound` quotes.
+    Text { pieces: Vec<Piece>, compound: bool },
 }
 
-/// An expression with macros in it.
+/// Whether `text`, which the macros of a string literal have made, is all of that literal, and
+/// nothing in it is looked for in a whole line: a matrix, a date or a block.
+fn is_literal(text: &str, compound: bool) -> bool {
+    is_inside(text, compound) && !contains_any(text, *b"[({")
+}
+
+/// Whether `text` stays between the quotes of a string literal.
+fn is_inside(text: &str, compound: bool) -> bool {
+    if compound {
+        // One quote behind the backtick, or before the apostrophe, belongs to the pair around it.
+        !text.starts_with('\'') && !closes_compound_quote(text)
+    } else {
+        !contains_any(text, *b"\"")
+    }
+}
+
+/// [`is_literal`] in a command, where braces are looked for before: parentheses are only those of a
+/// matrix, as dates in quotes are left alone.
+fn is_literal_of_command(text: &str, compound: bool) -> bool {
+    is_inside(text, compound) && !contains_any(text, *b"[`") && !contains_matrix_scalar_func(text)
+}
+
+/// The expressions of a command with macros in them.
 #[derive(Debug)]
-struct Template {
-    exp: Expr,
+pub(super) struct Template {
+    exps: Vec<Expr>,
     slots: Vec<Slot>,
-    /// It has a function, which may be a running sum.
+    /// What the text of a string literal has to be.
+    is_literal: fn(&str, bool) -> bool,
+    /// They have a function, which may be a running sum.
     has_call: bool,
+    /// The only one compares the text of one macro with `""`, and holds if that is empty, or if it is not.
+    holds_if_empty: Option<bool>,
 }
 
 /// The operands of `exp`.
@@ -175,30 +335,40 @@ struct Probe {
     slots: Vec<(usize, SlotValue)>,
 }
 
+/// A string literal up to where it was read.
+struct Literal {
+    pieces: Vec<Piece>,
+    compound: bool,
+}
+
 impl Probe {
-    fn of(pieces: &[Piece]) -> Option<Self> {
+    /// `None` where the contents of a macro may join the text beside it. If `are_items`, a blank
+    /// ends an expression.
+    fn of(pieces: &[Piece], are_items: bool) -> Option<Self> {
         let mut probe = Self {
             parts: Vec::new(),
             slots: Vec::new(),
         };
-        // The pieces of the string literal that is open.
-        let mut literal: Option<Vec<Piece>> = None;
+        // The string literal that is open.
+        let mut literal: Option<Literal> = None;
         for (i, piece) in pieces.iter().enumerate() {
             match (piece, &mut literal) {
-                (Piece::Macro(_), Some(literal)) => literal.push(piece.clone()),
-                (Piece::Macro(name), None) => {
-                    let before = i.checked_sub(1).map(|i| &pieces[i]);
-                    if !(stands_alone(before, true) && stands_alone(pieces.get(i + 1), false)) {
+                (Piece::Macro(_), Some(literal)) => literal.pieces.push(piece.clone()),
+                (Piece::Macro(reference), None) => {
+                    let (before, after) = (i.checked_sub(1).map(|i| &pieces[i]), pieces.get(i + 1));
+                    let is_item =
+                        are_items && ends_in_blank(before, true) && ends_in_blank(after, false);
+                    if !(is_item || stands_alone(before, true) && stands_alone(after, false)) {
                         return None;
                     }
                     let operand = SlotValue::Operand {
-                        name: name.clone(),
+                        reference: reference.clone(),
                         signed: false,
                         named: false,
                     };
                     probe.push_slot(stand_in(probe.slots.len()).to_string(), operand);
                 }
-                (Piece::Text(text), _) => probe.push_text(text, &mut literal),
+                (Piece::Text(text), _) => probe.push_text(text, &mut literal)?,
             }
         }
         literal.is_none().then_some(probe)
@@ -209,40 +379,61 @@ impl Probe {
         self.parts.push(stand_in);
     }
 
-    /// Add `text`, whose quotes open and close `literal`.
-    fn push_text(&mut self, text: &str, literal: &mut Option<Vec<Piece>>) {
-        for (i, text) in text.split('"').enumerate() {
-            if i > 0 {
-                match literal.take() {
-                    None => *literal = Some(Vec::new()),
-                    Some(pieces) => self.push_literal(pieces),
-                }
-                self.parts.push("\"".to_string());
-            }
+    /// Add `text`, whose quotes open and close `literal`. `None` with one pair of compound quotes
+    /// inside another.
+    fn push_text(&mut self, mut text: &str, literal: &mut Option<Literal>) -> Option<()> {
+        loop {
+            let quote = match literal {
+                None => text.find('"').map(|at| match text[..at].ends_with('`') {
+                    true => (at - 1, "`\""),
+                    false => (at, "\""),
+                }),
+                Some(Literal {
+                    compound: false, ..
+                }) => text.find('"').map(|at| (at, "\"")),
+                Some(_) => text.find("\"'").map(|at| (at, "\"'")),
+            };
+            let (inside, rest) = text.split_at(quote.map_or(text.len(), |(at, _)| at));
             match literal {
-                None => self.parts.push(text.to_string()),
-                Some(_) if text.is_empty() => {}
-                Some(literal) => literal.push(Piece::Text(text.to_string())),
+                None => self.parts.push(inside.to_string()),
+                Some(Literal { compound: true, .. }) if inside.contains('`') => return None,
+                Some(_) if inside.is_empty() => {}
+                Some(literal) => literal.pieces.push(Piece::Text(inside.to_string())),
             }
+            let Some((_, quote)) = quote else {
+                return Some(());
+            };
+            match literal.take() {
+                None => {
+                    *literal = Some(Literal {
+                        pieces: Vec::new(),
+                        compound: quote.len() == 2,
+                    });
+                }
+                Some(literal) => self.push_literal(literal),
+            }
+            self.parts.push(quote.to_string());
+            text = &rest[quote.len()..];
         }
     }
 
     /// Add what stands between the quotes of a string literal.
-    fn push_literal(&mut self, pieces: Vec<Piece>) {
+    fn push_literal(&mut self, Literal { pieces, compound }: Literal) {
         match pieces.as_slice() {
             [] => {}
             [Piece::Text(text)] => self.parts.push(text.clone()),
-            _ => self.push_slot(text_stand_in(self.slots.len()), SlotValue::Text(pieces)),
+            _ => {
+                let stand_in = text_stand_in(self.slots.len());
+                self.push_slot(stand_in, SlotValue::Text { pieces, compound });
+            }
         }
     }
 
-    /// Whether `sample` in slot `i` parses to `exp` with `value` at `path`.
-    fn reads(&self, i: usize, sample: &str, exp: &Expr, path: &[usize], value: Expr) -> bool {
+    /// The text with `sample` in slot `i`.
+    fn with_sample(&self, i: usize, sample: &str) -> String {
         let mut parts: Vec<&str> = self.parts.iter().map(String::as_str).collect();
         parts[self.slots[i].0] = sample;
-        let mut wanted = exp.clone();
-        *operand(&mut wanted, path) = value;
-        parse_expr(&parts.concat()).is_ok_and(|exp| exp == wanted)
+        parts.concat()
     }
 }
 
@@ -257,37 +448,71 @@ fn text_stand_in(i: usize) -> String {
 }
 
 impl Template {
-    /// Read `text`, the expression as typed, if `accepts` takes it with its stand-ins.
+    /// Read `text`, an expression as typed whose value is computed before the prefixes of its line,
+    /// if `accepts` takes it with its stand-ins.
     fn read(text: &str, accepts: impl Fn(&str) -> bool) -> Option<Self> {
-        let probe = Probe::of(&pieces(text)?)?;
+        let probe = Probe::of(&pieces(text)?, false)?;
+        if !accepts(&probe.parts.concat()) {
+            return None;
+        }
+        let split = |text: &str| Some((vec![parse_expr(text).ok()?], ()));
+        let (mut template, ()) = Self::of_probe(&probe, false, split)?;
+        template.is_literal = is_literal;
+        (!template.depends_on_prefix()).then_some(template)
+    }
+
+    /// Read the expressions that `split` finds in `text`, the rest of a command as typed, together
+    /// with whatever else it finds. If they `are_items` of `display`, blanks are between them, and
+    /// no macro may hold a name: some are no expression there (`_n`, `as`).
+    pub(super) fn read_all<T: PartialEq>(
+        text: &str,
+        are_items: bool,
+        split: impl Fn(&str) -> Option<(Vec<Expr>, T)>,
+    ) -> Option<(Self, T)> {
+        Self::of_probe(&Probe::of(&pieces(text)?, are_items)?, are_items, split)
+    }
+
+    fn of_probe<T: PartialEq>(
+        probe: &Probe,
+        are_items: bool,
+        split: impl Fn(&str) -> Option<(Vec<Expr>, T)>,
+    ) -> Option<(Self, T)> {
         let text = probe.parts.concat();
         // The coefficients and matrices in a line are replaced before the command runs.
         let has_reference = ["_b[", "_se[", "_coef[", ")["]
             .iter()
             .any(|reference| text.contains(reference));
-        if has_reference || contains_matrix_scalar_func(&text) || !accepts(&text) {
+        if has_reference || contains_matrix_scalar_func(&text) {
             return None;
         }
-        let mut exp = parse_expr(&text).ok()?;
-        if any_operand(&mut exp, |exp| {
-            matches!(exp, Expr::Coef(_)) || depends_on_prefix(exp)
-        }) {
+        let (mut exps, others) = split(&text)?;
+        let is_coefficient = |exp: &Expr| matches!(exp, Expr::Coef(_));
+        if exps.iter_mut().any(|exp| any_operand(exp, is_coefficient)) {
             return None;
         }
         let mut slots = Vec::new();
         for (i, (_, value)) in probe.slots.iter().enumerate() {
             let wanted = match value {
                 SlotValue::Operand { .. } => number(f64::from(stand_in(i))),
-                SlotValue::Text(_) => Expr::Str(text_stand_in(i)),
+                SlotValue::Text { .. } => Expr::Str(text_stand_in(i)),
             };
             let mut found = Vec::new();
-            find_operands(&mut exp, &wanted, &mut Vec::new(), &mut found);
-            let [path] = <[Vec<usize>; 1]>::try_from(found).ok()?;
-            // Contents of every kind have to parse to the same expression around them: a function
+            for (at, exp) in exps.iter_mut().enumerate() {
+                let mut paths = Vec::new();
+                find_operands(exp, &wanted, &mut Vec::new(), &mut paths);
+                found.extend(paths.into_iter().map(|path| (at, path)));
+            }
+            let [(at, path)] = <[(usize, Vec<usize>); 1]>::try_from(found).ok()?;
+            // Contents of every kind have to parse to the same expressions around them: a function
             // may keep the text of its argument, and a sign binds less than a power (`-2^2`).
-            let reads = |sample: &str, value: Expr| probe.reads(i, sample, &exp, &path, value);
+            let reads = |sample: &str, value: Expr| {
+                let mut wanted = exps.clone();
+                *operand(&mut wanted[at], &path) = value;
+                split(&probe.with_sample(i, sample))
+                    .is_some_and(|(exps, rest)| exps == wanted && rest == others)
+            };
             let value = match value {
-                SlotValue::Operand { name, .. } => {
+                SlotValue::Operand { reference, .. } => {
                     let is_read = |sample: &&str| {
                         read_operand(sample, false, false).is_some_and(|value| reads(sample, value))
                     };
@@ -295,59 +520,152 @@ impl Template {
                         return None;
                     }
                     SlotValue::Operand {
-                        name: name.clone(),
+                        reference: reference.clone(),
                         signed: reads("-12", negative(number(12.0))),
-                        named: reads("zq_a", Expr::Ident("zq_a".to_string())),
+                        named: !are_items && reads("zq_a", Expr::Ident("zq_a".to_string())),
                     }
                 }
-                SlotValue::Text(pieces) => {
+                SlotValue::Text { pieces, compound } => {
                     let is_read = |sample: &&str| reads(sample, Expr::Str((*sample).to_string()));
-                    if !["", "a  b", " if = = , in 1"].iter().all(is_read) {
+                    let quoted = ["\"", "a \"b\" \"\""];
+                    let quoted = quoted.iter().filter(|_| *compound);
+                    let mut samples = ["", "a  b", " if = = , in 1", r"a\b\"].iter().chain(quoted);
+                    if !samples.all(is_read) {
                         return None;
                     }
-                    SlotValue::Text(pieces.clone())
+                    SlotValue::Text {
+                        pieces: pieces.clone(),
+                        compound: *compound,
+                    }
                 }
             };
-            slots.push(Slot { path, value });
+            slots.push(Slot {
+                exp: at,
+                path,
+                value,
+            });
         }
-        Some(Self {
-            has_call: any_operand(&mut exp, |exp| matches!(exp, Expr::Call { .. })),
-            exp,
+        let has_call = |exp| any_operand(exp, |exp| matches!(exp, Expr::Call { .. }));
+        let template = Self {
+            has_call: exps.iter_mut().any(has_call),
+            holds_if_empty: match exps.as_slice() {
+                [exp] => Self::holds_if_empty(exp, &slots),
+                _ => None,
+            },
+            exps,
             slots,
-        })
+            is_literal: is_literal_of_command,
+        };
+        Some((template, others))
     }
 
-    /// Whether the contents of every macro are text that needs no more expansion.
-    fn has_plain_macros(&self, session: &StataSession) -> bool {
+    /// Whether one of the expressions may be `c(noisily)`.
+    pub(super) fn depends_on_prefix(&mut self) -> bool {
+        let mut exps = self.exps.iter_mut();
+        exps.any(|exp| any_operand(exp, depends_on_prefix))
+    }
+
+    fn holds_if_empty(exp: &Expr, slots: &[Slot]) -> Option<bool> {
+        let (Expr::Binary { op, left, right }, [Slot { path, value, .. }]) = (exp, slots) else {
+            return None;
+        };
+        let other = match path.as_slice() {
+            [0] => right,
+            [1] => left,
+            _ => return None,
+        };
+        let is_macro = matches!(value, SlotValue::Text { pieces, .. }
+            if matches!(pieces.as_slice(), [Piece::Macro(_)]));
+        let is_empty = matches!(other.as_ref(), Expr::Str(text) if text.is_empty());
+        match op {
+            BinaryOp::Eq if is_macro && is_empty => Some(true),
+            BinaryOp::Ne if is_macro && is_empty => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The value of such a comparison, without a copy of the text: a loop over the words of a list
+    /// asks for it on every pass. `None` where the text has to be looked at.
+    fn compared_with_empty(&self, session: &StataSession) -> Option<StataScalar> {
+        let holds_if_empty = self.holds_if_empty?;
+        let SlotValue::Text { pieces, compound } = &self.slots.first()?.value else {
+            return None;
+        };
+        let [Piece::Macro(reference)] = pieces.as_slice() else {
+            return None;
+        };
+        let text = reference.value(session);
+        // Any other first character may stand for a byte that text cannot hold.
+        let is_empty = match text.as_bytes() {
+            [] => true,
+            [b' '..=b'~', ..] => false,
+            _ => return None,
+        };
+        let is_plain = reference.is_literal(session, *compound);
+        is_plain.then(|| StataScalar::Float(f64::from(u8::from(is_empty == holds_if_empty))))
+    }
+
+    /// Whether `is_it` takes every macro.
+    fn all_macros(&self, is_it: impl Fn(&Reference) -> bool) -> bool {
         self.slots.iter().all(|slot| match &slot.value {
-            SlotValue::Operand { name, .. } => is_plain_macro(session, name),
-            SlotValue::Text(pieces) => pieces.iter().all(|piece| match piece {
+            SlotValue::Operand { reference, .. } => is_it(reference),
+            SlotValue::Text { pieces, .. } => pieces.iter().all(|piece| match piece {
                 Piece::Text(_) => true,
-                Piece::Macro(name) => is_plain_macro(session, name),
+                Piece::Macro(reference) => is_it(reference),
             }),
         })
     }
 
-    /// The value of the expression now, or `None` where the general way has to find it.
-    fn value(&mut self, session: &StataSession) -> Option<Result<StataScalar, SessionError>> {
-        for Slot { path, value } in &mut self.slots {
-            let operand = operand(&mut self.exp, path);
+    /// Whether each macro is empty, an operand, or text that its string literal keeps inside: then
+    /// what stands around the expression in its line means what it does as typed.
+    fn fits(&self, session: &StataSession) -> bool {
+        self.slots.iter().all(|slot| match &slot.value {
+            SlotValue::Operand {
+                reference,
+                signed,
+                named,
+            } => {
+                let value = reference.value(session);
+                value.is_empty() || read_operand(value, *signed, *named).is_some()
+            }
+            SlotValue::Text { pieces, compound } => {
+                if let [Piece::Macro(reference)] = pieces.as_slice() {
+                    return reference.is_literal(session, *compound);
+                }
+                let mut text = String::new();
+                fill_text(session, pieces, &mut text).is_some() && is_literal(&text, *compound)
+            }
+        })
+    }
+
+    /// Give back the long texts that the macros held.
+    pub(super) fn forget(&mut self) {
+        for Slot { exp, path, .. } in &self.slots {
+            if let Expr::Str(text) = operand(&mut self.exps[*exp], path) {
+                forget_text(text);
+            }
+        }
+    }
+
+    /// Put the contents of the macros into the expressions, or return `None` where the general way
+    /// has to find them.
+    pub(super) fn fill(&mut self, session: &StataSession) -> Option<()> {
+        for Slot { exp, path, value } in &self.slots {
+            let operand = operand(&mut self.exps[*exp], path);
             match value {
                 SlotValue::Operand {
-                    name,
+                    reference,
                     signed,
                     named,
-                } => *operand = read_operand(session.local_macro(name)?, *signed, *named)?,
-                SlotValue::Text(pieces) => {
+                } => *operand = read_operand(reference.value(session), *signed, *named)?,
+                SlotValue::Text { pieces, compound } => {
                     let mut text = match std::mem::replace(operand, Expr::Str(String::new())) {
                         Expr::Str(text) => text,
                         _ => String::new(),
                     };
                     text.clear();
                     fill_text(session, pieces, &mut text)?;
-                    // A quote ends the literal, and what looks like a matrix, a date or a block is
-                    // looked for in it, too.
-                    if text.contains(['"', '[', '(', '{']) {
+                    if !(self.is_literal)(&text, *compound) {
                         return None;
                     }
                     *operand = Expr::Str(text);
@@ -357,25 +675,32 @@ impl Template {
         if self.has_call {
             crate::runtime::expr_ext::reset_running_sums();
         }
-        Some(eval_expr(&self.exp, session, None).map(stata_value_to_scalar))
+        Some(())
+    }
+
+    /// The expressions after [`Self::fill`].
+    pub(super) fn exps(&self) -> &[Expr] {
+        &self.exps
+    }
+
+    /// The value of the first expression now, or `None` where the general way has to find it.
+    fn value(&mut self, session: &StataSession) -> Option<Result<StataScalar, SessionError>> {
+        if let Some(value) = self.compared_with_empty(session) {
+            return Some(Ok(value));
+        }
+        self.fill(session)?;
+        Some(eval_expr(&self.exps[0], session, None).map(stata_value_to_scalar))
     }
 
     /// Whether the condition holds now, as a `made`.
     fn holds<T>(
         &mut self,
         session: &StataSession,
-        made: fn(bool) -> T,
+        made: impl FnOnce(bool) -> T,
     ) -> Option<Result<T, SessionError>> {
         let value = self.value(session)?;
         Some(value.and_then(|value| holds_as_condition(&value).map(made)))
     }
-}
-
-/// Whether the macro `name` holds text that needs no more expansion, and nothing that looks like a
-/// weight or an element.
-fn is_plain_macro(session: &StataSession, name: &str) -> bool {
-    let value = session.local_macro(name).unwrap_or_default();
-    is_direct_safe_value(value, 0) && !value.contains('[')
 }
 
 /// Whether a reference beside `piece` is an operand of its own: nothing but blanks between it and an
@@ -397,6 +722,16 @@ fn stands_alone(piece: Option<&Piece>, is_before: bool) -> bool {
         None => true,
         Some(b) if is_before => is_operator(b) || b"(![~".contains(&b),
         Some(b) => is_operator(b) || b")]!~".contains(&b),
+    }
+}
+
+/// Whether nothing, or a blank, is between a reference and `piece` beside it.
+fn ends_in_blank(piece: Option<&Piece>, is_before: bool) -> bool {
+    match piece {
+        None => true,
+        Some(Piece::Macro(_)) => false,
+        Some(Piece::Text(text)) if is_before => text.ends_with([' ', '\t']),
+        Some(Piece::Text(text)) => text.starts_with([' ', '\t']),
     }
 }
 
@@ -425,8 +760,9 @@ fn read_operand(text: &str, signed: bool, named: bool) -> Option<Expr> {
         [b'a'..=b'z' | b'A'..=b'Z' | b'_', ..] => {
             let is_name_byte = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
             let is_name = named && bytes.len() <= 32 && bytes.iter().all(is_name_byte);
-            // `scalar x = if` has a qualifier without an expression.
-            return (is_name && !has_qualifier(text)).then(|| Expr::Ident(text.to_string()));
+            // `scalar x = if` has a qualifier without an expression, and `assert` looks for `using`.
+            let is_name = is_name && !matches!(text, "if" | "in" | "using");
+            return is_name.then(|| Expr::Ident(text.to_string()));
         }
         _ => {}
     }
@@ -445,13 +781,18 @@ fn read_operand(text: &str, signed: bool, named: bool) -> Option<Expr> {
     is_number.then(|| text.parse().ok().map(number)).flatten()
 }
 
+/// Whether `rest`, which follows a word, begins with a macro: its contents may belong to the word.
+pub(super) fn is_glued_to_macro(rest: &str) -> bool {
+    rest.starts_with(['`', '$']) && !rest.starts_with("`\"")
+}
+
 /// The name of what a command writes: as typed, or with macros in it.
 #[derive(Debug)]
-struct Name(Vec<Piece>);
+pub(super) struct Name(Vec<Piece>);
 
 impl Name {
     /// Split the name off `text`, up to the first character that no name has.
-    fn split(text: &str) -> Option<(Self, &str)> {
+    pub(super) fn split(text: &str) -> Option<(Self, &str)> {
         let bytes = text.as_bytes();
         let mut end = 0;
         while end < bytes.len() {
@@ -468,12 +809,18 @@ impl Name {
     }
 
     /// Whether it can be a name that `is_name` takes.
-    fn may_be(&self, is_name: fn(&str) -> bool) -> bool {
+    pub(super) fn may_be(&self, is_name: fn(&str) -> bool) -> bool {
         match self.0.as_slice() {
             [] => false,
             [Piece::Text(name)] => is_name(name) && !ends_in_space(name),
             _ => true,
         }
+    }
+
+    /// Write the name to `out`, unless it needs more than to be copied.
+    pub(super) fn fill(&self, session: &StataSession, out: &mut String) -> Option<()> {
+        out.clear();
+        fill_text(session, &self.0, out)
     }
 
     /// Hand the name to `run`, if it is one that `is_name` takes.
@@ -516,6 +863,8 @@ enum LineKind {
     Step { name: String, by: f64 },
     /// `scalar name = exp`
     Scalar { name: Name, exp: Template },
+    /// `local name : display items`
+    Display { name: Name, items: Items },
 }
 
 impl LineKind {
@@ -549,8 +898,14 @@ impl LineKind {
             let exp = Template::read(exp, |_| true)?;
             return Some(Self::Value { name, exp });
         }
-        let is_text = tail.is_empty() || tail.starts_with([' ', '\t']);
-        if !is_text || tail.trim_start().starts_with(':') {
+        if let Some(function) = tail.trim_start().strip_prefix(':') {
+            let (word, items) = split_function_name(function);
+            let is_glued = is_glued_to_macro(&function.trim_start()[word.len()..]);
+            let is_display = word.len() >= 2 && "display".starts_with(word) && !is_glued;
+            let items = is_display.then(|| Items::read(items, DisplayTarget::Macro))??;
+            return Some(Self::Display { name, items });
+        }
+        if !(tail.is_empty() || tail.starts_with([' ', '\t'])) {
             return None;
         }
         let text = pieces(tail)?;
@@ -588,7 +943,7 @@ impl LineKind {
                     return None;
                 }
                 name.with(session, is_local_macro_name, |session, name| {
-                    if value.starts_with('"') {
+                    if value.starts_with(['"', '`']) {
                         let value = macro_literal_value(value);
                         return Some(value.map(|value| session.set_local_macro(name, value)));
                     }
@@ -603,6 +958,13 @@ impl LineKind {
                         let value = expression_text(session, &value);
                         session.put_local_macro(name, &value);
                     }))
+                })
+            }
+            Self::Display { name, items } => {
+                name.with(session, is_local_macro_name, |session, name| {
+                    items.fill(session)?;
+                    let shown = items.show(session);
+                    Some(shown.map(|shown| session.set_local_macro(name, shown.text)))
                 })
             }
             Self::Step { name, by } => Some(increment_local(session, name, *by)),
@@ -668,6 +1030,15 @@ impl LinePlan {
     pub(super) fn is_spent(&self) -> bool {
         self.misses >= MAX_MISSES
     }
+
+    /// Give back the long texts of a run.
+    pub(super) fn forget(&mut self) {
+        match &mut self.kind {
+            Some(LineKind::Value { exp, .. } | LineKind::Scalar { exp, .. }) => exp.forget(),
+            Some(LineKind::Display { items, .. }) => items.forget(),
+            _ => {}
+        }
+    }
 }
 
 /// Whether `word` starts a line that [`BranchPlan`] can run.
@@ -690,7 +1061,7 @@ pub(super) struct Branch {
     is_else: bool,
     condition: Option<Template>,
     /// The macros of the line.
-    macros: Vec<String>,
+    macros: Vec<Reference>,
     /// The line has a subscript, which may hold one of them.
     has_subscript: bool,
     /// The command as typed, and what is remembered of it.
@@ -729,6 +1100,27 @@ fn has_only_subscripts(text: &str) -> bool {
     true
 }
 
+/// `text` as typed with a number for each macro, byte for byte.
+fn with_numbers(text: &str) -> Option<String> {
+    let mut masked = String::with_capacity(text.len());
+    for piece in pieces(text)? {
+        match piece {
+            Piece::Text(text) => masked.push_str(&text),
+            Piece::Macro(reference) => masked.push_str(&"7".repeat(reference.typed_len())),
+        }
+    }
+    Some(masked)
+}
+
+/// [`split_condition`] of `text` as typed, whose macros are operands.
+fn split_typed_condition(text: &str) -> Option<(&str, &str)> {
+    let masked = with_numbers(text)?;
+    let (exp, command) = split_condition(&masked)?;
+    let place = |part: &str| part.as_ptr() as usize - masked.as_ptr() as usize;
+    let (exp_at, command_at) = (place(exp), place(command));
+    Some((&text[exp_at..exp_at + exp.len()], &text[command_at..]))
+}
+
 impl Branch {
     /// Read `body`, the line as typed without its prefixes.
     fn read(body: &str) -> Option<Self> {
@@ -748,27 +1140,19 @@ impl Branch {
         let (condition, command) = match condition {
             None => (None, line),
             Some(text) => {
-                // The same text with a number for each macro, byte for byte.
-                let mut masked = String::with_capacity(text.len());
-                for piece in pieces(text)? {
-                    match piece {
-                        Piece::Text(text) => masked.push_str(&text),
-                        Piece::Macro(name) => masked.push_str(&"7".repeat(name.len() + 2)),
-                    }
-                }
-                let (exp, command) = split_condition(&masked)?;
-                let place = |part: &str| part.as_ptr() as usize - masked.as_ptr() as usize;
-                let (exp_at, command_at) = (place(exp), place(command));
-                let exp = &text[exp_at..exp_at + exp.len()];
+                let (exp, command) = split_typed_condition(text)?;
                 let condition = Template::read(exp, |exp| split_condition(exp).is_none())?;
-                (Some(condition), &text[command_at..])
+                (Some(condition), command)
             }
         };
-        if !command.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        // Its word may be another `if`.
+        let (word, rest) = split_command_word(command);
+        let is_word = word.starts_with(|c: char| c.is_ascii_alphabetic());
+        if !is_word || word.contains(['`', '$']) || is_glued_to_macro(rest) {
             return None;
         }
         let macros = parts.into_iter().filter_map(|piece| match piece {
-            Piece::Macro(name) => Some(name),
+            Piece::Macro(reference) => Some(reference),
             Piece::Text(_) => None,
         });
         Some(Self {
@@ -782,12 +1166,17 @@ impl Branch {
     }
 
     /// What the line does now, or `None`, with nothing done, where the general way has to find out.
-    fn test(&mut self, session: &StataSession) -> Option<Result<Taken, SessionError>> {
+    /// If it `is_line` of a stream, a macro of it may hold the brace of a block.
+    fn test(
+        &mut self,
+        session: &StataSession,
+        is_line: bool,
+    ) -> Option<Result<Taken, SessionError>> {
         // The macros of a command that does not run are expanded, too.
-        let is_plain = |name: &String| {
-            let ends_subscript = |value: &str| value.contains([']', ',']);
-            is_plain_macro(session, name)
-                && !(self.has_subscript && session.local_macro(name).is_some_and(ends_subscript))
+        let is_plain = |reference: &Reference| {
+            reference.is_plain(session)
+                && !(self.has_subscript && reference.has(session, *b"],"))
+                && !(is_line && reference.has(session, *b"{"))
         };
         if !self.macros.iter().all(is_plain) {
             return None;
@@ -818,12 +1207,14 @@ impl BranchPlan {
         &mut self,
         session: &StataSession,
         line: &str,
+        is_line: bool,
     ) -> Option<Result<Taken, SessionError>> {
         if self.branch.is_none() && self.misses == RUNS_BEFORE {
             self.branch = Branch::read(peel_prefixes(line.trim()).1.trim());
             self.misses = if self.branch.is_some() { 0 } else { MAX_MISSES };
         }
-        let taken = self.branch.as_mut().and_then(|branch| branch.test(session));
+        let branch = self.branch.as_mut();
+        let taken = branch.and_then(|branch| branch.test(session, is_line));
         self.misses = match taken {
             Some(_) => 0,
             None => self.misses.saturating_add(1),
@@ -834,6 +1225,16 @@ impl BranchPlan {
     /// Whether the general way is to run the line from now on.
     pub(super) fn is_spent(&self) -> bool {
         self.misses >= MAX_MISSES
+    }
+
+    /// Drop what depends on the data and the settings of a run, and its long texts.
+    pub(super) fn forget(&mut self) {
+        if let Some(branch) = &mut self.branch {
+            branch.cache.forget();
+            if let Some(condition) = &mut branch.condition {
+                condition.forget();
+            }
+        }
     }
 }
 
@@ -848,7 +1249,12 @@ pub(crate) struct HeaderPlan {
 #[derive(Debug)]
 enum HeaderKind {
     Else,
-    If { exp: Template, is_else: bool },
+    If {
+        exp: Template,
+        is_else: bool,
+        /// How many bytes at the end of the header are prefixes: `if exp quietly {`.
+        behind: usize,
+    },
     While(Template),
 }
 
@@ -858,7 +1264,11 @@ pub(crate) enum Header {
     Else,
     /// `else if` behind a condition that held.
     Passed,
-    If(bool),
+    /// An `if`, and how many bytes at the end of the header are prefixes.
+    If {
+        holds: bool,
+        behind: usize,
+    },
     While(bool),
 }
 
@@ -881,10 +1291,21 @@ impl HeaderKind {
         }
         let is_condition = |exp: &str| split_condition(exp).is_none();
         match (is_else, word) {
-            (_, "if") => Some(Self::If {
-                exp: Template::read(exp, is_condition)?,
-                is_else,
-            }),
+            (_, "if") => {
+                // `if x [1] {` opens no block, but is an error, which a `capture` can take.
+                if !opens_if_block(&with_numbers(exp)?) {
+                    return None;
+                }
+                let prefixes = split_typed_condition(exp).filter(|(_, behind)| {
+                    !behind.contains(['`', '$']) && peel_prefixes(behind).1.trim().is_empty()
+                });
+                let (exp, behind) = prefixes.unwrap_or((exp, ""));
+                Some(Self::If {
+                    exp: Template::read(exp, is_condition)?,
+                    is_else,
+                    behind: behind.len(),
+                })
+            }
             (false, "while") => Some(Self::While(Template::read(exp, is_condition)?)),
             _ => None,
         }
@@ -892,12 +1313,31 @@ impl HeaderKind {
 }
 
 impl HeaderPlan {
+    /// [`Self::test`] for a line of a stream that ends in the brace behind `header`.
+    pub(crate) fn test_line(
+        &mut self,
+        header: &str,
+        session: &StataSession,
+    ) -> Option<Result<Header, SessionError>> {
+        self.test_header(header, false, true, session)
+    }
+
     /// Test `header`, or return `None`, with nothing done, where the general way has to do it. Only a
     /// `while` has a plan if `only_while`.
     pub(crate) fn test(
         &mut self,
         header: &str,
         only_while: bool,
+        session: &StataSession,
+    ) -> Option<Result<Header, SessionError>> {
+        self.test_header(header, only_while, false, session)
+    }
+
+    fn test_header(
+        &mut self,
+        header: &str,
+        only_while: bool,
+        is_line: bool,
         session: &StataSession,
     ) -> Option<Result<Header, SessionError>> {
         if self.misses >= MAX_MISSES {
@@ -911,11 +1351,24 @@ impl HeaderPlan {
         let tested = match &mut self.kind {
             None => None,
             Some(HeaderKind::Else) => Some(Ok(Header::Else)),
-            // The macros of a condition that is not read are expanded, too.
-            Some(HeaderKind::If { exp, is_else: true }) if session.else_skip() => {
-                exp.has_plain_macros(session).then_some(Ok(Header::Passed))
+            // The macros of a condition that is not read are expanded, too. In a line one of them can
+            // end a string literal, so that the brace stands inside the next one and opens nothing.
+            Some(HeaderKind::If {
+                exp, is_else: true, ..
+            }) if session.else_skip() => {
+                let passes = if is_line {
+                    exp.fits(session)
+                } else {
+                    exp.all_macros(|reference| reference.is_plain(session))
+                };
+                passes.then_some(Ok(Header::Passed))
             }
-            Some(HeaderKind::If { exp, .. }) => exp.holds(session, Header::If),
+            // Below version 8 no prefix may stand behind the condition.
+            Some(HeaderKind::If { behind: 1.., .. }) if session.version_num() < 8.0 => None,
+            Some(HeaderKind::If { exp, behind, .. }) => {
+                let behind = *behind;
+                exp.holds(session, |holds| Header::If { holds, behind })
+            }
             Some(HeaderKind::While(exp)) => exp.holds(session, Header::While),
         };
         self.misses = match tested {
@@ -923,6 +1376,13 @@ impl HeaderPlan {
             None => self.misses.saturating_add(1),
         };
         tested
+    }
+
+    /// Give back the long texts of a run.
+    pub(crate) fn forget(&mut self) {
+        if let Some(HeaderKind::If { exp, .. } | HeaderKind::While(exp)) = &mut self.kind {
+            exp.forget();
+        }
     }
 }
 
@@ -938,8 +1398,9 @@ mod tests {
         Piece::Text(text.to_string())
     }
 
-    fn macro_piece(name: &str) -> Piece {
-        Piece::Macro(name.to_string())
+    fn macro_piece(name: &str, form: Form) -> Piece {
+        let name = name.to_string();
+        Piece::Macro(Reference { name, form })
     }
 
     #[test]
@@ -948,13 +1409,44 @@ mod tests {
             pieces("a`x'b `y'"),
             Some(vec![
                 text("a"),
-                macro_piece("x"),
+                macro_piece("x", Form::Local),
                 text("b "),
-                macro_piece("y")
+                macro_piece("y", Form::Local)
             ])
         );
+        assert_eq!(
+            pieces("`\"$x_1'\"' ${y}z$é"),
+            Some(vec![
+                text("`\""),
+                macro_piece("x_1", Form::Global),
+                text("'\"' "),
+                macro_piece("y", Form::Braced),
+                text("z"),
+                macro_piece("é", Form::Global)
+            ])
+        );
+        assert_eq!(
+            pieces(r"`x' \\ \a"),
+            Some(vec![macro_piece("x", Form::Local), text(r" \\ \a")])
+        );
         assert_eq!(pieces(""), Some(Vec::new()));
-        for line in ["`x`i''", "`=1+1'", "`:word 1 of a'", "`x", "$x", r"\`x'"] {
+        for line in [
+            "`x`i''",
+            "`=1+1'",
+            "`:word 1 of a'",
+            "`x",
+            r"\`x'",
+            r"a\$x",
+            r"\\`x'",
+            "\\`\"a\"'",
+            "$1",
+            "$",
+            "$`x'",
+            "${x",
+            "${ x }",
+            "${x$y}",
+            "$S_DATE",
+        ] {
             assert_eq!(pieces(line), None, "{line}");
         }
     }
@@ -1016,7 +1508,11 @@ mod tests {
                     }
                     filled += 1;
                     let expanded = line.replace("`x'", x).replace("`y'", y);
-                    assert_eq!(parse_expr(&expanded).as_ref(), Ok(&plan.exp), "{expanded}");
+                    assert_eq!(
+                        parse_expr(&expanded).as_ref(),
+                        Ok(&plan.exps[0]),
+                        "{expanded}"
+                    );
                 }
             }
         }
@@ -1037,9 +1533,95 @@ mod tests {
             "1.`x'",
             "`x'.g",
             "\"`x'",
-            "`x' + $y",
+            "`x' + $1",
+            "$x`y'",
+            "`\"`x'",
+            "`\"a `\"`x'\"' b\"'",
         ] {
             assert!(Template::read(line, |_| true).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_comparison_with_nothing_is_what_the_expression_says() {
+        let mut session = session();
+        for line in [
+            "\"`x'\" != \"\"",
+            "\"`x'\" == \"\"",
+            "\"\" == \"`x'\"",
+            "`\"`x'\"' != \"\"",
+            "`\"\"' != `\"`x'\"'",
+        ] {
+            let mut plan = Template::read(line, |_| true).unwrap_or_else(|| panic!("{line}"));
+            assert!(plan.holds_if_empty.is_some(), "{line}");
+            for x in ["", " ", "a", "0", "a \"b\"", "\"", "'", "é", "\u{1}", "a\\"] {
+                session.set_local_macro("x", x);
+                let quick = plan.compared_with_empty(&session);
+                let holds = parse_expr(&line.replace("`x'", x))
+                    .map(|exp| eval_expr(&exp, &session, None).map(stata_value_to_scalar));
+                if let Some(quick) = quick {
+                    assert_eq!(holds, Ok(Ok(quick)), "{line} {x}");
+                } else {
+                    assert!(plan.value(&session).is_none_or(|value| Ok(value) == holds));
+                }
+            }
+        }
+        for line in [
+            "\"`x'\" == \"a\"",
+            "\"a`x'\" == \"\"",
+            "\"`x'\" < \"\"",
+            "!(\"`x'\" == \"\")",
+        ] {
+            let plan = Template::read(line, |_| true).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(plan.holds_if_empty, None, "{line}");
+        }
+    }
+
+    #[test]
+    fn text_of_a_local_loses_the_quotes_around_it() {
+        let mut session = session();
+        session.set_local_macro("x", "a \"b\"");
+        for (line, text) in [
+            ("local t `\"`x'\"'", "a \"b\""),
+            ("local t `\"`x' \"c\"\"' ", "a \"b\" \"c\""),
+            ("local t \"`x'\"", "a \"b\""),
+            ("local t c `\"`x'\"'", "c `\"a \"b\"\"'"),
+        ] {
+            let mut kind = LineKind::read(line).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(kind.run(&mut session), Some(Ok(())), "{line}");
+            assert_eq!(session.local_macro("t"), Some(text), "{line}");
+        }
+        let mut kind = LineKind::read("local t `\"`x'\"' c").unwrap();
+        assert!(kind.run(&mut session).is_some_and(|result| result.is_err()));
+    }
+
+    #[test]
+    fn an_if_that_opens_no_block_has_no_plan() {
+        for (header, opens) in [
+            ("if x[`a'] > 1", true),
+            ("if x[`a'] quietly", true),
+            ("else if (`a' == 1) | abs(`b') > x[1]", true),
+            ("if \"`a' [1]\" == \"\"", true),
+            ("if x [`a']", false),
+            ("if x [1] > `a'", false),
+            ("else if 1 + x [1]", false),
+            ("if abs (`a')", false),
+        ] {
+            assert_eq!(HeaderKind::read(header).is_some(), opens, "{header}");
+        }
+        let mut session = session();
+        for condition in ["x [1]", "x [`a']", "abs (`a')"] {
+            // The brace that is left over is an error behind the second loop.
+            let run = |session: &mut StataSession, passes: usize| {
+                session.run_script(&format!(
+                    "clear\nset obs 2\ngenerate x = 1\nlocal a 1\nglobal n 0\n\
+                    forvalues i = 1/{passes} {{\ncapture if {condition} {{\nglobal n = $n + 1\n}}\n}}\n"
+                ))
+            };
+            for passes in [1, 9] {
+                assert!(run(&mut session, passes).is_err(), "{condition} {passes}");
+                assert_eq!(session.global_macro("n"), Some(&*passes.to_string()));
+            }
         }
     }
 
@@ -1057,6 +1639,38 @@ mod tests {
         assert_eq!(value("a if x", " if x"), Some(StataScalar::Float(1.0)));
         for x in ["\"", "v[1]", "td(1jan2000)", "{"] {
             assert_eq!(value(x, ""), None, "{x}");
+        }
+    }
+
+    #[test]
+    fn text_in_compound_quotes_takes_quotes_but_none_that_ends_it() {
+        let mut session = session();
+        for (line, wrap) in [
+            ("`\"`x'\"' == `\"a$y\"'", ""),
+            ("`\"p`x'q\"' == `\"pa${y}q\"'", "pq"),
+        ] {
+            let mut plan = Template::read(line, |_| true).unwrap_or_else(|| panic!("{line}"));
+            let mut value = |x: &str, y: &str| {
+                session.set_local_macro("x", x);
+                session.set_global_macro("y", y);
+                let value = plan.value(&session)?.unwrap();
+                let expanded = line.replace("`x'", x).replace("$y", y).replace("${y}", y);
+                assert_eq!(
+                    parse_expr(&expanded).as_ref(),
+                    Ok(&plan.exps[0]),
+                    "{expanded}"
+                );
+                Some(value == StataScalar::Float(1.0))
+            };
+            assert_eq!(value("a b", " b"), Some(true));
+            assert_eq!(value("a \"b\" \"", " \"b\" \""), Some(true));
+            assert_eq!(value("", ""), Some(false));
+            assert_eq!(value("a'", "'"), Some(true));
+            for x in ["\"'", "a\"' b", "v[1]", "td(1jan2000)", "{", "`\"a\"'"] {
+                assert_eq!(value(x, ""), None, "{x}");
+            }
+            // An apostrophe right behind the quote that opens the literal.
+            assert_eq!(value("'a", "").is_none(), wrap.is_empty());
         }
     }
 
@@ -1117,7 +1731,7 @@ mod tests {
                 for y in ["2", "-7", "b"] {
                     session.set_local_macro("x", x);
                     session.set_local_macro("y", y);
-                    if branch.test(&session).is_none() {
+                    if branch.test(&session, false).is_none() {
                         continue;
                     }
                     tested += 1;
@@ -1126,7 +1740,7 @@ mod tests {
                     let behind = &expanded[expanded.find("if").unwrap() + 2..];
                     let (exp, command) = split_condition(behind.trim()).unwrap();
                     assert_eq!(command, expand(&branch.command), "{expanded}");
-                    let plan = &branch.condition.as_ref().unwrap().exp;
+                    let plan = &branch.condition.as_ref().unwrap().exps[0];
                     assert_eq!(parse_expr(exp).as_ref(), Ok(plan), "{expanded}");
                 }
             }
@@ -1140,12 +1754,12 @@ mod tests {
         let mut branch = Branch::read("if 1 display v[`x']").unwrap();
         for (x, is_plain) in [("2", true), ("1,2", false), ("1] + w[1", false), ("", true)] {
             session.set_local_macro("x", x);
-            assert_eq!(branch.test(&session).is_some(), is_plain, "{x}");
+            assert_eq!(branch.test(&session, false).is_some(), is_plain, "{x}");
         }
         // Without a subscript, a comma has no such meaning.
         let mut branch = Branch::read("if 1 display `x'").unwrap();
         session.set_local_macro("x", "1,2");
-        assert!(branch.test(&session).is_some());
+        assert!(branch.test(&session, false).is_some());
     }
 
     #[test]
@@ -1161,7 +1775,7 @@ mod tests {
             let mut branch = Branch::read(line).unwrap_or_else(|| panic!("{line}"));
             for (skip, wanted) in [(true, behind_true), (false, behind_false)] {
                 session.set_else_skip(skip);
-                let taken = branch.test(&session).unwrap().unwrap();
+                let taken = branch.test(&session, false).unwrap().unwrap();
                 assert_eq!(taken, wanted, "{line}");
             }
         }
@@ -1215,7 +1829,8 @@ mod tests {
             "if x[y[1]] display 2",
             "if x`x'[1] display 2",
             "if x > 1 count [fw = x]",
-            "if $x display 2",
+            "if $x$y display 2",
+            "if 1 $x 2",
             "if 1 `x' 2",
             "if 1 `x'display 2",
             "if `x' `y' display 2",
@@ -1244,7 +1859,7 @@ mod tests {
             ("v[2]", false),
         ] {
             session.set_local_macro("x", x);
-            assert_eq!(branch.test(&session).is_some(), is_plain, "{x}");
+            assert_eq!(branch.test(&session, false).is_some(), is_plain, "{x}");
         }
     }
 }

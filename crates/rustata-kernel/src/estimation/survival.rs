@@ -33,19 +33,37 @@
 //!   `breslow`; after `efron`, tied deaths taken in data order against the Efron-reduced risk
 //!   set).
 
-use std::collections::{BTreeMap, HashMap};
+mod curve;
+mod describe;
+mod numerals;
+mod ordered_sum;
+mod records;
+mod subjects;
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::Range;
+use std::sync::OnceLock;
+
+use self::curve::{EnteredWeights, KmPoint, critical_value};
+pub(super) use self::curve::{RiskSets, each_point};
+use self::describe::{Spread, describe, described_records};
+use self::numerals::push_number;
+pub(super) use self::records::{ByTime, Groups, Records, is_missing};
+use self::records::{TimedRecord, time_of};
+use self::subjects::{Moments, Rows, Subjects, TimeValues};
 use crate::commands::inspect::abbreviated_name;
 use crate::commands::result_tables::{self, SurvivorTest, survivor_test};
 use crate::commands::vars_egen::lookup_value_label;
 use crate::commands::{eval_row_mask, extract_if_in, is_valid_stata_varname, split_options};
-use crate::dataset::{ColumnData, StataNum, StataStorageType, StataValue, StataVariable};
+use crate::dataset::{
+    ColumnData, PackedByte, PackedCol, PackedInt, PackedLong, PackedNum, StataNum,
+    StataStorageType, StataValue, StataVariable,
+};
 use crate::estimation::cox_risk::{FAILING, RiskPlan, RiskRecords, RiskSum, Twofold, Twofolds};
-use crate::estimation::design_rows::NonzeroRows;
+use crate::estimation::design_rows::{DesignRows, NonzeroRows};
 use crate::estimation::estat::lost_sample;
 use crate::estimation::factor::{
-    FittedDesignSpec, UnseenLevelPolicy, expand_design_matrix, expand_plain_wildcards,
-    parse_factor_varlist,
+    FittedDesignSpec, expand_design_matrix, expand_plain_wildcards, parse_factor_varlist,
 };
 use crate::estimation::ml_common::{
     COLLINEAR_TOL, MlDerivs, MlFit, MlProblem, ModelDataSpec, Technique, VceSpec, abbrev,
@@ -58,11 +76,16 @@ use crate::estimation::predict::{
     add_prediction_variable, parse_predict_targets, predict_head_and_mask,
 };
 use crate::estimation::result::{EstimationResult, PredictionLink};
+use crate::estimation::row_blocks::{
+    Block, IndexSums, ROWS, in_row_order, multiply_all, no_derivs, sum_in_order,
+};
 use crate::estimation::sample::{
     WeightKind, extract_weight_clause, extract_weight_clause_with_default,
 };
 use crate::estimation::selection_multi::MlTolerances;
+use crate::estimation::streg_rows::{self, Logs};
 use crate::estimation::tiled_sums::{Change, FEW_COLUMNS, OuterSums};
+use crate::estimation::xb_rows::{Covariance, XbRows};
 use crate::runtime::ado_loader::{OptionToken, split_option_tokens};
 use crate::runtime::expr_ext::format_display_padded;
 use crate::session::{
@@ -571,47 +594,97 @@ fn parse_st_time_spec(
 }
 
 impl StTimeExpr {
-    fn value(&self, session: &StataSession, row: usize) -> Result<Option<f64>, SessionError> {
-        match self {
-            Self::Missing => Ok(None),
-            Self::Num(v) => Ok(Some(*v)),
-            Self::Var(var) => Ok(num_at(session, var, row)),
-            Self::Values(values) => Ok(values[row]),
-            Self::Expr(ast) => match crate::runtime::expr::eval_expr(ast, session, Some(row))? {
-                StataValue::Numeric(StataNum::Finite(v)) if v.is_finite() => Ok(Some(v)),
-                StataValue::Numeric(_) => Ok(None),
-                _ => Err(SessionError::runtime(109, "type mismatch")),
-            },
-        }
+    /// The time in every one of the `wanted` rows, or `None` if it has to be computed row by row.
+    fn values(&self, session: &StataSession, wanted: &[bool]) -> Option<TimeValues> {
+        Some(match self {
+            Self::Missing => TimeValues::Same(None),
+            Self::Num(v) => TimeValues::Same(Some(*v)),
+            Self::Var(name) => TimeValues::Each(column(session, name).values_or_nan(wanted)),
+            Self::Values(values) => {
+                let or_nan = |value: &Option<f64>| value.unwrap_or(f64::NAN);
+                TimeValues::Each(values.iter().map(or_nan).collect())
+            }
+            Self::Expr(expr) => {
+                let values = crate::runtime::expr::eval_numeric_bound(expr, session)?;
+                let or_nan = |value: StataNum| value.finite().unwrap_or(f64::NAN);
+                TimeValues::Each(values.into_iter().map(or_nan).collect())
+            }
+        })
     }
 }
 
-impl StTimeSpec {
-    fn eval_row(
-        &self,
-        session: &StataSession,
-        row: usize,
-    ) -> Result<(bool, Option<f64>), SessionError> {
-        match self {
-            Self::Min | Self::Failure => Ok((false, None)),
-            Self::EventOrTime { event, time_expr } => {
-                let hit = match event {
-                    Some((var, nums, _)) => session
-                        .dataset()
-                        .variable(var)
-                        .and_then(|v| v.data().get_num(row))
-                        .is_some_and(|cell| nums.contains(&cell)),
-                    None => false,
-                };
-                let tm = match time_expr {
-                    Some((expr, _)) => expr.value(session, row)?,
-                    None => None,
-                };
-                Ok((hit, tm))
+/// The data of a variable that the options of the command have found.
+fn column<'a>(session: &'a StataSession, name: &str) -> &'a ColumnData {
+    let var = session.dataset().variable(name);
+    var.expect("a variable that was found").data()
+}
+
+/// The `wanted` rows in which `name` has one of the `values`, which may be missing ones.
+fn rows_with(
+    session: &StataSession,
+    name: &str,
+    values: &[StataNum],
+    wanted: &[bool],
+) -> Vec<bool> {
+    let cells = column(session, name);
+    let has = |row: usize| {
+        cells
+            .get_num(row)
+            .is_some_and(|cell| values.contains(&cell))
+    };
+    let rows = wanted.iter().enumerate();
+    rows.map(|(row, &on)| on && has(row)).collect()
+}
+
+/// What `origin()`, `enter()` and `exit()` say about the `wanted` rows.
+fn moments(
+    session: &StataSession,
+    options: [Option<&StTimeSpec>; 3],
+    wanted: &[bool],
+) -> Result<[Option<Moments>; 3], SessionError> {
+    let mut by_row: Vec<(usize, &crate::runtime::expr::Expr)> = Vec::new();
+    let mut moments = [None, None, None];
+    for (place, option) in options.into_iter().enumerate() {
+        let Some(option) = option else {
+            continue;
+        };
+        let (event, time) = match option {
+            StTimeSpec::Min | StTimeSpec::Failure => (None, None),
+            StTimeSpec::EventOrTime { event, time_expr } => (event.as_ref(), time_expr.as_ref()),
+        };
+        let event = event.map(|(name, values, _)| rows_with(session, name, values, wanted));
+        let time = match time {
+            None => TimeValues::Same(None),
+            Some((time, _)) => time.values(session, wanted).unwrap_or_else(|| {
+                if let StTimeExpr::Expr(expr) = time {
+                    by_row.push((place, expr));
+                }
+                TimeValues::Each(vec![f64::NAN; wanted.len()])
+            }),
+        };
+        moments[place] = Some(Moments { event, time });
+    }
+    if by_row.is_empty() {
+        return Ok(moments);
+    }
+    // These may draw random numbers: all options of a row before the next row.
+    for row in (0..wanted.len()).filter(|&row| wanted[row]) {
+        for &(place, expr) in &by_row {
+            let value = match crate::runtime::expr::eval_expr(expr, session, Some(row))? {
+                StataValue::Numeric(value) => value,
+                _ => return Err(SessionError::runtime(109, "type mismatch")),
+            };
+            if let (StataNum::Finite(value), Some(moments)) = (value, &mut moments[place])
+                && let TimeValues::Each(times) = &mut moments.time
+            {
+                times[row] = value;
             }
         }
     }
+    Ok(moments)
+}
 
+impl StTimeSpec {
     /// Format `(full_char, exp_char, event_var_and_nl)` for `_dta[st_orig|st_enter|st_exit]`,
     /// `_dta[st_orexp|st_enexp|st_exexp]`, and `_dta[st_orvn/nl|st_envn/nl|st_exvn/nl]`.
     fn format_chars(&self) -> (Option<String>, Option<String>, Option<(String, String)>) {
@@ -725,65 +798,18 @@ fn combine_exit_time(ev: Option<f64>, tm: Option<f64>) -> Option<f64> {
     }
 }
 
-/// One usable `stset` record (in the `if` sample, with a non-missing time): its time, failure
-/// flag, and its `origin()` / `enter()` / `exit()` event matches and time values in time units.
-#[derive(Debug, Clone, Copy)]
-struct RawRecord {
-    /// Whether it has a weight and a start. The events and the times of the others count.
-    used: bool,
-    time: f64,
-    time0: Option<f64>,
-    d: f64,
-    origin_ev: bool,
-    origin_tm: Option<f64>,
-    enter_ev: bool,
-    enter_tm: Option<f64>,
-    exit_ev: bool,
-    exit_tm: Option<f64>,
-}
-
-impl RawRecord {
-    /// The record's analysis `(entry, end, failure)` and exit time, measured from the
-    /// `(origin, entry, exit)` time units `times` (the record's own, or its subject's under
-    /// `id()`). A missing origin (with `origin()`) or entry time (with `enter()`) excludes the
-    /// record (`None`), as does no weight or start; a missing exit time never censors.
-    fn resolve(
-        &self,
-        (origin, enter, exit): (Option<f64>, Option<f64>, Option<f64>),
-        has_origin: bool,
-        has_enter: bool,
-        scale: f64,
-    ) -> Option<((f64, f64, f64), Option<f64>)> {
-        let o = if has_origin { origin? } else { 0.0 };
-        self.used.then_some(())?;
-        let invalid_scale = scale == 0.0 || !scale.is_finite();
-        if invalid_scale && (has_enter || self.time0.is_some()) {
-            return None;
-        }
-        let mut t0 = (self.time0).map_or(0.0, |start| 0.0f64.max((start - o) / scale));
-        if has_enter {
-            t0 = t0.max((enter? - o) / scale);
-        }
-        let end = if invalid_scale {
-            f64::NAN
-        } else {
-            (self.time - o) / scale
-        };
-        let ex = if invalid_scale {
-            None
-        } else {
-            exit.map(|v| (v - o) / scale)
-        };
-        Some(((t0, end, self.d), ex))
-    }
-}
-
 fn num_at(session: &StataSession, var: &str, row: usize) -> Option<f64> {
-    match session
-        .dataset()
-        .variable(var)
-        .and_then(|v| v.data().get_num(row))
-    {
+    number_of(data_of(session, var), row)
+}
+
+/// The data of a variable, for [`number_of`] in a loop over rows.
+fn data_of<'a>(session: &'a StataSession, var: &str) -> Option<&'a ColumnData> {
+    session.dataset().variable(var).map(StataVariable::data)
+}
+
+/// A number, `None` where it is missing or there is no such variable.
+fn number_of(data: Option<&ColumnData>, row: usize) -> Option<f64> {
+    match data?.get_num(row) {
         Some(StataNum::Finite(v)) => Some(v),
         _ => None,
     }
@@ -845,8 +871,8 @@ pub(super) fn cell_key(session: &StataSession, var: &str, row: usize) -> Option<
 }
 
 /// Group index of every row in `rows` by the exact stored cell of `var` (string bytes or
-/// numeric bits, see [`cell_key`]), and the number of groups. Every row must have a key (missing
-/// ids / cluster values are already outside the estimation sample).
+/// numeric bits), and the number of groups. No row may miss it (missing ids / cluster values are
+/// already outside the estimation sample).
 fn exact_groups(
     session: &StataSession,
     var: &str,
@@ -858,87 +884,144 @@ fn exact_groups(
             format!("variable {var} not found"),
         ));
     }
-    let mut map: BTreeMap<CellKey, usize> = BTreeMap::new();
-    let mut ids = Vec::with_capacity(rows.len());
-    for &row in rows {
-        let key = cell_key(session, var, row)
-            .ok_or_else(|| SessionError::runtime(459, format!("{var} has missing values")))?;
-        let next = map.len();
-        ids.push(*map.entry(key).or_insert(next));
+    let cells = column(session, var);
+    if cells.has_any_missing() && rows.iter().any(|&row| is_missing(cells, row)) {
+        let message = format!("{var} has missing values");
+        return Err(SessionError::runtime(459, message));
     }
-    Ok((ids, map.len()))
+    let (groups, count) = crate::estimation::group_numbers::number_rows(cells, rows);
+    Ok((
+        groups.into_iter().map(|group| group as usize).collect(),
+        count,
+    ))
 }
 
 /// Smallest storage type that holds `values` exactly (integers: byte / int / long; else double).
-fn compact_type(values: &[Option<f64>]) -> StataStorageType {
-    let mut lo = 0.0f64;
-    let mut hi = 0.0f64;
-    for v in values.iter().flatten() {
-        if v.fract() != 0.0 {
+fn compact_type(values: impl Iterator<Item = f64>) -> StataStorageType {
+    let (mut low, mut high) = (0, 0);
+    for value in values {
+        // Whole numbers beyond 32 bits need a double, too.
+        let whole = value as i32;
+        if f64::from(whole) != value {
             return StataStorageType::Double;
         }
-        lo = lo.min(*v);
-        hi = hi.max(*v);
+        (low, high) = (whole.min(low), whole.max(high));
     }
-    if lo >= -127.0 && hi <= 100.0 {
+    if low >= -127 && high <= 100 {
         StataStorageType::Byte
-    } else if lo >= -32767.0 && hi <= 32740.0 {
+    } else if low >= -32_767 && high <= 32_740 {
         StataStorageType::Int
-    } else if lo >= -2_147_483_647.0 && hi <= 2_147_483_620.0 {
+    } else if low >= -2_147_483_647 && high <= 2_147_483_620 {
         StataStorageType::Long
     } else {
         StataStorageType::Double
     }
 }
 
-/// `stset, id()` sorts by subject and time, the rows out of the sample first, and then by whether
-/// the record is used.
-fn count_stset_sorts(
-    session: &StataSession,
-    sample: &[bool],
-    id: &str,
-    time: &str,
-    used: &[Option<f64>],
-) {
-    let data = session.dataset();
-    let keys = [id, time].map(|name| data.variable_index(name));
-    let keys: Vec<usize> = keys.into_iter().flatten().collect();
-    session.inner_sort_of_sample(sample, &keys);
-    let rows = data.group_all_rows_sorted_with_threads(&keys, session.processors());
-    let is_used = |row: &usize| used[*row] == Some(1.0);
-    let in_sample = rows.row_order().iter().filter(|&&row| sample[row]);
-    // The rows out of the sample, which are not used, come before these.
-    if !in_sample.is_sorted_by_key(is_used) {
-        session.skip_sort(data.n_obs());
+/// A column of the type that [`compact_type`] gives for `values`; not a number is missing.
+fn compact_column(storage: StataStorageType, values: &[f64]) -> ColumnData {
+    fn cells<P: PackedNum>(values: &[f64], cell: impl Fn(f64) -> P) -> PackedCol<P> {
+        let cell = |&value: &f64| {
+            if value.is_nan() {
+                P::MISSING_DOT
+            } else {
+                cell(value)
+            }
+        };
+        let has_missing = values.iter().any(|value| value.is_nan());
+        PackedCol::from_vec_with_hint(values.iter().map(cell).collect(), Some(has_missing))
+    }
+    match storage {
+        StataStorageType::Byte => {
+            ColumnData::Byte(cells(values, |value| PackedByte::finite(value as i8)))
+        }
+        StataStorageType::Int => {
+            ColumnData::Int(cells(values, |value| PackedInt::finite(value as i16)))
+        }
+        StataStorageType::Long => {
+            ColumnData::Long(cells(values, |value| PackedLong::finite(value as i32)))
+        }
+        _ => crate::estimation::rolling::f64_to_column(StataStorageType::Double, values),
     }
 }
 
-fn replace_variable(
+/// 1 and 0 for each flag, missing without one.
+fn flag_column(flags: impl Iterator<Item = Option<bool>>) -> ColumnData {
+    let cell = |flag: Option<bool>| match flag {
+        Some(flag) => PackedByte::finite(i8::from(flag)),
+        None => PackedByte::MISSING_DOT,
+    };
+    ColumnData::Byte(PackedCol::from(flags.map(cell).collect::<Vec<_>>()))
+}
+
+/// `stset, id()` sorts by subject and time (`keys`), the rows out of the sample first, and then by
+/// whether the record is used. `sorted` has the rows by these keys.
+fn count_stset_sorts(
+    session: &StataSession,
+    sample: &[bool],
+    keys: &[usize],
+    sorted: &[usize],
+    used: &[bool],
+) {
+    session.inner_sort_of_sample(sample, keys);
+    let in_sample = sorted.iter().filter(|&&row| sample[row]);
+    // The rows out of the sample, which are not used, come before these.
+    if !in_sample.is_sorted_by_key(|&row| used[row]) {
+        session.skip_sort(sorted.len());
+    }
+}
+
+/// Adds a variable of `stset`.
+fn add_st_variable(
     session: &mut StataSession,
     name: &str,
-    storage: StataStorageType,
-    values: &[Option<f64>],
+    column: ColumnData,
     label: &str,
 ) -> Result<(), SessionError> {
-    if session.dataset().variable(name).is_some() {
-        session.dataset_mut().remove_variable(name)?;
-    }
-    let n_obs = session.dataset().n_obs();
-    let mut col = ColumnData::empty_of_type(storage, n_obs);
-    for row in 0..n_obs {
-        let v = match values.get(row).copied().flatten() {
-            Some(v) if v.is_finite() => StataNum::from_f64(v),
-            _ => StataNum::Missing(StataMissing::Dot),
-        };
-        col.set_value(row, StataValue::Numeric(v))?;
-    }
-    let mut var = StataVariable::new(name, col);
+    let mut var = StataVariable::new(name, column);
     var.label = Some(label.to_string());
     // Black-box Stata 19.5: `_t` / `_t0` / `_origin` display as `%10.0g` whatever their storage type.
     if name == "_t" || name == "_t0" || name == "_origin" {
         var.display_format = "%10.0g".to_string();
     }
-    session.dataset_mut().add_variable(var)?;
+    session.dataset_mut().add_variable_unchecked_valid(var)
+}
+
+/// Checks the `weights` of `stset`, which are not a number where they are missing.
+fn check_weights(
+    kind: WeightKind,
+    weights: &[f64],
+    id: Option<&ColumnData>,
+    usable: &[bool],
+) -> Result<(), SessionError> {
+    for &weight in weights.iter().filter(|weight| !weight.is_nan()) {
+        if weight < 0.0 && kind != WeightKind::Importance {
+            return Err(SessionError::runtime(402, "negative weights encountered"));
+        }
+        if weight.fract() != 0.0 && kind == WeightKind::Frequency {
+            let message = "may not use noninteger frequency weights";
+            return Err(SessionError::runtime(401, message));
+        }
+    }
+    let Some(id) = id else {
+        return Ok(());
+    };
+    // Black-box Stata 19.5: one weight for each subject, over the rows of `if` that have a time. A
+    // missing weight counts as another one.
+    let rows: Vec<usize> = (0..usable.len()).filter(|&row| usable[row]).collect();
+    let (subjects, _) = crate::estimation::group_numbers::number_rows(id, &rows);
+    let mut of_subject = Vec::new();
+    for (&row, subject) in rows.iter().zip(subjects) {
+        let weight = weights[row];
+        if subject as usize == of_subject.len() {
+            of_subject.push(weight);
+        }
+        let first = of_subject[subject as usize];
+        if weight != first && !(weight.is_nan() && first.is_nan()) {
+            let message = "weights must be the same in all records of a subject";
+            return Err(SessionError::runtime(459, message));
+        }
+    }
     Ok(())
 }
 
@@ -1156,42 +1239,20 @@ pub fn exec_stset(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     }
     let mask = eval_row_mask(session, if_expr.as_deref(), None)?;
     let n_obs = session.dataset().n_obs();
-    let mut weight_info: Option<(WeightKind, String, Vec<Option<f64>>)> = None;
-    if let Some(w) = &weight
-        && let Some(name) = weight_variable(session, &w.expr)?
-    {
-        let vals: Vec<_> = (0..n_obs).map(|r| num_at(session, &name, r)).collect();
-        for val in vals
-            .iter()
-            .zip(&mask)
-            .filter_map(|(v, on)| v.filter(|_| *on))
-        {
-            if val < 0.0 && w.kind != WeightKind::Importance {
-                return Err(SessionError::runtime(402, "negative weights encountered"));
-            }
-            if val.fract() != 0.0 && w.kind == WeightKind::Frequency {
-                let message = "may not use noninteger frequency weights";
-                return Err(SessionError::runtime(401, message));
-            }
-        }
-        if let Some(idv) = &id {
-            // Black-box Stata 19.5: one weight for each subject, over the rows of `if` that have a
-            // time. A missing weight counts as another one.
-            let mut of_subject = BTreeMap::new();
-            for row in (0..n_obs).filter(|&r| mask[r] && num_at(session, &timevar, r).is_some()) {
-                if let Some(key) = cell_key(session, idv, row)
-                    && *of_subject.entry(key).or_insert(vals[row]) != vals[row]
-                {
-                    let message = "weights must be the same in all records of a subject";
-                    return Err(SessionError::runtime(459, message));
-                }
-            }
-        }
-        weight_info = Some((w.kind, name, vals));
+    let weight = match &weight {
+        Some(weight) => weight_variable(session, &weight.expr)?.map(|name| (weight.kind, name)),
+        None => None,
+    };
+    let id_column = id.as_ref().map(|id| column(session, id));
+    let time = column(session, &timevar).values_or_nan(&mask);
+    let usable = Rows::usable(&time, id_column);
+    let weights = weight
+        .as_ref()
+        .map(|(_, name)| column(session, name).values_or_nan(&mask));
+    if let (Some((kind, _)), Some(weights)) = (&weight, &weights) {
+        check_weights(*kind, weights, id_column, &usable)?;
     }
-    let sample: Vec<bool> = (0..n_obs)
-        .map(|row| mask[row] && num_at(session, &timevar, row).is_some())
-        .collect();
+    let sample: Vec<bool> = time.iter().map(|time| !time.is_nan()).collect();
     for spec in [&mut origin, &mut enter, &mut exit].into_iter().flatten() {
         if let StTimeSpec::EventOrTime { time_expr, .. } = spec
             && let Some((expr, _)) = time_expr
@@ -1202,353 +1263,103 @@ pub fn exec_stset(session: &mut StataSession, rest: &str) -> Result<(), SessionE
             *expr = StTimeExpr::Values(values);
         }
     }
-    let mut st = vec![Some(0.0); n_obs];
-    let mut dd: Vec<Option<f64>> = vec![None; n_obs];
-    let mut tt: Vec<Option<f64>> = vec![None; n_obs];
-    let mut tt0: Vec<Option<f64>> = vec![None; n_obs];
-    // Per-row `(entry, observed end, failure)` analysis times before multi-record linkage and
-    // before administrative `exit()` censoring, with each row's exit time.
-    let mut prelim: Vec<Option<(f64, f64, f64)>> = vec![None; n_obs];
-    let mut exit_at: Vec<Option<f64>> = vec![None; n_obs];
-    // Usable records (in the `if` sample with a non-missing time) with their raw time, failure
-    // flag and `origin()` / `enter()` / `exit()` values in time units (`None`: missing).
-    let mut raw: Vec<Option<RawRecord>> = vec![None; n_obs];
-    for row in 0..n_obs {
-        if !mask[row] {
-            continue;
+    let id_column = id.as_ref().map(|id| column(session, id));
+    let time0 = (time0_var.as_ref()).map(|name| column(session, name).values_or_nan(&usable));
+    let failed = match &failure {
+        None => vec![true; n_obs],
+        Some((name, Some(values), _)) => rows_with(session, name, values, &usable),
+        Some((name, None, _)) => {
+            let values = column(session, name).values_or_nan(&usable);
+            values.iter().map(|v| !v.is_nan() && *v != 0.0).collect()
         }
-        let Some(time) = num_at(session, &timevar, row) else {
-            continue;
-        };
-        let weighted =
-            (weight_info.as_ref()).is_none_or(|info| !matches!(info.2[row], None | Some(0.0)));
-        let row_time0 = (time0_var.as_ref()).and_then(|tv0| num_at(session, tv0, row));
-        if let Some(idv) = &id
-            && cell_key(session, idv, row).is_none()
-        {
-            continue;
-        }
-        let d = match &failure {
-            None => 1.0,
-            Some((var, list, _)) => match list {
-                Some(l) => f64::from(u8::from(
-                    session
-                        .dataset()
-                        .variable(var)
-                        .and_then(|v| v.data().get_num(row))
-                        .is_some_and(|c| l.contains(&c)),
-                )),
-                None => match num_at(session, var, row) {
-                    None => 0.0,
-                    Some(v) => f64::from(u8::from(v != 0.0)),
-                },
-            },
-        };
-        let (origin_ev, origin_tm) = match &origin {
-            Some(spec) => spec.eval_row(session, row)?,
-            None => (false, None),
-        };
-        let (enter_ev, enter_tm) = match &enter {
-            Some(spec) => spec.eval_row(session, row)?,
-            None => (false, None),
-        };
-        let (exit_ev, exit_tm) = match &exit {
-            Some(spec) => spec.eval_row(session, row)?,
-            None => (false, None),
-        };
-        raw[row] = Some(RawRecord {
-            used: weighted && (time0_var.is_none() || row_time0.is_some()),
-            time,
-            time0: row_time0,
-            d,
-            origin_ev,
-            origin_tm,
-            enter_ev,
-            enter_tm,
-            exit_ev,
-            exit_tm,
-        });
-    }
+    };
+    let options = [&origin, &enter, &exit].map(Option::as_ref);
+    let [origins, enters, exits] = moments(session, options, &usable)?;
     // Global `origin(min)` value over all usable records: `min(time0)` when `time0()` is given,
     // otherwise `min(time) - 1`.
-    let min_origin_val: Option<f64> = if matches!(origin, Some(StTimeSpec::Min)) {
-        if time0_var.is_some() {
-            raw.iter()
-                .flatten()
-                .filter_map(|r| r.time0)
-                .min_by(f64::total_cmp)
-        } else {
-            raw.iter()
-                .flatten()
-                .map(|r| r.time)
-                .min_by(f64::total_cmp)
-                .map(|m| m - 1.0)
-        }
-    } else {
-        None
-    };
-    // Analysis `(entry, end, failure)` and exit times of every usable record, measured from the
-    // record's own origin, entry and exit times, or (with `id()`) its subject's.
-    let has_origin = origin.is_some();
-    let has_enter = enter.is_some();
-    let mut resolved_origins: Vec<Option<f64>> = vec![None; n_obs];
-    if id.is_none() {
-        let global_orig_ev = raw
-            .iter()
-            .flatten()
-            .filter(|r| r.origin_ev)
-            .map(|r| r.time)
-            .min_by(f64::total_cmp);
-        let global_enter_ev = raw
-            .iter()
-            .flatten()
-            .filter(|r| r.enter_ev)
-            .map(|r| r.time)
-            .min_by(f64::total_cmp);
-        let global_exit_ev = raw
-            .iter()
-            .flatten()
-            .filter(|r| r.exit_ev)
-            .map(|r| r.time)
-            .min_by(f64::total_cmp);
-        for (row, rec) in raw.iter().enumerate() {
-            if let Some(rec) = rec {
-                let row_orig = if matches!(origin, Some(StTimeSpec::Min)) {
-                    min_origin_val
-                } else {
-                    combine_start_time(global_orig_ev, rec.origin_tm)
-                };
-                let row_enter = combine_start_time(global_enter_ev, rec.enter_tm);
-                let row_exit = combine_exit_time(global_exit_ev, rec.exit_tm);
-                resolved_origins[row] = row_orig;
-                if let Some((p, ex)) = rec.resolve(
-                    (row_orig, row_enter, row_exit),
-                    has_origin,
-                    has_enter,
-                    scale.0,
-                ) {
-                    prelim[row] = Some(p);
-                    exit_at[row] = ex;
-                }
-            }
-        }
-    }
-    if let Some(idv) = &id {
-        // Multi-record subjects: each record spans (previous record end, record end].
-        // Subjects are keyed by the exact stored id (string bytes or numeric bits); a missing
-        // numeric or empty string id excludes the record.
-        let mut by_id: BTreeMap<CellKey, Vec<usize>> = BTreeMap::new();
-        for (row, rec) in raw.iter().enumerate() {
-            if rec.is_some()
-                && let Some(key) = cell_key(session, idv, row)
-            {
-                by_id.entry(key).or_default().push(row);
-            }
-        }
-        let leaves_at_failure = exit.is_none() || matches!(exit, Some(StTimeSpec::Failure));
-        for rows in by_id.values() {
-            // Black-box Stata 19.5: for each subject, the event time is the earliest `time` among
-            // matching usable records and the `time exp` value is the earliest finite `exp` among
-            // usable records. When both are present, `origin()` and `enter()` take `max(ev, exp)`
-            // while `exit()` takes `min(ev, exp)`.
-            let earliest_ev = |f: fn(&RawRecord) -> bool| {
-                rows.iter()
-                    .filter_map(|&r| raw[r].as_ref().filter(|rec| f(rec)).map(|rec| rec.time))
-                    .min_by(f64::total_cmp)
-            };
-            let earliest_tm = |f: fn(&RawRecord) -> Option<f64>| {
-                rows.iter()
-                    .filter_map(|&r| raw[r].as_ref().and_then(f))
-                    .min_by(f64::total_cmp)
-            };
-            let subj_orig = if matches!(origin, Some(StTimeSpec::Min)) {
-                min_origin_val
-            } else {
-                combine_start_time(earliest_ev(|r| r.origin_ev), earliest_tm(|r| r.origin_tm))
-            };
-            let subj_enter =
-                combine_start_time(earliest_ev(|r| r.enter_ev), earliest_tm(|r| r.enter_tm));
-            let subj_exit = if time0_var.is_some() && leaves_at_failure {
-                earliest_ev(|r| r.d != 0.0)
-            } else {
-                combine_exit_time(earliest_ev(|r| r.exit_ev), earliest_tm(|r| r.exit_tm))
-            };
-            let subject = (subj_orig, subj_enter, subj_exit);
-            for &r in rows {
-                if let Some(rec) = &raw[r] {
-                    resolved_origins[r] = subject.0;
-                    if let Some((p, ex)) = rec.resolve(subject, has_origin, has_enter, scale.0) {
-                        prelim[r] = Some(p);
-                        exit_at[r] = ex;
-                    }
-                }
-            }
-            let mut rows: Vec<usize> = rows
+    let least_origin = matches!(origin, Some(StTimeSpec::Min)).then(|| {
+        let least = |times: &[f64]| {
+            let times = times
                 .iter()
-                .copied()
-                .filter(|&r| prelim[r].is_some())
-                .collect();
-            rows.sort_by(|&a, &b| {
-                let ta = prelim[a].map_or(0.0, |p| p.1);
-                let tb = prelim[b].map_or(0.0, |p| p.1);
-                ta.total_cmp(&tb)
-            });
-            if time0_var.is_some() {
-                // Black-box Stata 19.5: a record that starts before the end of the last one, used
-                // or not, is not used. Of records with the same end Stata takes any one first, here
-                // it is the first one of the data.
-                let mut last_end = f64::NEG_INFINITY;
-                for r in rows {
-                    let Some((start, end)) = raw[r].and_then(|rec| Some((rec.time0?, rec.time)))
-                    else {
-                        continue;
-                    };
-                    if start < last_end || start >= end {
-                        prelim[r] = None;
-                    }
-                    if start < end {
-                        last_end = end;
-                    }
-                }
-                continue;
-            }
-            // Black-box Stata 19.5: without `exit()` (or with `exit(failure)`), a subject leaves at
-            // its first failure, so later records are excluded (`_st = 0`); any `exit(time ...)` or
-            // `exit(var==numlist ...)` keeps it at risk after a failure. Linkage and ties use the
-            // OBSERVED end times before `exit()` censoring.
-            let mut prev_end: Option<f64> = None;
-            let mut failed = false;
-            let mut i = 0;
-            while i < rows.len() {
-                let t_end = prelim[rows[i]].map_or(0.0, |p| p.1);
-                let mut j = i + 1;
-                while j < rows.len() && prelim[rows[j]].map_or(0.0, |p| p.1) == t_end {
-                    j += 1;
-                }
-                let tied = &rows[i..j];
-                if failed {
-                    for &r in tied {
-                        prelim[r] = None;
-                    }
-                } else if tied.len() > 1 {
-                    failed = leaves_at_failure
-                        && tied.iter().any(|&r| prelim[r].is_some_and(|p| p.2 != 0.0));
-                    for &r in tied {
-                        prelim[r] = None;
-                    }
-                    prev_end = Some(t_end);
-                } else if let Some((t0, t, d)) = prelim[tied[0]] {
-                    let start = prev_end.map_or(t0, |p| p.max(t0));
-                    prelim[tied[0]] = Some((start, t, d));
-                    prev_end = Some(t);
-                    failed = leaves_at_failure && d != 0.0;
-                }
-                i = j;
-            }
+                .zip(&usable)
+                .filter(|(v, on)| **on && !v.is_nan());
+            times.map(|(v, _)| *v).min_by(f64::total_cmp)
+        };
+        match &time0 {
+            Some(time0) => least(time0),
+            None => least(&time).map(|least| least - 1.0),
         }
-    }
-    // Administrative censoring at `exit(time ...)`: a record ending after its (subject's) exit
-    // time ends there, censored (a missing exit time never censors).
-    for (slot, ex) in prelim.iter_mut().zip(&exit_at) {
-        if let (Some((_, t, d)), Some(ex)) = (slot.as_mut(), ex)
-            && *t > *ex
-        {
-            *t = *ex;
-            *d = 0.0;
+    });
+    let complete = (weights.is_some() || time0.is_some()).then(|| {
+        let known = |values: &Option<Vec<f64>>, row: usize| {
+            values.as_ref().is_none_or(|values| !values[row].is_nan())
+        };
+        let weighs = |row: usize| weights.as_ref().is_none_or(|weights| weights[row] != 0.0);
+        let rows = 0..n_obs;
+        rows.map(|row| known(&weights, row) && weighs(row) && known(&time0, row))
+            .collect()
+    });
+    let rows = Rows {
+        usable,
+        complete,
+        time,
+        time0,
+        failed,
+        origin: origins,
+        enter: enters,
+        exit: exits,
+        least_origin,
+        leaves_at_failure: exit.is_none() || matches!(exit, Some(StTimeSpec::Failure)),
+        scale: Some(scale.0).filter(|&scale| scale != 0.0 && scale.is_finite()),
+    };
+    let spells = match (&id, id_column) {
+        (Some(id), Some(id_column)) => {
+            let data = session.dataset();
+            let keys = [id, &timevar].map(|name| data.variable_index(name));
+            let keys: Vec<usize> = keys.into_iter().flatten().collect();
+            let sorted = data.group_all_rows_sorted_with_threads(&keys, session.processors());
+            let subjects = Subjects::new(sorted, id_column);
+            let spells = rows.spells(Some(&subjects));
+            let sorted = subjects.rows.row_order();
+            count_stset_sorts(session, &mask, &keys, sorted, &spells.used);
+            spells
         }
-    }
-    let invalid_scale = scale.0 == 0.0 || !scale.0.is_finite();
-    let mut summary: Vec<f64> = Vec::new();
-    for row in 0..n_obs {
-        if let Some((t0, t, d)) = prelim[row] {
-            if invalid_scale && t.is_nan() {
-                // Black-box Stata 19.5: `scale(0)` / `scale(.)` produces `_t = .` with `_st = 1`,
-                // `_t0 = 0`, `_d = d`, while `summarize _t if _st` skips missing `_t` (`r(N)=0`).
-                st[row] = Some(1.0);
-                dd[row] = Some(d);
-                tt[row] = None;
-                tt0[row] = Some(t0);
-            } else if t > t0 {
-                st[row] = Some(1.0);
-                dd[row] = Some(d);
-                tt[row] = Some(t);
-                tt0[row] = Some(t0);
-                summary.push(t);
-            }
-        }
-    }
-    if let Some(id) = &id {
-        count_stset_sorts(session, &mask, id, &timevar, &st);
-    }
+        _ => rows.spells(None),
+    };
+    let is_used = |row: &usize| spells.used[*row];
+    let used_rows = || (0..n_obs).filter(is_used);
     clear_st(session)?;
-    replace_variable(
-        session,
-        "_st",
-        StataStorageType::Byte,
-        &st,
-        "1 if record is to be used; 0 otherwise",
-    )?;
-    replace_variable(
-        session,
-        "_d",
-        StataStorageType::Byte,
-        &dd,
-        "1 if failure; 0 if censored",
-    )?;
+    let used = flag_column(spells.used.iter().map(|&used| Some(used)));
+    let label = "1 if record is to be used; 0 otherwise";
+    add_st_variable(session, "_st", used, label)?;
+    let rows = spells.used.iter().zip(&spells.failed);
+    let failed = flag_column(rows.map(|(&used, &failed)| used.then_some(failed)));
+    add_st_variable(session, "_d", failed, "1 if failure; 0 if censored")?;
     // Black-box Stata 19.5: when `origin()` is specified, if all usable (`_st == 1`) rows share a
     // single finite origin value `v0`, `_dta[st_o]` records `v0` and no `_origin` variable is
     // created; otherwise `_origin` is created between `_d` and `_t` and `_dta[st_o] = "_origin"`.
-    let const_origin: Option<f64> = if has_origin {
-        let mut first: Option<f64> = None;
-        let mut all_same = false;
-        for row in 0..n_obs {
-            if st[row] == Some(1.0) {
-                match resolved_origins[row] {
-                    Some(v) if v.is_finite() => match first {
-                        None => {
-                            first = Some(v);
-                            all_same = true;
-                        }
-                        Some(f) if f == v => {}
-                        _ => {
-                            all_same = false;
-                            break;
-                        }
-                    },
-                    _ => {
-                        all_same = false;
-                        break;
-                    }
-                }
-            }
+    let mut const_origin: Option<f64> = None;
+    if origin.is_some() {
+        let first = used_rows().next().and_then(|row| spells.origins[row]);
+        const_origin = first.filter(|first| {
+            first.is_finite() && used_rows().all(|row| spells.origins[row] == Some(*first))
+        });
+        if const_origin.is_none() {
+            let storage = compact_type(spells.origins.iter().flatten().copied());
+            let or_nan = |origin: &Option<f64>| origin.unwrap_or(f64::NAN);
+            let origins: Vec<f64> = spells.origins.iter().map(or_nan).collect();
+            let label = "Evaluated value of origin()";
+            let column = compact_column(storage, &origins);
+            add_st_variable(session, "_origin", column, label)?;
         }
-        if all_same { first } else { None }
-    } else {
-        None
-    };
-    if has_origin && const_origin.is_none() {
-        replace_variable(
-            session,
-            "_origin",
-            compact_type(&resolved_origins),
-            &resolved_origins,
-            "Evaluated value of origin()",
-        )?;
     }
-    replace_variable(
-        session,
-        "_t",
-        compact_type(&tt),
-        &tt,
-        "Analysis time when record ends",
-    )?;
-    replace_variable(
-        session,
-        "_t0",
-        compact_type(&tt0),
-        &tt0,
-        "Analysis time when record begins",
-    )?;
+    for (name, times, label) in [
+        ("_t", &spells.end, "Analysis time when record ends"),
+        ("_t0", &spells.start, "Analysis time when record begins"),
+    ] {
+        let storage = compact_type(times.iter().copied().filter(|time| !time.is_nan()));
+        add_st_variable(session, name, compact_column(storage, times), label)?;
+    }
     {
         let ds = session.dataset_mut();
         ds.set_characteristic("_dta", "_dta", "st");
@@ -1624,7 +1435,7 @@ pub fn exec_stset(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         if let Some(e) = &if_expr {
             ds.set_characteristic("_dta", "st_ifexp", e.trim().to_string());
         }
-        if let Some((wkind, wv_text, _)) = &weight_info {
+        if let Some((wkind, wv_text)) = &weight {
             let wt_name = wkind.stata_name();
             ds.set_characteristic("_dta", "st_wt", wt_name);
             ds.set_characteristic("_dta", "st_w", format!("[{wt_name}={wv_text}]"));
@@ -1632,6 +1443,8 @@ pub fn exec_stset(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         }
     }
     // r() of `summarize _t if _st`: Stata omits `r(mean)`/`r(min)`/`r(max)` when `N == 0`.
+    let ends = || used_rows().map(|row| spells.end[row]);
+    let summary: Vec<f64> = ends().filter(|end| !end.is_nan()).collect();
     let r = session.r_returns_mut();
     r.clear();
     let nn = summary.len() as f64;
@@ -1650,7 +1463,8 @@ pub fn exec_stset(session: &mut StataSession, rest: &str) -> Result<(), SessionE
             StataScalar::Float(summary.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
         );
     }
-    let n_fail: f64 = dd.iter().flatten().sum();
+    let failure = |row: usize| if spells.failed[row] { 1.0 } else { 0.0 };
+    let n_fail: f64 = used_rows().map(failure).sum();
     session.write_output_line(&format!(
         "{} obs; {} remaining, representing {} failures",
         n_obs,
@@ -1663,53 +1477,6 @@ pub fn exec_stset(session: &mut StataSession, rest: &str) -> Result<(), SessionE
 // ---------------------------------------------------------------------------------------------
 // stdescribe / stdes
 // ---------------------------------------------------------------------------------------------
-
-/// Weighted `(min, mean, median, max)` over `(value, weight)` pairs using Stata's exact
-/// `summarize [aw=w], detail` p50 formula (collapsing identical values for numerical stability).
-fn stdes_weighted_summary(items: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
-    if items.is_empty() {
-        return None;
-    }
-    let mut sorted = items.to_vec();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let min_v = sorted[0].0;
-    let max_v = sorted[sorted.len() - 1].0;
-    let mut collapsed: Vec<(f64, f64)> = Vec::with_capacity(sorted.len());
-    let mut total_w = 0.0;
-    let mut weighted_sum = 0.0;
-    for (x, w) in sorted {
-        total_w += w;
-        weighted_sum += x * w;
-        if let Some(last) = collapsed.last_mut()
-            && last.0 == x
-        {
-            last.1 += w;
-        } else {
-            collapsed.push((x, w));
-        }
-    }
-    if total_w <= 0.0 || !total_w.is_finite() {
-        return None;
-    }
-    let mean_v = weighted_sum / total_w;
-    let target = total_w * 0.5;
-    let mut cum = 0.0;
-    let mut med_v = max_v;
-    for (i, &(x, w)) in collapsed.iter().enumerate() {
-        let next = cum + w;
-        if next == target {
-            let following = collapsed.get(i + 1).map_or(x, |&(y, _)| y);
-            med_v = 0.5 * (x + following);
-            break;
-        }
-        if next > target {
-            med_v = x;
-            break;
-        }
-        cum = next;
-    }
-    Some((min_v, mean_v, med_v, max_v))
-}
 
 /// Execute `stdescribe` / `stdes [if] [in] [, weight noshow show]`.
 pub fn exec_stdes(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
@@ -1806,159 +1573,45 @@ pub fn exec_stdes(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         .map(str::to_string)
         .filter(|s| !s.is_empty());
 
-    let row_weights: Option<Vec<Option<f64>>> = if use_weight && st_wt.is_some() {
-        if let Some(wv) = &st_wv {
-            let trimmed = wv.trim();
-            let vals: Vec<Option<f64>> =
-                if let Ok(resolved) = require_numeric_var_strict(session, trimmed) {
-                    (0..n_obs).map(|r| num_at(session, &resolved, r)).collect()
-                } else {
-                    let ast = crate::runtime::expr::parse_expr(trimmed)?;
-                    let mut vlist = Vec::with_capacity(n_obs);
-                    for r in 0..n_obs {
-                        let v = match crate::runtime::expr::eval_expr(&ast, session, Some(r))? {
-                            StataValue::Numeric(StataNum::Finite(v)) if v.is_finite() => Some(v),
-                            _ => None,
-                        };
-                        vlist.push(v);
-                    }
-                    vlist
-                };
-            for (r, &active) in mask.iter().enumerate() {
-                if active
-                    && num_at(session, "_st", r) != Some(0.0)
-                    && let Some(wv) = vals[r]
-                    && wv < 0.0
-                {
-                    return Err(SessionError::runtime(402, "negative weights encountered"));
+    let row_weights: Option<Vec<f64>> = match &st_wv {
+        Some(text) if use_weight && st_wt.is_some() => {
+            let text = text.trim();
+            let weights = match require_numeric_var_strict(session, text) {
+                Ok(name) => column(session, &name).values_or_nan(&vec![true; n_obs]),
+                Err(_) => {
+                    let expr = crate::runtime::expr::parse_expr(text)?;
+                    let weight = |row| {
+                        let value = crate::runtime::expr::eval_expr(&expr, session, Some(row))?;
+                        Ok(match value {
+                            StataValue::Numeric(value) => value.finite().unwrap_or(f64::NAN),
+                            _ => f64::NAN,
+                        })
+                    };
+                    (0..n_obs)
+                        .map(weight)
+                        .collect::<Result<_, SessionError>>()?
                 }
+            };
+            let used = column(session, "_st").values_or_nan(&mask);
+            let is_negative = |row: usize| mask[row] && used[row] != 0.0 && weights[row] < 0.0;
+            if (0..n_obs).any(is_negative) {
+                return Err(SessionError::runtime(402, "negative weights encountered"));
             }
-            Some(vals)
-        } else {
-            None
+            Some(weights)
         }
-    } else {
-        None
+        _ => None,
     };
-
-    // Group selected `_st != 0` rows by subject (`st_id` if present, else one subject per row).
-    // Black-box Stata 19.5: `stdes` selects `_st != 0` (including missing `_st`) and counts
-    // `_d != 0` (including missing `_d`) as failures.
-    let mut subject_rows: Vec<Vec<(f64, f64, f64, f64)>> = Vec::new();
-    if let Some(idv) = &st_id {
-        let mut by_id: BTreeMap<CellKey, Vec<(f64, f64, f64, f64)>> = BTreeMap::new();
-        for (row, &active) in mask.iter().enumerate() {
-            if !active || num_at(session, "_st", row) == Some(0.0) {
-                continue;
-            }
-            let Some(t) = num_at(session, "_t", row) else {
-                continue;
-            };
-            let Some(t0) = num_at(session, "_t0", row) else {
-                continue;
-            };
-            let d = if num_at(session, "_d", row) == Some(0.0) {
-                0.0
-            } else {
-                1.0
-            };
-            let w = match &row_weights {
-                Some(ws) => match ws[row] {
-                    Some(v) if v > 0.0 => v,
-                    _ => continue,
-                },
-                None => 1.0,
-            };
-            if let Some(key) = cell_key(session, idv, row) {
-                by_id.entry(key).or_default().push((t, t0, d, w));
-            }
-        }
-        subject_rows.extend(by_id.into_values());
-    } else {
-        for (row, &active) in mask.iter().enumerate() {
-            if !active || num_at(session, "_st", row) == Some(0.0) {
-                continue;
-            }
-            let Some(t) = num_at(session, "_t", row) else {
-                continue;
-            };
-            let Some(t0) = num_at(session, "_t0", row) else {
-                continue;
-            };
-            let d = if num_at(session, "_d", row) == Some(0.0) {
-                0.0
-            } else {
-                1.0
-            };
-            let w = match &row_weights {
-                Some(ws) => match ws[row] {
-                    Some(v) if v > 0.0 => v,
-                    _ => continue,
-                },
-                None => 1.0,
-            };
-            subject_rows.push(vec![(t, t0, d, w)]);
-        }
-    }
-
-    let mut n_sub = 0.0;
-    let mut n_total = 0.0;
-    let mut n_gap = 0.0;
-    let mut gap_total = 0.0;
-    let mut tr_total = 0.0;
-    let mut n_fail = 0.0;
-    let mut n_recs: Vec<(f64, f64)> = Vec::with_capacity(subject_rows.len());
-    let mut t0s: Vec<(f64, f64)> = Vec::with_capacity(subject_rows.len());
-    let mut t1s: Vec<(f64, f64)> = Vec::with_capacity(subject_rows.len());
-    let mut gaps: Vec<(f64, f64)> = Vec::new();
-    let mut trs: Vec<(f64, f64)> = Vec::with_capacity(subject_rows.len());
-    let mut fails: Vec<(f64, f64)> = Vec::with_capacity(subject_rows.len());
-
-    for mut recs in subject_rows {
-        recs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-        let w_s = recs[0].3;
-        let nr = recs.len() as f64;
-        let t0_first = recs[0].1;
-        let t1_last = recs[recs.len() - 1].0;
-        let mut tr_s = 0.0;
-        let mut f_s = 0.0;
-        let mut has_gap = false;
-        for (idx, &(t, t0, d, _)) in recs.iter().enumerate() {
-            tr_s += t - t0;
-            if d != 0.0 {
-                f_s += 1.0;
-            }
-            if idx > 0 {
-                let g = t0 - recs[idx - 1].0;
-                if g != 0.0 {
-                    if g > 0.0 {
-                        has_gap = true;
-                    }
-                    gaps.push((g, w_s));
-                    gap_total += w_s * g;
-                }
-            }
-        }
-        n_sub += w_s;
-        n_total += w_s * nr;
-        if has_gap {
-            n_gap += w_s;
-        }
-        tr_total += w_s * tr_s;
-        n_fail += w_s * f_s;
-        n_recs.push((nr, w_s));
-        t0s.push((t0_first, w_s));
-        t1s.push((t1_last, w_s));
-        trs.push((tr_s, w_s));
-        fails.push((f_s, w_s));
-    }
-
-    let s_n = stdes_weighted_summary(&n_recs);
-    let s_t0 = stdes_weighted_summary(&t0s);
-    let s_t1 = stdes_weighted_summary(&t1s);
-    let s_gap = stdes_weighted_summary(&gaps);
-    let s_tr = stdes_weighted_summary(&trs);
-    let s_f = stdes_weighted_summary(&fails);
+    let id_column = st_id.as_ref().map(|id| column(session, id));
+    let weights = row_weights.as_deref();
+    let records = described_records(session.dataset(), &mask, id_column, weights);
+    let found = describe(&records, id_column);
+    let (n_sub, n_total, n_fail) = (found.subjects, found.records, found.failures);
+    let tr_total = found.at_risk;
+    let (s_n, s_tr, s_f) = (
+        found.record_spread,
+        found.at_risk_spread,
+        found.failure_spread,
+    );
 
     let set_opt = |r: &mut crate::session::ReturnStore, name: &str, val: Option<f64>| {
         let sc = match val {
@@ -1967,24 +1620,23 @@ pub fn exec_stdes(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         };
         r.set_scalar(name, sc);
     };
-    let set_quad =
-        |r: &mut crate::session::ReturnStore, prefix: &str, s: Option<(f64, f64, f64, f64)>| {
-            set_opt(r, &format!("{prefix}_min"), s.map(|x| x.0));
-            set_opt(r, &format!("{prefix}_mean"), s.map(|x| x.1));
-            set_opt(r, &format!("{prefix}_med"), s.map(|x| x.2));
-            set_opt(r, &format!("{prefix}_max"), s.map(|x| x.3));
-        };
+    let set_quad = |r: &mut crate::session::ReturnStore, prefix: &str, s: Option<Spread>| {
+        set_opt(r, &format!("{prefix}_min"), s.map(|x| x.0));
+        set_opt(r, &format!("{prefix}_mean"), s.map(|x| x.1));
+        set_opt(r, &format!("{prefix}_med"), s.map(|x| x.2));
+        set_opt(r, &format!("{prefix}_max"), s.map(|x| x.3));
+    };
 
     let r = session.r_returns_mut();
     r.clear();
     r.set_scalar("N_sub", StataScalar::Float(n_sub));
     r.set_scalar("N_total", StataScalar::Float(n_total));
     set_quad(r, "N", s_n);
-    set_quad(r, "t0", s_t0);
-    set_quad(r, "t1", s_t1);
-    r.set_scalar("N_gap", StataScalar::Float(n_gap));
-    r.set_scalar("gap", StataScalar::Float(gap_total));
-    set_quad(r, "gap", s_gap);
+    set_quad(r, "t0", found.start_spread);
+    set_quad(r, "t1", found.end_spread);
+    r.set_scalar("N_gap", StataScalar::Float(found.with_gap));
+    r.set_scalar("gap", StataScalar::Float(found.gap));
+    set_quad(r, "gap", found.gap_spread);
     r.set_scalar("tr", StataScalar::Float(tr_total));
     set_quad(r, "tr", s_tr);
     r.set_scalar("N_fail", StataScalar::Float(n_fail));
@@ -3730,6 +3382,7 @@ fn compute_stcox_schoenfeld(
         strata: Vec<Option<CellKey>>,
     }
 
+    let mut design_rows = est.design.rows(ds);
     let mut recs: Vec<SchRecord> = Vec::new();
     let mut n_unw_fail: usize = 0;
     for (row, &in_s) in esample_mask.iter().enumerate().take(n_obs) {
@@ -3740,9 +3393,10 @@ fn compute_stcox_schoenfeld(
             continue;
         };
         let t0 = num_at(session, "_t0", row).unwrap_or(0.0);
-        let Some(mut xrow) = est.design.evaluate_row(ds, row, UnseenLevelPolicy::Zero)? else {
+        let Some(xrow) = design_rows.get(row)? else {
             continue;
         };
+        let mut xrow = xrow.to_vec();
         for (c, xj) in est.design.columns.iter().zip(xrow.iter_mut()) {
             if c.is_omitted {
                 *xj = 0.0;
@@ -5133,28 +4787,19 @@ fn compute_stcox_baseline(
     } else {
         None
     };
-    let mut recs: Vec<CoxRecord> = Vec::new();
+    let mut recs: Vec<CoxRecord> = Vec::with_capacity(rows.len());
+    let times = ["_t", "_t0", "_d"].map(|name| data_of(session, name));
+    let offset = offset_var.as_ref().map(|name| data_of(session, name));
+    let mut xb = XbRows::of_model(est, session.dataset());
     for &row in &rows {
-        let (Some(t), Some(t0), Some(dv)) = (
-            num_at(session, "_t", row),
-            num_at(session, "_t0", row),
-            num_at(session, "_d", row),
-        ) else {
+        let [Some(t), Some(t0), Some(dv)] = times.map(|data| number_of(data, row)) else {
             continue;
         };
-        let Some(xrow) =
-            est.design
-                .evaluate_row(session.dataset(), row, UnseenLevelPolicy::Zero)?
-        else {
+        let Some(xb) = xb.get(row)? else {
             continue;
         };
-        let off = if let Some(ref ov) = offset_var {
-            let Some(v) = num_at(session, ov, row) else {
-                continue;
-            };
-            v
-        } else {
-            0.0
+        let Some(off) = offset.map_or(Some(0.0), |data| number_of(data, row)) else {
+            continue;
         };
         let w = if let Some(ref ast) = weight_ast {
             match crate::runtime::expr::eval_expr(ast, session, Some(row))? {
@@ -5164,7 +4809,7 @@ fn compute_stcox_baseline(
         } else {
             1.0
         };
-        let exp_xb = (xrow.iter().zip(&est.b).map(|(a, c)| a * c).sum::<f64>() + off).exp();
+        let exp_xb = (xb + off).exp();
         let strata_key: Vec<Option<CellKey>> = match &strata {
             Some(s) => s
                 .split_whitespace()
@@ -5601,43 +5246,39 @@ pub(crate) fn predict_stcox(
     let mut values: Vec<Option<f64>> = vec![None; n_obs];
     match stat {
         CoxStat::Hr | CoxStat::Xb | CoxStat::Stdp => {
-            let mut x_full = vec![0.0; k];
+            let takes_offset = !nooffset && matches!(stat, CoxStat::Hr | CoxStat::Xb);
+            let offset = offset_var.as_deref().filter(|_| takes_offset);
+            let offset = offset.map(|name| data_of(session, name));
+            let beta: Vec<f64> = eval_indices.iter().map(|&j| est.b[j]).collect();
+            let columns = 0..beta.len();
+            let mut rows = XbRows::of_columns(&eval_design, session.dataset(), &beta, columns);
+            let covariance = Covariance::new(&est.v, k);
+            let mut x = Vec::new();
             for (row, &active) in mask.iter().enumerate() {
                 if !active {
                     continue;
                 }
-                let Some(xrow) =
-                    eval_design.evaluate_row(session.dataset(), row, UnseenLevelPolicy::Zero)?
-                else {
+                let Some(xb) = rows.get(row)? else {
                     continue;
                 };
-                x_full.fill(0.0);
-                for (&dst, &xv) in eval_indices.iter().zip(&xrow) {
-                    x_full[dst] = xv;
-                }
-                let off = if !nooffset && matches!(stat, CoxStat::Hr | CoxStat::Xb) {
-                    if let Some(ref ov) = offset_var {
-                        let Some(v) = num_at(session, ov, row) else {
-                            continue;
-                        };
-                        v
-                    } else {
-                        0.0
-                    }
-                } else {
-                    0.0
+                let off = match offset {
+                    Some(data) => match number_of(data, row) {
+                        Some(v) => v,
+                        None => continue,
+                    },
+                    None => 0.0,
                 };
-                let xb: f64 = eval_indices
-                    .iter()
-                    .map(|&j| x_full[j] * est.b[j])
-                    .sum::<f64>()
-                    + off;
+                let xb = xb + off;
                 values[row] = Some(match stat {
                     CoxStat::Hr => xb.exp(),
                     CoxStat::Xb => xb,
-                    _ => crate::estimation::discrete::quad_form(&x_full, &est.v, k, &eval_indices)
-                        .max(0.0)
-                        .sqrt(),
+                    _ => {
+                        rows.nonzeros(row, &mut x)?;
+                        for (column, _) in &mut x {
+                            *column = eval_indices[*column];
+                        }
+                        covariance.quad_form(&x, &eval_indices).max(0.0).sqrt()
+                    }
                 });
             }
         }
@@ -5694,240 +5335,6 @@ pub(crate) fn predict_stcox(
 // sts (Kaplan-Meier / Nelson-Aalen) & stcurve
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub(super) struct KmPoint {
-    pub(super) time: f64,
-    at_risk: f64,
-    fail: f64,
-    lost: f64,
-    pub(super) survivor: f64,
-    std_err: f64,
-    lb: f64,
-    ub: f64,
-    has_fail: bool,
-    hazard: f64,
-    na_cumhaz: f64,
-    na_se: f64,
-}
-
-/// Weight at risk, failing and lost per group at ascending times, in one pass over the records
-/// instead of one scan of all records per time.
-struct RiskSweep {
-    by_entry: Vec<StRecord>,
-    by_exit: Vec<StRecord>,
-    entered: usize,
-    left: usize,
-    at_risk: Vec<f64>,
-    fail: Vec<f64>,
-    lost: Vec<f64>,
-}
-
-impl RiskSweep {
-    /// `records`: `(group, t0, t, failed, weight)` with positive weights. `None` unless every
-    /// weight is an integer and all of them add up exactly: only then do running totals give the
-    /// same bits as a sum over the risk set in record order.
-    fn new(records: impl Iterator<Item = StRecord>, groups: usize) -> Option<Self> {
-        const EXACT_INTEGERS: f64 = 9_007_199_254_740_992.0; // 2^53
-        let mut by_exit: Vec<StRecord> = records.collect();
-        let total: f64 = by_exit.iter().map(|r| r.4).sum();
-        if total >= EXACT_INTEGERS || by_exit.iter().any(|r| r.4.fract() != 0.0) {
-            return None;
-        }
-        // A record with `t0 >= t` is never at risk, but its failure or loss still counts.
-        let mut by_entry: Vec<StRecord> = by_exit.iter().copied().filter(|r| r.1 < r.2).collect();
-        by_entry.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-        by_exit.sort_unstable_by(|a, b| a.2.total_cmp(&b.2));
-        Some(Self {
-            by_entry,
-            by_exit,
-            entered: 0,
-            left: 0,
-            at_risk: vec![0.0; groups],
-            fail: vec![0.0; groups],
-            lost: vec![0.0; groups],
-        })
-    }
-
-    /// Move to time `t`, which must not be before the previous one.
-    fn advance(&mut self, t: f64) {
-        self.fail.fill(0.0);
-        self.lost.fill(0.0);
-        while let Some(&(g, t0, _, _, w)) = self.by_entry.get(self.entered)
-            && t0 < t
-        {
-            self.at_risk[g] += w;
-            self.entered += 1;
-        }
-        while let Some(&(g, t0, ti, _, w)) = self.by_exit.get(self.left)
-            && ti < t
-        {
-            if t0 < ti {
-                self.at_risk[g] -= w;
-            }
-            self.left += 1;
-        }
-        for &(g, _, ti, failed, w) in &self.by_exit[self.left..] {
-            if ti != t {
-                break;
-            }
-            if failed {
-                self.fail[g] += w;
-            } else {
-                self.lost[g] += w;
-            }
-        }
-    }
-}
-
-/// The weights at risk and failing per group at a failure time, by `sweep` where there is one.
-fn at_failure_time(
-    sweep: &mut Option<RiskSweep>,
-    records: &[StRecord],
-    t: f64,
-    groups: usize,
-) -> (Vec<f64>, Vec<f64>) {
-    if let Some(sweep) = sweep {
-        sweep.advance(t);
-        return (sweep.at_risk.clone(), sweep.fail.clone());
-    }
-    let (mut at_risk, mut fail) = (vec![0.0; groups], vec![0.0; groups]);
-    for &(g, t0, ti, failed, w) in records {
-        if t0 < t && ti >= t {
-            at_risk[g] += w;
-        }
-        if ti == t && failed {
-            fail[g] += w;
-        }
-    }
-    (at_risk, fail)
-}
-
-/// What the records that enter at a failure time add to its weight in `sts test, fh(p q)`.
-/// Black-box Stata 19.5: they have the weight of the last failure time up to their own end
-/// already, and the largest weight at a time counts. Empty if no record enters at such a time.
-fn entering_weights(records: &[StRecord], times: &[f64], p: f64, q: f64) -> Vec<f64> {
-    let up_to = |t: f64| times.partition_point(|time| *time <= t);
-    let entries: Vec<(usize, usize)> = (records.iter().filter(|r| r.1 < r.2))
-        .filter_map(|r| {
-            let at = up_to(r.1).checked_sub(1)?;
-            (times[at] == r.1).then(|| (at, up_to(r.2) - 1))
-        })
-        .collect();
-    if entries.is_empty() {
-        return Vec::new();
-    }
-    let all: Vec<StRecord> = (records.iter())
-        .map(|&(_, t0, t, failed, w)| (0, t0, t, failed, w))
-        .collect();
-    let mut sweep = RiskSweep::new(all.iter().copied(), 1);
-    let (mut s_km, mut s_prev) = (1.0_f64, 1.0_f64);
-    let mut weights = Vec::with_capacity(times.len());
-    for &t in times {
-        let (at_risk, fail) = at_failure_time(&mut sweep, &all, t, 1);
-        weights.push(s_prev.powf(p) * (1.0 - s_prev).powf(q));
-        s_km *= 1.0 - fail[0] / at_risk[0];
-        if s_km > 0.0 {
-            s_prev = s_km;
-        }
-    }
-    let mut largest = vec![0.0_f64; times.len()];
-    for (at, last) in entries {
-        largest[at] = largest[at].max(weights[last]);
-    }
-    largest
-}
-
-pub(super) fn compute_km_curve(records: &[(f64, f64, bool, f64)], level: f64) -> Vec<KmPoint> {
-    // `records`: `(t0, t, failed, weight)`
-    let mut unique_times: Vec<f64> = records.iter().map(|r| r.1).collect();
-    unique_times.sort_by(f64::total_cmp);
-    unique_times.dedup();
-
-    let alpha = (1.0 - level / 100.0) / 2.0;
-    let z = statrs::distribution::Normal::new(0.0, 1.0)
-        .map(|n| statrs::distribution::ContinuousCDF::inverse_cdf(&n, 1.0 - alpha))
-        .unwrap_or(1.959_963_984_540_054);
-
-    let mut s = 1.0_f64;
-    let mut gw_sum = 0.0_f64;
-    let mut na = 0.0_f64;
-    let mut na_var = 0.0_f64;
-    let mut last_se = f64::NAN;
-    let mut last_lb = f64::NAN;
-    let mut last_ub = f64::NAN;
-    let mut out = Vec::with_capacity(unique_times.len());
-    let mut sweep = RiskSweep::new(records.iter().map(|&(t0, t, d, w)| (0, t0, t, d, w)), 1);
-
-    for t in unique_times {
-        let mut at_risk = 0.0;
-        let mut fail = 0.0;
-        let mut lost = 0.0;
-        if let Some(sweep) = &mut sweep {
-            sweep.advance(t);
-            (at_risk, fail, lost) = (sweep.at_risk[0], sweep.fail[0], sweep.lost[0]);
-        } else {
-            for &(t0, ti, d, w) in records {
-                if t0 < t && ti >= t {
-                    at_risk += w;
-                }
-                if ti == t {
-                    if d {
-                        fail += w;
-                    } else {
-                        lost += w;
-                    }
-                }
-            }
-        }
-        let has_fail = at_risk > 0.0 && fail > 0.0;
-        let hazard = if has_fail { fail / at_risk } else { f64::NAN };
-        if has_fail {
-            s *= 1.0 - fail / at_risk;
-            if at_risk > fail {
-                gw_sum += fail / (at_risk * (at_risk - fail));
-            }
-            na += fail / at_risk;
-            na_var += fail / (at_risk * at_risk);
-        }
-        // Black-box Stata 19.5: `se(s)`, `lb(s)`, `ub(s)` are missing (`.`) before the first
-        // failure event, and carry forward the previous finite values if `s` reaches `0`.
-        let (std_err, lb, ub) = if s > 0.0 && s < 1.0 && gw_sum > 0.0 {
-            let se = s * gw_sum.sqrt();
-            let ln_s = s.ln();
-            let se_ll = gw_sum.sqrt() / ln_s.abs();
-            let lb_v = s.powf((z * se_ll).exp()).clamp(0.0, 1.0);
-            let ub_v = s.powf((-z * se_ll).exp()).clamp(0.0, 1.0);
-            last_se = se;
-            last_lb = lb_v;
-            last_ub = ub_v;
-            (se, lb_v, ub_v)
-        } else if s == 0.0 {
-            (last_se, last_lb, last_ub)
-        } else {
-            (f64::NAN, f64::NAN, f64::NAN)
-        };
-        out.push(KmPoint {
-            time: t,
-            at_risk,
-            fail,
-            lost,
-            survivor: s,
-            std_err,
-            lb,
-            ub,
-            has_fail,
-            hazard,
-            na_cumhaz: na,
-            na_se: if na_var > 0.0 {
-                na_var.sqrt()
-            } else {
-                f64::NAN
-            },
-        });
-    }
-    out
-}
-
 pub(super) fn require_stset(session: &StataSession) -> Result<(), SessionError> {
     let ds = session.dataset();
     if ds.variable("_st").is_none()
@@ -5967,128 +5374,48 @@ pub fn exec_sts(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
     }
 }
 
-/// `(row, t0, t, failed, weight)`
-pub(super) type StRecord = (usize, f64, f64, bool, f64);
-pub(super) type StGroupedRecords = (Vec<String>, Vec<Vec<StataValue>>, Vec<Vec<StRecord>>);
+/// A number that `sts generate` takes from a point of the curve and the normal quantile of its limits;
+/// not a number is missing.
+type OfPoint = fn(&KmPoint, f64) -> f64;
 
-/// The records of the `stset` data in the rows of `mask`: `(row, t0, t, failed, weight)`.
-fn used_records(session: &StataSession, mask: &[bool]) -> Result<Vec<StRecord>, SessionError> {
-    let ds = session.dataset();
-    let st_v = ds.variable("_st").expect("stset");
-    let t_v = ds.variable("_t").expect("stset");
-    let t0_v = ds.variable("_t0").expect("stset");
-    let d_v = ds.variable("_d").expect("stset");
-    let st_wv_ast = ds
-        .characteristic("_dta", "st_wv")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(crate::runtime::expr::parse_expr)
-        .transpose()?;
-
-    let mut records = Vec::new();
-    for (row, &on) in mask.iter().enumerate() {
-        if !on {
-            continue;
-        }
-        let Some(StataNum::Finite(st)) = st_v.data().get_num(row) else {
-            continue;
-        };
-        if st == 0.0 {
-            continue;
-        }
-        let Some(StataNum::Finite(t)) = t_v.data().get_num(row) else {
-            continue;
-        };
-        let t0 = t0_v
-            .data()
-            .get_num(row)
-            .and_then(|v| v.finite())
-            .unwrap_or(0.0);
-        let d = d_v
-            .data()
-            .get_num(row)
-            .and_then(|v| v.finite())
-            .is_some_and(|v| v != 0.0);
-        let w = match &st_wv_ast {
-            Some(ast) => match crate::runtime::expr::eval_expr(ast, session, Some(row))? {
-                StataValue::Numeric(StataNum::Finite(wv)) if wv < 0.0 => {
-                    return Err(SessionError::not_implemented("sts with negative weights"));
-                }
-                StataValue::Numeric(StataNum::Finite(wv)) if wv > 0.0 => wv,
-                _ => continue,
-            },
-            None => 1.0,
-        };
-        records.push((row, t0, t, d, w));
+fn sts_function(name: &str) -> Result<OfPoint, SessionError> {
+    fn if_failed(point: &KmPoint, value: f64) -> f64 {
+        if point.has_fail { value } else { f64::NAN }
     }
+    Ok(match name {
+        "s" => |point, _| point.survivor,
+        "f" => |point, _| 1.0 - point.survivor,
+        "se(s)" | "se(f)" => |point, _| point.std_err(),
+        "lb(s)" => |point, z| point.limit(z),
+        "ub(s)" => |point, z| point.limit(-z),
+        "h" => |point, _| point.hazard,
+        "na" => |point, _| point.na_cumhaz,
+        "se(na)" => |point, _| point.na_se(),
+        "n" => |point, _| if_failed(point, point.at_risk),
+        "d" => |point, _| if_failed(point, point.fail),
+        _ => {
+            let message = format!("sts generate function {name}");
+            return Err(SessionError::not_implemented(message));
+        }
+    })
+}
+
+/// The records in the rows of `mask` that miss none of the variables `by`.
+fn records_of_groups(
+    session: &StataSession,
+    mask: &[bool],
+    by: &[String],
+) -> Result<Records, SessionError> {
+    let mut records = Records::read(session, mask)?;
+    records.keep_complete(session.dataset(), by);
     Ok(records)
 }
 
-pub(super) fn collect_st_records(
-    session: &StataSession,
-    mask: &[bool],
-    by_vars: &[String],
-) -> Result<StGroupedRecords, SessionError> {
-    let ds = session.dataset();
-    let mut groups: BTreeMap<Vec<String>, (Vec<StataValue>, Vec<StRecord>)> = BTreeMap::new();
-    for record in used_records(session, mask)? {
-        let row = record.0;
-        let (key, key_vals) = if by_vars.is_empty() {
-            (Vec::new(), Vec::new())
-        } else {
-            let mut parts = Vec::with_capacity(by_vars.len());
-            let mut vals = Vec::with_capacity(by_vars.len());
-            let mut missing_key = false;
-            for bv in by_vars {
-                let Some(var) = ds.variable(bv) else {
-                    return Err(SessionError::runtime(
-                        111,
-                        format!("variable {bv} not found"),
-                    ));
-                };
-                match var.data().get(row) {
-                    Some(StataValue::Numeric(StataNum::Finite(x))) => {
-                        parts.push(fmt_value(x));
-                        vals.push(StataValue::Numeric(StataNum::Finite(x)));
-                    }
-                    Some(StataValue::Str(s)) if !s.is_empty() => {
-                        parts.push(s.clone());
-                        vals.push(StataValue::Str(s));
-                    }
-                    Some(StataValue::StrBytes(b)) if !b.is_empty() => {
-                        parts.push(crate::byte_text::bytes_to_text(&b).into_owned());
-                        vals.push(StataValue::StrBytes(b));
-                    }
-                    Some(StataValue::StrL(l)) if !l.as_bytes().is_empty() => {
-                        parts.push(crate::byte_text::bytes_to_text(l.as_bytes()).into_owned());
-                        vals.push(StataValue::StrL(l));
-                    }
-                    _ => {
-                        missing_key = true;
-                        break;
-                    }
-                }
-            }
-            if missing_key {
-                continue;
-            }
-            (parts, vals)
-        };
-        groups
-            .entry(key)
-            .or_insert_with(|| (key_vals, Vec::new()))
-            .1
-            .push(record);
-    }
-    let mut keys = Vec::with_capacity(groups.len());
-    let mut vals = Vec::with_capacity(groups.len());
-    let mut recs = Vec::with_capacity(groups.len());
-    for (k, (kv, rs)) in groups {
-        keys.push(k.join(" "));
-        vals.push(kv);
-        recs.push(rs);
-    }
-    Ok((keys, vals, recs))
+/// The risk sets of the `groups`, each by itself.
+fn risk_sets<'a>(session: &StataSession, records: &'a Records, groups: &Groups) -> RiskSets<'a> {
+    let threads = session.processors();
+    let ends = ByTime::new(records.end.iter().copied().enumerate(), threads);
+    RiskSets::new(records, ends, Some(groups), None, threads)
 }
 
 fn exec_sts_gen(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
@@ -6147,39 +5474,34 @@ fn exec_sts_gen(session: &mut StataSession, rest: &str) -> Result<(), SessionErr
         return Err(SessionError::syntax("sts generate: expected newvar = func"));
     }
 
-    let (_, _, groups) = collect_st_records(session, &mask, &by_vars)?;
+    let records = records_of_groups(session, &mask, &by_vars)?;
     let n_obs = session.dataset().n_obs();
     let mut out_vecs: Vec<Vec<Option<f64>>> = vec![vec![None; n_obs]; pairs.len()];
-
-    for grp in &groups {
-        let km_in: Vec<(f64, f64, bool, f64)> =
-            grp.iter().map(|&(_, t0, t, d, w)| (t0, t, d, w)).collect();
-        let curve = compute_km_curve(&km_in, level);
-        for &(row, _, t, _, _) in grp {
-            // The first point within `1e-12` of `t`; the curve is ascending and contains `t`.
-            let pt = curve.get(curve.partition_point(|pt| pt.time - t < -1e-12));
-            if let Some(pt) = pt {
-                for (pi, (_, func)) in pairs.iter().enumerate() {
-                    let val = match func.as_str() {
-                        "s" => Some(pt.survivor),
-                        "f" => Some(1.0 - pt.survivor),
-                        "se(s)" | "se(f)" => pt.std_err.is_finite().then_some(pt.std_err),
-                        "lb(s)" => pt.lb.is_finite().then_some(pt.lb),
-                        "ub(s)" => pt.ub.is_finite().then_some(pt.ub),
-                        "h" => pt.hazard.is_finite().then_some(pt.hazard),
-                        "na" => Some(pt.na_cumhaz),
-                        "se(na)" => pt.na_se.is_finite().then_some(pt.na_se),
-                        "n" => pt.has_fail.then_some(pt.at_risk),
-                        "d" => pt.has_fail.then_some(pt.fail),
-                        _ => {
-                            return Err(SessionError::not_implemented(format!(
-                                "sts generate function {func}"
-                            )));
-                        }
-                    };
-                    out_vecs[pi][row] = val;
+    if !records.is_empty() {
+        let functions = pairs.iter().map(|(_, name)| sts_function(name));
+        let functions = functions.collect::<Result<Vec<_>, _>>()?;
+        let z = critical_value(level);
+        let groups = Groups::sorted(session.dataset(), &by_vars, &records);
+        let mut risk = risk_sets(session, &records, &groups);
+        // The last points that are within `1e-12` of the time: the first one of them counts.
+        let mut near: VecDeque<KmPoint> = VecDeque::new();
+        for group in 0..groups.len() {
+            near.clear();
+            each_point(&mut risk, group, |point, ending| {
+                let is_far = |other: &KmPoint| other.time - point.time < -1e-12;
+                match near.back().is_some_and(is_far) {
+                    true => near.clear(),
+                    false => near.retain(|other| !is_far(other)),
                 }
-            }
+                near.push_back(point.clone());
+                for (values, function) in out_vecs.iter_mut().zip(&functions) {
+                    let value = function(&near[0], z);
+                    let value = value.is_finite().then_some(value);
+                    for &(_, record) in ending {
+                        values[records.rows[record as usize]] = value;
+                    }
+                }
+            });
         }
     }
 
@@ -6714,137 +6036,86 @@ fn exec_sts_list(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
     let list_mode = mode.unwrap_or(StsListMode::Survivor);
     let (_, if_expr, in_range) = extract_if_in(main)?;
     let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
-    let (keys, key_vals, groups) = collect_st_records(session, &mask, &by_vars)?;
-    if groups.is_empty() || groups.iter().all(Vec::is_empty) {
+    let records = records_of_groups(session, &mask, &by_vars)?;
+    if records.is_empty() {
         return Err(SessionError::runtime(2000, "no observations"));
     }
+    let (groups, texts) = Groups::by_text(session.dataset(), &by_vars, &records);
+    let mut risk = risk_sets(session, &records, &groups);
+    let entries = enter_opt.then(|| {
+        let starts = records.start.iter().copied().enumerate();
+        ByTime::new(starts, session.processors()).split(&groups)
+    });
+    // The sum of the weights of some records, in the order of the data.
+    let weight_of = |records_of: &mut dyn Iterator<Item = &u32>| -> f64 {
+        records_of
+            .map(|&record| records.weight(record as usize))
+            .sum()
+    };
 
-    let alpha = (1.0 - level / 100.0) / 2.0;
-    let z = statrs::distribution::Normal::new(0.0, 1.0)
-        .map(|n| statrs::distribution::ContinuousCDF::inverse_cdf(&n, 1.0 - alpha))
-        .unwrap_or(1.959_963_984_540_054);
-
-    let mut all_rows: Vec<(Vec<StataValue>, KmPoint, f64)> = Vec::new();
-    for ((key, kv), grp) in keys.iter().zip(&key_vals).zip(&groups) {
-        let km_in: Vec<(f64, f64, bool, f64)> =
-            grp.iter().map(|&(_, t0, t, d, w)| (t0, t, d, w)).collect();
-        let full_curve = compute_km_curve(&km_in, level);
-        let max_obs_t = km_in.iter().map(|r| r.1).fold(f64::NEG_INFINITY, f64::max);
+    let z = critical_value(level);
+    let shown = session.output_enabled() || saving.is_some();
+    let mut all_rows: Vec<(usize, KmPoint, f64)> = Vec::new();
+    for (g, text) in texts.iter().enumerate().filter(|_| shown) {
+        let mut full_curve: Vec<KmPoint> = Vec::new();
+        each_point(&mut risk, g, |point, _| full_curve.push(point.clone()));
+        let ends = risk.stratum(g);
+        let max_obs_t = ends
+            .last()
+            .map_or(f64::NEG_INFINITY, |last| time_of(last.0));
         let curve: Vec<(KmPoint, f64)> = if let Some(ref req_times) = at_times {
             let mut prev_t = f64::NEG_INFINITY;
             req_times
                 .iter()
                 .map(|&t_req| {
-                    let fail: f64 = km_in
-                        .iter()
-                        .filter(|&&(_, ti, d, _)| d && ti > prev_t && ti <= t_req)
-                        .map(|&(_, _, _, w)| w)
-                        .sum();
-                    let lost: f64 = km_in
-                        .iter()
-                        .filter(|&&(_, ti, d, _)| !d && ti > prev_t && ti <= t_req)
-                        .map(|&(_, _, _, w)| w)
-                        .sum();
+                    // Nothing ends after a missing time, as in `at(1 . 5)`.
+                    let is_after = |end: &TimedRecord| time_of(end.0) > prev_t;
+                    let from = ends.partition_point(|end| !is_after(end));
+                    let to = ends.partition_point(|end| time_of(end.0) <= t_req);
+                    let ending = ends.get(from..to).unwrap_or(&[]);
+                    let mut ending: Vec<u32> = ending.iter().map(|end| end.1).collect();
+                    ending.sort_unstable();
+                    let failed = |record: &&u32| records.failed[**record as usize];
+                    let fail = weight_of(&mut ending.iter().filter(failed));
+                    let lost = weight_of(&mut ending.iter().filter(|record| !failed(record)));
                     prev_t = t_req;
                     let pos = full_curve.partition_point(|pt| pt.time <= t_req);
-                    let begin = if pos == 0 {
-                        0.0
-                    } else {
-                        full_curve[pos - 1].at_risk
-                    };
-                    let pt = if t_req > max_obs_t {
+                    let base = pos.checked_sub(1).map(|last| &full_curve[last]);
+                    let mut pt = match base {
                         // Black-box Stata 19.5: `sts list, at(...)` leaves survival/failure/
                         // cumhaz, std_err, lb, ub missing beyond the last observed time.
-                        KmPoint {
-                            time: t_req,
-                            at_risk: begin,
-                            fail,
-                            lost,
-                            survivor: f64::NAN,
-                            std_err: f64::NAN,
-                            lb: f64::NAN,
-                            ub: f64::NAN,
-                            has_fail: fail > 0.0,
-                            hazard: f64::NAN,
-                            na_cumhaz: f64::NAN,
-                            na_se: f64::NAN,
-                        }
-                    } else if pos == 0 {
-                        KmPoint {
-                            time: t_req,
-                            at_risk: begin,
-                            fail,
-                            lost,
-                            survivor: 1.0,
-                            std_err: f64::NAN,
-                            lb: f64::NAN,
-                            ub: f64::NAN,
-                            has_fail: fail > 0.0,
-                            hazard: f64::NAN,
-                            na_cumhaz: 0.0,
-                            na_se: f64::NAN,
-                        }
-                    } else {
-                        let base = &full_curve[pos - 1];
-                        KmPoint {
-                            time: t_req,
-                            at_risk: begin,
-                            fail,
-                            lost,
-                            survivor: base.survivor,
-                            std_err: base.std_err,
-                            lb: base.lb,
-                            ub: base.ub,
-                            has_fail: fail > 0.0,
-                            hazard: base.hazard,
-                            na_cumhaz: base.na_cumhaz,
-                            na_se: base.na_se,
-                        }
+                        _ if t_req > max_obs_t => KmPoint::bare(t_req, f64::NAN, f64::NAN),
+                        Some(base) => base.clone(),
+                        None => KmPoint::bare(t_req, 1.0, 0.0),
                     };
+                    pt.at_risk = base.map_or(0.0, |base| base.at_risk);
+                    (pt.time, pt.fail, pt.lost) = (t_req, fail, lost);
                     (pt, 0.0)
                 })
                 .collect()
         } else if enter_opt {
             let mut out = Vec::with_capacity(full_curve.len() + 1);
-            let enter0: f64 = km_in
-                .iter()
-                .filter(|&&(t0, _, _, _)| t0 == 0.0)
-                .map(|&(_, _, _, w)| w)
-                .sum();
+            let entries = entries.as_ref().map_or(&[][..], |entries| entries.group(g));
+            let entering_at = |time: f64| -> f64 {
+                let from = entries.partition_point(|entry| time_of(entry.0) < time);
+                let same = |entry: &&TimedRecord| time_of(entry.0) == time;
+                let entering = entries[from..].iter().take_while(same);
+                weight_of(&mut entering.map(|entry| &entry.1))
+            };
+            let enter0 = entering_at(0.0);
             if enter0 > 0.0 && full_curve.first().is_none_or(|p| p.time > 0.0) {
-                out.push((
-                    KmPoint {
-                        time: 0.0,
-                        at_risk: 0.0,
-                        fail: 0.0,
-                        lost: 0.0,
-                        survivor: 1.0,
-                        std_err: f64::NAN,
-                        lb: f64::NAN,
-                        ub: f64::NAN,
-                        has_fail: false,
-                        hazard: f64::NAN,
-                        na_cumhaz: 0.0,
-                        na_se: f64::NAN,
-                    },
-                    enter0,
-                ));
+                out.push((KmPoint::bare(0.0, 1.0, 0.0), enter0));
             }
-            // A stable sort in which `-0.0` ties with `0.0`, so equal entry times stay in record
-            // order and their sum keeps its bits for every weight.
-            let mut by_entry: Vec<(f64, f64)> = km_in.iter().map(|r| (r.0, r.3)).collect();
-            by_entry.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
             for pt in full_curve {
-                let from = by_entry.partition_point(|r| r.0 < pt.time);
-                let to = by_entry.partition_point(|r| r.0 <= pt.time);
-                let ent: f64 = by_entry[from..to].iter().map(|r| r.1).sum();
-                out.push((pt, ent));
+                let entering = entering_at(pt.time);
+                out.push((pt, entering));
             }
             out
         } else {
             full_curve.into_iter().map(|pt| (pt, 0.0)).collect()
         };
         if session.output_enabled() {
+            let key = text.join(" ");
             if !key.is_empty() {
                 session.write_output_line(&format!("-> {} = {key}", by_vars.join(" ")));
             }
@@ -6856,20 +6127,34 @@ fn exec_sts_list(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
             session.write_output_line(&format!(
                 "  Time    At risk   Fail   Lost   {fn_hdr:>8}   Std. err."
             ));
+            let mut line = String::new();
             for (pt, _) in &curve {
                 let (val, se) = match list_mode {
-                    StsListMode::Survivor => (pt.survivor, pt.std_err),
-                    StsListMode::Failure => (1.0 - pt.survivor, pt.std_err),
-                    StsListMode::CumHaz => (pt.na_cumhaz, pt.na_se),
+                    StsListMode::Survivor => (pt.survivor, pt.std_err()),
+                    StsListMode::Failure => (1.0 - pt.survivor, pt.std_err()),
+                    StsListMode::CumHaz => (pt.na_cumhaz, pt.na_se()),
                 };
-                session.write_output_line(&format!(
-                    "{:>6.2} {:>10.0} {:>6.0} {:>6.0} {:>10.4} {:>10.4}",
-                    pt.time, pt.at_risk, pt.fail, pt.lost, val, se
-                ));
+                line.clear();
+                push_number(&mut line, pt.time, 6, 2);
+                for (value, width, decimals) in [
+                    (pt.at_risk, 10, 0),
+                    (pt.fail, 6, 0),
+                    (pt.lost, 6, 0),
+                    (val, 10, 4),
+                    (se, 10, 4),
+                ] {
+                    line.push(' ');
+                    push_number(&mut line, value, width, decimals);
+                }
+                session.write_output_line(&line);
             }
         }
-        for (pt, ent) in curve {
-            all_rows.push((kv.clone(), pt, ent));
+        if saving.is_some() {
+            all_rows.extend(
+                curve
+                    .into_iter()
+                    .map(|(point, entering)| (g, point, entering)),
+            );
         }
     }
 
@@ -6895,127 +6180,64 @@ fn exec_sts_list(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
                     .collect::<Vec<_>>(),
             ))
         };
-        for (bi, bname) in by_vars.iter().enumerate() {
-            let is_str = session
-                .dataset()
-                .variable(bname)
-                .is_some_and(|v| v.storage_type().is_string());
-            let col_data = if is_str {
-                let svals: Vec<Vec<u8>> = all_rows
-                    .iter()
-                    .map(|(kv, _, _)| match kv.get(bi) {
-                        Some(v) => v.as_bytes_if_string().unwrap_or_default().to_vec(),
-                        None => Vec::new(),
-                    })
-                    .collect();
-                let max_len = svals.iter().map(Vec::len).max().unwrap_or(1).clamp(1, 2045);
+        for bname in &by_vars {
+            let cells = column(session, bname);
+            let row_of = |group: usize| records.rows[groups.first[group]];
+            let col_data = if cells.is_numeric() {
+                let value = |group| cells.get_num(row_of(group)).and_then(StataNum::finite);
+                let values = (0..groups.len()).map(|group| value(group).unwrap_or(f64::NAN));
+                let values: Vec<f64> = values.collect();
+                mk_dbl(all_rows.iter().map(|row| values[row.0]).collect())
+            } else {
+                let text = |group| cells.str_bytes_at(row_of(group)).unwrap_or_default();
+                let texts: Vec<&[u8]> = (0..groups.len()).map(text).collect();
+                let max_len = texts.iter().map(|text| text.len()).max();
+                let max_len = max_len.unwrap_or(1).clamp(1, 2045);
                 let mut col =
-                    crate::dataset::FixedStrColumn::with_capacity(max_len as u16, svals.len());
-                for b in &svals {
-                    col.push_clipped_bytes(b);
+                    crate::dataset::FixedStrColumn::with_capacity(max_len as u16, all_rows.len());
+                for row in &all_rows {
+                    col.push_clipped_bytes(texts[row.0]);
                 }
                 ColumnData::Str(col)
-            } else {
-                let nvals: Vec<f64> = all_rows
-                    .iter()
-                    .map(|(kv, _, _)| match kv.get(bi) {
-                        Some(StataValue::Numeric(StataNum::Finite(v))) => *v,
-                        _ => f64::NAN,
-                    })
-                    .collect();
-                mk_dbl(nvals)
             };
             ds.add_variable(StataVariable::new(bname.clone(), col_data))?;
         }
+        let of = |value: &dyn Fn(&KmPoint) -> f64| -> Vec<f64> {
+            all_rows.iter().map(|(_, point, _)| value(point)).collect()
+        };
+        // Not a number, which stands for a missing value, stays one here.
+        let without = |value: f64| 1.0 - value;
+        let cumhaz_limit = |point: &KmPoint, z: f64| {
+            let (hazard, error) = (point.na_cumhaz, point.na_se());
+            match hazard.is_finite() && hazard > 0.0 && error.is_finite() && error > 0.0 {
+                true => hazard * (z * error / hazard).exp(),
+                false => f64::NAN,
+            }
+        };
         let (fn_col_name, fn_col_lbl, fn_vals, se_vals, lb_vals, ub_vals) = match list_mode {
             StsListMode::Survivor => (
                 "survivor",
                 "Survivor function",
-                all_rows
-                    .iter()
-                    .map(|(_, p, _)| p.survivor)
-                    .collect::<Vec<_>>(),
-                all_rows
-                    .iter()
-                    .map(|(_, p, _)| p.std_err)
-                    .collect::<Vec<_>>(),
-                all_rows.iter().map(|(_, p, _)| p.lb).collect::<Vec<_>>(),
-                all_rows.iter().map(|(_, p, _)| p.ub).collect::<Vec<_>>(),
+                of(&|point| point.survivor),
+                of(&|point| point.std_err()),
+                of(&|point| point.limit(z)),
+                of(&|point| point.limit(-z)),
             ),
             StsListMode::Failure => (
                 "failure",
                 "Failure function",
-                all_rows
-                    .iter()
-                    .map(|(_, p, _)| {
-                        if p.survivor.is_finite() {
-                            1.0 - p.survivor
-                        } else {
-                            f64::NAN
-                        }
-                    })
-                    .collect::<Vec<_>>(),
-                all_rows
-                    .iter()
-                    .map(|(_, p, _)| p.std_err)
-                    .collect::<Vec<_>>(),
-                all_rows
-                    .iter()
-                    .map(|(_, p, _)| {
-                        if p.ub.is_finite() {
-                            1.0 - p.ub
-                        } else {
-                            f64::NAN
-                        }
-                    })
-                    .collect::<Vec<_>>(),
-                all_rows
-                    .iter()
-                    .map(|(_, p, _)| {
-                        if p.lb.is_finite() {
-                            1.0 - p.lb
-                        } else {
-                            f64::NAN
-                        }
-                    })
-                    .collect::<Vec<_>>(),
+                of(&|point| without(point.survivor)),
+                of(&|point| point.std_err()),
+                of(&|point| without(point.limit(-z))),
+                of(&|point| without(point.limit(z))),
             ),
             StsListMode::CumHaz => (
                 "cumhaz",
                 "Nelson-Aalen cumulative hazard",
-                all_rows
-                    .iter()
-                    .map(|(_, p, _)| p.na_cumhaz)
-                    .collect::<Vec<_>>(),
-                all_rows.iter().map(|(_, p, _)| p.na_se).collect::<Vec<_>>(),
-                all_rows
-                    .iter()
-                    .map(|(_, p, _)| {
-                        if p.na_cumhaz.is_finite()
-                            && p.na_cumhaz > 0.0
-                            && p.na_se.is_finite()
-                            && p.na_se > 0.0
-                        {
-                            p.na_cumhaz * (-z * p.na_se / p.na_cumhaz).exp()
-                        } else {
-                            f64::NAN
-                        }
-                    })
-                    .collect::<Vec<_>>(),
-                all_rows
-                    .iter()
-                    .map(|(_, p, _)| {
-                        if p.na_cumhaz.is_finite()
-                            && p.na_cumhaz > 0.0
-                            && p.na_se.is_finite()
-                            && p.na_se > 0.0
-                        {
-                            p.na_cumhaz * (z * p.na_se / p.na_cumhaz).exp()
-                        } else {
-                            f64::NAN
-                        }
-                    })
-                    .collect::<Vec<_>>(),
+                of(&|point| point.na_cumhaz),
+                of(&|point| point.na_se()),
+                of(&|point| cumhaz_limit(point, -z)),
+                of(&|point| cumhaz_limit(point, z)),
             ),
         };
         let mut cols: Vec<(&str, Vec<f64>, &str)> = vec![(
@@ -7217,7 +6439,9 @@ fn exec_sts_graph(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     }
     let (_, if_expr, in_range) = extract_if_in(main)?;
     let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
-    let (keys, _, groups) = collect_st_records(session, &mask, &by_vars)?;
+    let records = records_of_groups(session, &mask, &by_vars)?;
+    let (groups, texts) = Groups::by_text(session.dataset(), &by_vars, &records);
+    let mut risk = risk_sets(session, &records, &groups);
     let mut spec =
         crate::plot::PlotSpec::new(session.next_plot_id(), crate::plot::PlotKind::Twoway);
     spec.title = Some(
@@ -7232,10 +6456,10 @@ fn exec_sts_graph(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     );
     spec.command = Some(format!("sts graph {}", rest.trim()));
     let kernel = kernel_opt.unwrap_or(HazardKernel::Epanechnikov);
-    for (key, grp) in keys.iter().zip(&groups) {
-        let km_in: Vec<(f64, f64, bool, f64)> =
-            grp.iter().map(|&(_, t0, t, d, w)| (t0, t, d, w)).collect();
-        let curve = compute_km_curve(&km_in, 95.0);
+    for (g, text) in texts.iter().enumerate() {
+        let key = text.join(" ");
+        let mut curve: Vec<KmPoint> = Vec::new();
+        each_point(&mut risk, g, |point, _| curve.push(point.clone()));
         let points = if hazard {
             let mut ftimes = Vec::new();
             let mut dh = Vec::new();
@@ -7609,81 +6833,58 @@ fn survivor_sums(
     kind: StsTestKind,
     by_stratum: bool,
 ) -> Result<SurvivorSums, SessionError> {
-    use crate::commands::vars_egen::key_groups;
-    let records = used_records(session, mask)?;
-    let mut used = vec![false; session.dataset().n_obs()];
-    for record in &records {
-        used[record.0] = true;
-    }
     // Only rows with a value of every variable count. Groups and strata are in Stata's sort order.
-    let all_vars = [by_vars, strata_vars].concat();
-    let complete = key_groups(session, &[], &all_vars, &used, false)?;
-    used.fill(false);
-    complete.iter().flatten().for_each(|&row| used[row] = true);
-    let number = |vars: &[String]| -> Result<(Vec<usize>, Vec<usize>), SessionError> {
-        let groups = key_groups(session, &[], vars, &used, false)?;
-        let mut of_row = vec![0; used.len()];
-        for (i, rows) in groups.iter().enumerate() {
-            rows.iter().for_each(|&row| of_row[row] = i);
-        }
-        Ok((
-            (0..groups.len()).map(|i| groups.first_row(i)).collect(),
-            of_row,
-        ))
-    };
-    let (group_rows, group_of) = number(by_vars)?;
-    let (strata_rows, stratum_of) = match strata_vars {
-        [] => (vec![0], vec![0; used.len()]),
-        _ => number(strata_vars)?,
-    };
-    let g = group_rows.len();
+    let records = records_of_groups(session, mask, &[by_vars, strata_vars].concat())?;
+    let groups = Groups::sorted(session.dataset(), by_vars, &records);
+    let strata_of = Groups::sorted(session.dataset(), strata_vars, &records);
+    let g = groups.len();
     if g == 0 {
         return Err(SessionError::runtime(2000, "no observations"));
     }
-    let mut strata_records: Vec<Vec<StRecord>> = vec![Vec::new(); strata_rows.len()];
-    for (row, t0, t, d, w) in records {
-        if used[row] {
-            strata_records[stratum_of[row]].push((group_of[row], t0, t, d, w));
-        }
-    }
+    let threads = session.processors();
+    let ends = ByTime::new(records.end.iter().copied().enumerate(), threads);
+    let mut risk = RiskSets::new(&records, ends, Some(&strata_of), Some(&groups), threads);
 
     let mut total = RankSums::zero(g);
     let mut covariances = OuterSums::square(g, session.processors());
     let mut strata: Vec<(usize, RankSums)> = Vec::new();
     let mut without_failures = 0;
-    for (row, recs) in strata_rows.iter().zip(&strata_records) {
+    let mut d_j = vec![0.0_f64; g];
+    // The part of each group in the weight at risk.
+    let mut shares = vec![0.0_f64; g];
+    for stratum in 0..strata_of.len() {
         let mut own = RankSums::zero(g);
         let mut own_covariances = by_stratum.then(|| OuterSums::square(g, session.processors()));
-        let mut times: Vec<f64> = recs.iter().filter(|r| r.3).map(|r| r.2).collect();
-        times.sort_by(f64::total_cmp);
-        times.dedup();
+        let everybody = risk.stratum(stratum).to_vec();
+        let entering = match kind {
+            StsTestKind::FlemingHarrington(p, q) => risk.entering_weights(stratum, [p, q])?,
+            _ => Vec::new(),
+        };
+        let entered = EnteredWeights::new(&records, &everybody);
         // The estimate up to a time, and before it. Black-box Stata 19.5: once all at risk have
         // failed, its last positive value stays.
         let (mut s_km, mut s_prev) = (1.0_f64, 1.0_f64);
         let mut s_peto = 1.0_f64;
         let mut zero_or_not = false;
-        let entering = match kind {
-            StsTestKind::FlemingHarrington(p, q) => entering_weights(recs, &times, p, q),
-            _ => Vec::new(),
-        };
-        let mut sweep = RiskSweep::new(recs.iter().copied(), g);
-        // The weights that enter before each failure time: the running sum rounds in their size.
-        let mut entries = vec![0.0; times.len() + 1];
-        for r in recs {
-            entries[times.partition_point(|&t| t <= r.1)] += r.4;
-        }
-        let mut weight_entered = 0.0;
-        for (at, &t) in times.iter().enumerate() {
-            weight_entered += entries[at];
-            let (n_j, d_j) = at_failure_time(&mut sweep, recs, t, g);
+        let mut times = 0..;
+        let fails = |ending: &[TimedRecord]| ending.iter().any(|r| records.failed[r.1 as usize]);
+        risk.each_time(stratum, fails, |t, n_j, count, ending| {
+            let entering = times.next().and_then(|at: usize| entering.get(at));
+            d_j.fill(0.0);
+            for record in ending.iter().map(|r| r.1 as usize) {
+                if records.failed[record] {
+                    d_j[groups.of[record] as usize] += records.weight(record);
+                }
+            }
             let n_tot: f64 = n_j.iter().sum();
             let d_tot: f64 = d_j.iter().sum();
             if n_tot <= 0.0 || d_tot <= 0.0 {
-                continue;
+                return Ok(());
             }
             for a in 0..g {
+                shares[a] = d_tot * (n_j[a] / n_tot);
                 own.observed[a] += d_j[a];
-                own.expected[a] += d_tot * (n_j[a] / n_tot);
+                own.expected[a] += shares[a];
             }
             s_km *= 1.0 - d_tot / n_tot;
             s_peto *= 1.0 - d_tot / (n_tot + 1.0);
@@ -7692,8 +6893,9 @@ fn survivor_sums(
                 StsTestKind::Wilcoxon => n_tot,
                 StsTestKind::TaroneWare => n_tot.sqrt(),
                 StsTestKind::Peto => s_peto,
-                StsTestKind::FlemingHarrington(p, q) => (s_prev.powf(p) * (1.0 - s_prev).powf(q))
-                    .max(entering.get(at).copied().unwrap_or(0.0)),
+                StsTestKind::FlemingHarrington(p, q) => {
+                    (s_prev.powf(p) * (1.0 - s_prev).powf(q)).max(entering.copied().unwrap_or(0.0))
+                }
             };
             if s_km > 0.0 {
                 s_prev = s_km;
@@ -7704,40 +6906,33 @@ fn survivor_sums(
             // any binary fractions, but only short ones at risk if all fail: then `n_tot - d_tot`
             // is rounding as well, and with it whether the estimate becomes zero, on which the
             // weights of `fh()` at later times depend.
-            let all_fail = n_tot - d_tot < 1e-11 * weight_entered;
-            let entered = || recs.iter().filter(|r| r.1 < t);
-            let exact = |r: &StRecord| {
-                let unit = 2_f64.powi(if all_fail && r.2 >= t { 20 } else { 40 });
-                (r.4 * unit).fract() == 0.0
-            };
-            let near_one = kind != StsTestKind::Cox
-                && (n_tot - 1.0).abs() < 1e-6
-                && entered().filter(|r| r.2 >= t).count() > 1
-                && !entered().all(exact);
-            if near_one || zero_or_not && !all_fail {
+            let all_fail = entered.hide(n_tot - d_tot, t);
+            let near_one = kind != StsTestKind::Cox && (n_tot - 1.0).abs() < 1e-6 && count > 1;
+            if near_one && !entered.are_exact(t, all_fail) || zero_or_not && !all_fail {
                 let what = "sts test with weights whose rounding decides the result";
                 return Err(SessionError::not_implemented(what));
             }
             zero_or_not |= all_fail
                 && matches!(kind, StsTestKind::FlemingHarrington(p, q) if p + q > 0.0)
-                && !entered().all(exact);
+                && !entered.are_exact(t, all_fail);
             let fac = match n_tot == 1.0 {
                 true => 0.0,
                 false => (w_j * w_j) * d_tot * (n_tot - d_tot) / (n_tot * n_tot * (n_tot - 1.0)),
             };
             for a in 0..g {
-                let part = w_j * (d_j[a] - d_tot * (n_j[a] / n_tot));
+                let part = w_j * (d_j[a] - shares[a]);
                 let variance = fac * n_j[a] * (n_tot - n_j[a]);
                 total.oe[a] += part;
                 total.var_diagonal[a] += variance;
                 own.oe[a] += part;
                 own.var_diagonal[a] += variance;
             }
-            covariances.add(fac, &n_j);
+            covariances.add(fac, n_j);
             if let Some(own_covariances) = &mut own_covariances {
-                own_covariances.add(fac, &n_j);
+                own_covariances.add(fac, n_j);
             }
-        }
+            Ok(())
+        })?;
         for a in 0..g {
             total.observed[a] += own.observed[a];
             total.expected[a] += own.expected[a];
@@ -7747,7 +6942,13 @@ fn survivor_sums(
         }
         if let Some(own_covariances) = own_covariances {
             own.covariances = own_covariances.finish();
-            strata.push((*row, own));
+            // Without `strata()` it is not asked for.
+            let row = if strata_vars.is_empty() {
+                0
+            } else {
+                records.rows[strata_of.first[stratum]]
+            };
+            strata.push((row, own));
         }
     }
     if total.observed.iter().all(|d| *d == 0.0) {
@@ -7756,12 +6957,12 @@ fn survivor_sums(
     }
     total.covariances = covariances.finish();
     let ds = session.dataset();
-    let values = |&row: &usize| {
-        let value = |name: &String| ds.variable(name)?.data().get(row);
+    let values = |&first: &usize| {
+        let value = |name: &String| ds.variable(name)?.data().get(records.rows[first]);
         by_vars.iter().filter_map(value).collect()
     };
     Ok(SurvivorSums {
-        groups: group_rows.iter().map(values).collect(),
+        groups: groups.first.iter().map(values).collect(),
         total,
         strata,
         without_failures,
@@ -8366,6 +7567,7 @@ pub fn exec_stcurve(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     // proportions for unspecified `at()` covariates.
     let mut cox_recs: Vec<(f64, f64, bool, f64, f64)> = Vec::new();
     let mut valid_rows: Vec<(usize, f64)> = Vec::new();
+    let mut design_rows = model.design.rows(session.dataset());
     for &r in &sample_rows {
         let (Some(t), Some(t0), Some(dv)) = (
             num_at(session, "_t", r),
@@ -8374,11 +7576,7 @@ pub fn exec_stcurve(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         ) else {
             continue;
         };
-        let Some(row_vals) =
-            model
-                .design
-                .evaluate_row(session.dataset(), r, UnseenLevelPolicy::Zero)?
-        else {
+        let Some(row_vals) = design_rows.get(r)? else {
             continue;
         };
         let off = if let Some(ref ov) = offset_var {
@@ -8406,6 +7604,7 @@ pub fn exec_stcurve(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         cox_recs.push((t0, t, dv != 0.0, xb.exp(), w));
         valid_rows.push((r, w));
     }
+    drop(design_rows);
 
     let ds = session.dataset();
     let mut mean_map: BTreeMap<String, f64> = BTreeMap::new();
@@ -8670,7 +7869,7 @@ pub fn exec_stcurve(session: &mut StataSession, rest: &str) -> Result<(), Sessio
 const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StregDist {
+pub(crate) enum StregDist {
     Exponential,
     Weibull,
     Lognormal,
@@ -8679,7 +7878,7 @@ pub(super) enum StregDist {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StregMetric {
+pub(crate) enum StregMetric {
     Hazard,
     Time,
 }
@@ -8833,7 +8032,7 @@ fn gompertz_j(t: f64, g: f64) -> Option<(f64, f64, f64)> {
 /// Per-observation `(ll_i, d_ll/d_eta, d_ll/d_theta, -d^2ll/d_eta^2, -d^2ll/d_eta_theta, -d^2ll/d_theta^2)`
 /// in unscaled `(eta, theta)` coordinates (where for Gompertz, `theta = gamma` unscaled).
 #[allow(clippy::too_many_arguments)]
-fn streg_obs_derivs(
+pub(crate) fn streg_obs_derivs(
     dist: StregDist,
     metric: StregMetric,
     t0: f64,
@@ -9186,6 +8385,14 @@ struct StregProblem {
     w: Vec<f64>,
     off: Vec<f64>,
     threads: usize,
+    /// What stays the same for all coefficients.
+    fixed: OnceLock<StregFixed>,
+}
+
+struct StregFixed {
+    logs: Logs,
+    /// Whether the auxiliary parameter is the same for all records.
+    is_scalar: bool,
 }
 
 impl StregProblem {
@@ -9197,88 +8404,123 @@ impl StregProblem {
         self.px + self.pz
     }
 
-    fn evaluate(&self, b: &[f64], want_derivs: bool) -> MlDerivs {
-        let p = self.p();
-        let px = self.px;
-        let pz = self.pz;
+    fn records(&self) -> streg_rows::Records<'_> {
+        streg_rows::Records {
+            dist: self.dist,
+            metric: self.metric,
+            t0: &self.t0,
+            t: &self.t,
+            d: &self.d,
+            t_ref: self.t_ref,
+        }
+    }
+
+    fn fixed(&self) -> &StregFixed {
+        self.fixed.get_or_init(|| StregFixed {
+            logs: Logs::new(&self.records()),
+            is_scalar: self.pz == 1 && self.z.iter().all(|z| *z == 1.0),
+        })
+    }
+
+    /// The regressors, and the threads for the numbers of the records.
+    fn design(&self) -> DesignRows<'_> {
         let n = self.n();
+        let threads = if n < 32_768 { 1 } else { self.threads };
+        DesignRows::all(&self.x, n, self.px).with_threads(threads)
+    }
+
+    /// The log likelihood of the `rows` at `b`, and in a block of six columns the derivatives by
+    /// `eta` and `theta` in the order of [`streg_obs_derivs`], all of them with the weights; and how
+    /// many rows have one.
+    fn rows<const K: usize>(
+        &self,
+        design: &DesignRows<'_>,
+        b: &[f64],
+        rows: Range<usize>,
+        terms: &mut Block<K>,
+    ) -> usize {
+        let (n, (b, b_z)) = (rows.len(), b.split_at(self.px));
+        let mut eta = [0.0; ROWS];
+        eta[..n].copy_from_slice(&self.off[rows.clone()]);
+        design.add_dots(rows.clone(), b, &mut eta[..n]);
+        let inv_s = 1.0 / self.aux_scale;
+        let mut theta = [0.0; ROWS];
+        let fixed = self.fixed();
+        if fixed.is_scalar {
+            theta = [(0.0 + b_z[0]) * inv_s; ROWS];
+        } else if self.pz > 0 {
+            let z = &self.z[rows.start * self.pz..rows.end * self.pz];
+            for (theta, z) in theta.iter_mut().zip(z.chunks_exact(self.pz)) {
+                *theta = z.iter().zip(b_z).fold(0.0, |sum, (z, b)| sum + z * b) * inv_s;
+            }
+        }
+        let good = (self.records()).rows(&fixed.logs, rows.clone(), &eta, &theta, terms);
+        multiply_all(terms, &self.w[rows]);
+        good
+    }
+
+    fn evaluate(&self, b: &[f64]) -> MlDerivs {
+        let (n, p, px, pz) = (self.n(), self.p(), self.px, self.pz);
         let inv_s = 1.0 / self.aux_scale;
         let inv_s2 = inv_s * inv_s;
+        let design = self.design();
+        let compute = |rows: Range<usize>, terms: &mut Block<6>| {
+            let good = self.rows(&design, b, rows.clone(), terms);
+            let [_, _, g_theta, _, et, tt] = terms;
+            for (columns, factor) in [(g_theta, inv_s), (et, inv_s), (tt, inv_s2)] {
+                columns[..rows.len()].iter_mut().for_each(|v| *v *= factor);
+            }
+            good
+        };
+        if pz == 0 || self.fixed().is_scalar {
+            let mut sums = IndexSums::new(&design, n, px, pz > 0);
+            let all = in_row_order(n, design.threads(), compute, |rows, terms| {
+                sums.add(rows, terms.each_ref().map(|v| &v[..]));
+            });
+            return if all { sums.finish() } else { no_derivs(p) };
+        }
         let mut ll = 0.0;
         let mut grad = vec![0.0; p];
         // The blocks of the negative Hessian.
-        let block = |p: usize| want_derivs.then(|| OuterSums::new(p, 1, self.threads));
-        let (mut xx, mut zz) = (block(px), block(pz));
-        let mut zx = vec![0.0; if want_derivs { pz * px } else { 0 }];
-        for i in 0..n {
-            let xi = &self.x[i * px..(i + 1) * px];
-            let mut eta = self.off[i];
-            for (x, bj) in xi.iter().zip(b) {
-                eta += x * bj;
-            }
-            let theta = if pz > 0 {
-                let mut zlin = 0.0;
-                for m in 0..pz {
-                    zlin += self.z[i * pz + m] * b[px + m];
-                }
-                zlin * inv_s
-            } else {
-                0.0
-            };
-            let Some((lli, g_eta, g_th, nh_ee, nh_et, nh_tt)) = streg_obs_derivs(
-                self.dist,
-                self.metric,
-                self.t0[i],
-                self.t[i],
-                self.d[i],
-                eta,
-                theta,
-                self.t_ref,
-            ) else {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad: vec![0.0; p],
-                    neg_h: vec![0.0; p * p],
-                };
-            };
-            let wi = self.w[i];
-            ll += wi * lli;
-            if let (Some(xx), Some(zz)) = (&mut xx, &mut zz) {
-                let wg_e = wi * g_eta;
+        let mut xx = OuterSums::new(px, 1, self.threads);
+        let mut zz = OuterSums::new(pz, 1, self.threads);
+        let mut zx = vec![0.0; pz * px];
+        let all = in_row_order(n, design.threads(), compute, |rows, terms| {
+            for (k, i) in rows.enumerate() {
+                let xi = &self.x[i * px..(i + 1) * px];
+                let zi = &self.z[i * pz..(i + 1) * pz];
+                let [own_ll, g_eta, g_theta, ee, et, tt] = terms.each_ref().map(|v| v[k]);
+                ll += own_ll;
                 for (g, x) in grad.iter_mut().zip(xi) {
-                    *g += wg_e * x;
+                    *g += g_eta * x;
                 }
-                xx.add(wi * nh_ee, xi);
-                if pz > 0 {
-                    let zi = &self.z[i * pz..(i + 1) * pz];
-                    let wg_t = wi * g_th * inv_s;
-                    let wnh_et = wi * nh_et * inv_s;
-                    for (m, zim) in zi.iter().enumerate() {
-                        grad[px + m] += wg_t * zim;
-                        let f_et = wnh_et * zim;
-                        for (cell, x) in zx[m * px..(m + 1) * px].iter_mut().zip(xi) {
-                            *cell += f_et * x;
-                        }
+                xx.add(ee, xi);
+                for (m, zim) in zi.iter().enumerate() {
+                    grad[px + m] += g_theta * zim;
+                    let f_et = et * zim;
+                    for (cell, x) in zx[m * px..(m + 1) * px].iter_mut().zip(xi) {
+                        *cell += f_et * x;
                     }
-                    zz.add(wi * nh_tt * inv_s2, zi);
                 }
+                zz.add(tt, zi);
             }
+        });
+        if !all {
+            return no_derivs(p);
         }
         let mut neg_h = vec![0.0; p * p];
-        if let (Some(xx), Some(zz)) = (xx, zz) {
-            let (xx, zz) = (xx.finish(), zz.finish());
-            for r in 0..p {
-                for c in r..p {
-                    let v = if c < px {
-                        xx[r * px + c]
-                    } else if r < px {
-                        zx[(c - px) * px + r]
-                    } else {
-                        zz[(r - px) * pz + (c - px)]
-                    };
-                    neg_h[r * p + c] = v;
-                    neg_h[c * p + r] = v;
-                }
+        let (xx, zz) = (xx.finish(), zz.finish());
+        for r in 0..p {
+            for c in r..p {
+                let v = if c < px {
+                    xx[r * px + c]
+                } else if r < px {
+                    zx[(c - px) * px + r]
+                } else {
+                    zz[(r - px) * pz + (c - px)]
+                };
+                neg_h[r * p + c] = v;
+                neg_h[c * p + r] = v;
             }
         }
         MlDerivs { ll, grad, neg_h }
@@ -9291,7 +8533,7 @@ impl StregProblem {
     /// block rather than `-d^2 ll / d(ln p)^2`. At the MLE with scalar `ln_p`, `sum(g_th) = 0`
     /// so both coincide; with ancillary covariates they differ by `sum(w_i * g_th_i * Z_i Z_i')`.
     fn oim_neg_h(&self, b: &[f64]) -> Vec<f64> {
-        let mut neg_h = self.evaluate(b, true).neg_h;
+        let mut neg_h = self.evaluate(b).neg_h;
         if !(self.dist == StregDist::Weibull && self.metric == StregMetric::Time && self.pz > 1) {
             return neg_h;
         }
@@ -9390,11 +8632,13 @@ impl MlProblem for StregProblem {
     }
 
     fn loglik(&self, b: &[f64]) -> f64 {
-        self.evaluate(b, false).ll
+        let design = self.design();
+        let compute = |rows: Range<usize>, terms: &mut Block<1>| self.rows(&design, b, rows, terms);
+        sum_in_order(self.n(), design.threads(), compute)
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
-        self.evaluate(b, true)
+        self.evaluate(b)
     }
 }
 
@@ -9500,7 +8744,7 @@ fn streg_null_start(
 
 /// Post Stata's 9-row `r(table)` (including `_diparm1` transformed auxiliary parameter columns
 /// for Weibull / Lognormal / Loglogistic) and table metadata after `streg` fit or replay.
-pub(super) fn post_streg_r_table(
+fn store_streg_r_table(
     est: &EstimationResult,
     dist: StregDist,
     session: &mut StataSession,
@@ -9599,6 +8843,20 @@ pub(super) fn post_streg_r_table(
             "PT_k_ctitles",
             StataScalar::from_f64(if banner { 2.0 } else { 1.0 }),
         );
+    }
+}
+
+/// [`store_streg_r_table`] with the table on screen.
+pub(super) fn post_streg_r_table(
+    est: &EstimationResult,
+    dist: StregDist,
+    session: &mut StataSession,
+    level: f64,
+    display: crate::estimation::result::DisplayOptions,
+) {
+    store_streg_r_table(est, dist, session, level, display);
+    if !display.notable {
+        super::coefficient_table::show_stored_table(session, level, Default::default());
     }
 }
 
@@ -10358,7 +9616,10 @@ fn exec_streg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             est.replay_display_as(session, "streg", level, display)?;
             let mut r_display = display;
             r_display.notable = false;
-            post_streg_r_table(&est, prev_dist, session, level, r_display);
+            store_streg_r_table(&est, prev_dist, session, level, r_display);
+            if !display.notable {
+                super::coefficient_table::show_stored_table(session, level, Default::default());
+            }
             return Ok(());
         }
         return Err(SessionError::runtime(301, "last estimates not found"));
@@ -10858,6 +10119,7 @@ fn exec_streg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                     w: raw_w.clone(),
                     off: off.clone(),
                     threads: session.processors(),
+                    fixed: OnceLock::new(),
                 };
                 let mut init_2p = vec![null_base[0], null_base.get(1).copied().unwrap_or(0.0)];
                 if c2p_shift != 0.0 {
@@ -10918,6 +10180,7 @@ fn exec_streg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             w: raw_w.clone(),
             off: off.clone(),
             threads: session.processors(),
+            fixed: OnceLock::new(),
         };
         let mut null_start = Vec::with_capacity(1 + pz);
         if has_anc_vars
@@ -10981,6 +10244,7 @@ fn exec_streg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         w: raw_w.clone(),
         off: off.clone(),
         threads: session.processors(),
+        fixed: OnceLock::new(),
     };
     let make_const_start = || {
         let mut v = vec![0.0; p_act];
@@ -11110,6 +10374,7 @@ fn exec_streg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         w: raw_w.clone(),
         off: off.clone(),
         threads: session.processors(),
+        fixed: OnceLock::new(),
     };
     let info_orig = prob_orig.oim_neg_h(&b_act);
     let (v_oim_act, oim_rank) = sym_invsym_pivoted(&info_orig, p_act);
@@ -11858,55 +11123,40 @@ pub(crate) fn predict_streg(
     let n_obs = session.dataset().n_obs();
     let mut values: Vec<Option<f64>> = vec![None; n_obs];
 
-    let eval_theta = |row: usize| -> Result<Option<f64>, SessionError> {
+    let coefficients = |columns: &[usize]| columns.iter().map(|&j| est.b[j]).collect::<Vec<f64>>();
+    let anc_b = coefficients(&anc_indices);
+    let anc_columns = 0..anc_b.len();
+    let mut anc_rows = XbRows::of_columns(&anc_design, session.dataset(), &anc_b, anc_columns);
+    let mut eval_theta = |row: usize| -> Result<Option<f64>, SessionError> {
         if !has_aux {
             return Ok(Some(0.0));
         }
         if is_scalar_aux {
             return Ok(scalar_theta.is_finite().then_some(scalar_theta));
         }
-        let Some(zrow) =
-            anc_design.evaluate_row(session.dataset(), row, UnseenLevelPolicy::Zero)?
-        else {
-            return Ok(None);
-        };
-        let th: f64 = anc_indices
-            .iter()
-            .zip(&zrow)
-            .map(|(&j, &zv)| zv * est.b[j])
-            .sum();
-        Ok(th.is_finite().then_some(th))
+        Ok(anc_rows.get(row)?.filter(|theta| theta.is_finite()))
     };
 
-    let eval_eta_and_x = |row: usize, x_full: &mut [f64]| -> Result<Option<f64>, SessionError> {
-        let Some(xrow) =
-            main_design.evaluate_row(session.dataset(), row, UnseenLevelPolicy::Zero)?
-        else {
+    let main_b = coefficients(&main_indices);
+    let main_columns = 0..main_b.len();
+    let mut main_rows = XbRows::of_columns(&main_design, session.dataset(), &main_b, main_columns);
+    let takes_offset = !nooffset && stat != StregPredStat::Stdp;
+    let offset = offset_var.as_deref().filter(|_| takes_offset);
+    let offset = offset.map(|name| data_of(session, name));
+    let eval_eta = |rows: &mut XbRows<'_>, row: usize| -> Result<Option<f64>, SessionError> {
+        let Some(xb) = rows.get(row)? else {
             return Ok(None);
         };
-        x_full.fill(0.0);
-        for (&dst, &xv) in main_indices.iter().zip(&xrow) {
-            x_full[dst] = xv;
-        }
-        let off = if !nooffset && stat != StregPredStat::Stdp {
-            if let Some(ref ov) = offset_var {
-                let Some(v) = num_at(session, ov, row) else {
-                    return Ok(None);
-                };
-                v
-            } else {
-                0.0
-            }
-        } else {
-            0.0
+        let off = match offset {
+            Some(data) => match number_of(data, row) {
+                Some(v) => v,
+                None => return Ok(None),
+            },
+            None => 0.0,
         };
-        let xb: f64 = main_indices
-            .iter()
-            .map(|&j| x_full[j] * est.b[j])
-            .sum::<f64>()
-            + off;
-        Ok(xb.is_finite().then_some(xb))
+        Ok(Some(xb + off).filter(|xb| xb.is_finite()))
     };
+    let [st, t, t0, d] = ["_st", "_t", "_t0", "_d"].map(|name| data_of(session, name));
 
     let cons_b = main_indices
         .iter()
@@ -11921,18 +11171,17 @@ pub(crate) fn predict_streg(
 
     match stat {
         StregPredStat::Scores => {
-            let mut x_full = vec![0.0; k];
             let mut score_cols: Vec<Vec<Option<f64>>> = vec![vec![None; n_obs]; targets.vars.len()];
             for (row, &active) in mask.iter().enumerate() {
-                if !active || num_at(session, "_st", row) == Some(0.0) {
+                if !active || number_of(st, row) == Some(0.0) {
                     continue;
                 }
-                let Some(t_v) = num_at(session, "_t", row) else {
+                let Some(t_v) = number_of(t, row) else {
                     continue;
                 };
-                let t0_v = num_at(session, "_t0", row).unwrap_or(0.0);
-                let d_v = num_at(session, "_d", row).unwrap_or(0.0);
-                let Some(eta) = eval_eta_and_x(row, &mut x_full)? else {
+                let t0_v = number_of(t0, row).unwrap_or(0.0);
+                let d_v = number_of(d, row).unwrap_or(0.0);
+                let Some(eta) = eval_eta(&mut main_rows, row)? else {
                     continue;
                 };
                 let Some(theta) = eval_theta(row)? else {
@@ -11950,6 +11199,7 @@ pub(crate) fn predict_streg(
                     score_cols[1][row] = Some(g_th);
                 }
             }
+            drop((main_rows, anc_rows));
             for (idx, ((vname, vty), vals)) in
                 targets.vars.iter().zip(score_cols.iter()).enumerate()
             {
@@ -11981,12 +11231,13 @@ pub(crate) fn predict_streg(
         | StregPredStat::MeanTime
         | StregPredStat::MedianLnTime
         | StregPredStat::MeanLnTime => {
-            let mut x_full = vec![0.0; k];
+            let covariance = Covariance::new(&est.v, k);
+            let mut x = Vec::new();
             for (row, &active) in mask.iter().enumerate() {
-                if !active || num_at(session, "_st", row) == Some(0.0) {
+                if !active || number_of(st, row) == Some(0.0) {
                     continue;
                 }
-                let Some(eta) = eval_eta_and_x(row, &mut x_full)? else {
+                let Some(eta) = eval_eta(&mut main_rows, row)? else {
                     continue;
                 };
                 let theta = if needs_theta {
@@ -11999,11 +11250,13 @@ pub(crate) fn predict_streg(
                 };
                 let val = match stat {
                     StregPredStat::Xb => Some(eta),
-                    StregPredStat::Stdp => Some(
-                        crate::estimation::discrete::quad_form(&x_full, &est.v, k, &main_indices)
-                            .max(0.0)
-                            .sqrt(),
-                    ),
+                    StregPredStat::Stdp => {
+                        main_rows.nonzeros(row, &mut x)?;
+                        for (column, _) in &mut x {
+                            *column = main_indices[*column];
+                        }
+                        Some(covariance.quad_form(&x, &main_indices).max(0.0).sqrt())
+                    }
                     StregPredStat::Hr => {
                         let eta_nc = eta - cons_b;
                         match (dist, metric) {
@@ -12130,7 +11383,6 @@ pub(crate) fn predict_streg(
                         | StregPredStat::Mgale
                         | StregPredStat::Deviance
                 );
-            let mut x_full = vec![0.0; k];
             let mut per_row_info: Vec<Option<(f64, f64, f64, f64)>> = vec![None; n_obs];
             for (row, slot) in per_row_info.iter_mut().enumerate() {
                 if restrict_esample && !esample.get(row).copied().unwrap_or(false) {
@@ -12139,15 +11391,15 @@ pub(crate) fn predict_streg(
                 if oos && !mask[row] {
                     continue;
                 }
-                if num_at(session, "_st", row) == Some(0.0) {
+                if number_of(st, row) == Some(0.0) {
                     continue;
                 }
-                let Some(t_v) = num_at(session, "_t", row) else {
+                let Some(t_v) = number_of(t, row) else {
                     continue;
                 };
-                let t0_v = num_at(session, "_t0", row).unwrap_or(0.0);
-                let d_v = num_at(session, "_d", row).unwrap_or(0.0);
-                let Some(eta) = eval_eta_and_x(row, &mut x_full)? else {
+                let t0_v = number_of(t0, row).unwrap_or(0.0);
+                let d_v = number_of(d, row).unwrap_or(0.0);
+                let Some(eta) = eval_eta(&mut main_rows, row)? else {
                     continue;
                 };
                 let Some(theta) = eval_theta(row)? else {
@@ -12195,10 +11447,10 @@ pub(crate) fn predict_streg(
                     if oos && !active {
                         continue;
                     }
-                    if num_at(session, "_st", row) == Some(0.0) {
+                    if number_of(st, row) == Some(0.0) {
                         continue;
                     }
-                    let Some(tv) = num_at(session, "_t", row) else {
+                    let Some(tv) = number_of(t, row) else {
                         continue;
                     };
                     let key = cell_key(session, idv, row);
@@ -12262,6 +11514,7 @@ pub(crate) fn predict_streg(
         }
     }
 
+    drop((main_rows, anc_rows));
     let label = match stat {
         StregPredStat::MedianTime => "Predicted median _t",
         StregPredStat::MeanTime => "Predicted mean _t",
@@ -12312,13 +11565,27 @@ mod tests {
 
     #[test]
     fn compact_type_picks_smallest_exact_storage() {
-        assert_eq!(
-            compact_type(&[Some(0.0), Some(24.0)]),
-            StataStorageType::Byte
-        );
-        assert_eq!(compact_type(&[Some(1000.0)]), StataStorageType::Int);
-        assert_eq!(compact_type(&[Some(2.5)]), StataStorageType::Double);
-        assert_eq!(compact_type(&[None, Some(1e7)]), StataStorageType::Long);
+        let of = |values: &[f64]| compact_type(values.iter().copied());
+        assert_eq!(of(&[0.0, 24.0]), StataStorageType::Byte);
+        assert_eq!(of(&[1000.0]), StataStorageType::Int);
+        assert_eq!(of(&[2.5]), StataStorageType::Double);
+        assert_eq!(of(&[1e7]), StataStorageType::Long);
+        assert_eq!(of(&[]), StataStorageType::Byte);
+        assert_eq!(of(&[f64::NAN]), StataStorageType::Double);
+        assert_eq!(of(&[f64::INFINITY]), StataStorageType::Double);
+        assert_eq!(of(&[-127.0]), StataStorageType::Byte);
+        assert_eq!(of(&[-128.0, 32_740.0]), StataStorageType::Int);
+        assert_eq!(of(&[32_741.0]), StataStorageType::Long);
+        assert_eq!(of(&[2_147_483_620.0]), StataStorageType::Long);
+        assert_eq!(of(&[2_147_483_621.0]), StataStorageType::Double);
+        assert_eq!(of(&[-2_147_483_648.0]), StataStorageType::Double);
+        assert_eq!(of(&[1e300]), StataStorageType::Double);
+        for largest in [100.0, 32_740.0, 2_147_483_620.0, 0.5, 8.9e307, 9.1e307] {
+            let values = [largest, f64::NAN, 0.0, -7.0];
+            let storage = of(&[largest, 0.0, -7.0]);
+            let wanted = crate::estimation::rolling::f64_to_column(storage, &values);
+            assert_eq!(compact_column(storage, &values), wanted);
+        }
     }
 
     /// The one-pass sums against a scan of all records at every failure time, for ties, delayed entry,
@@ -12501,62 +11768,6 @@ mod tests {
         };
         let ll = p.loglik(&[0.0]);
         assert!((ll + (3.0f64.ln() + 2.0f64.ln())).abs() < 1e-12);
-    }
-
-    #[test]
-    fn risk_sweep_matches_a_scan_of_every_record() {
-        let mut state = 20_261_225_u64;
-        let mut draw = |m: u64| {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (state >> 33) % m
-        };
-        for case in 0..400 {
-            let n = 1 + draw(40) as usize;
-            let grid = 1 + draw(25);
-            // Ties, delayed entry, `t0 >= t`, negative and signed-zero times, integer weights.
-            let recs: Vec<StRecord> = (0..n)
-                .map(|_| {
-                    let t = draw(grid) as f64 - 2.0;
-                    let t0 = match draw(4) {
-                        0 => draw(grid) as f64 - 2.0,
-                        1 => -0.0,
-                        _ => 0.0,
-                    };
-                    let t = if t == 0.0 && draw(2) == 0 { -0.0 } else { t };
-                    (draw(3) as usize, t0, t, draw(2) == 0, 1.0 + draw(4) as f64)
-                })
-                .collect();
-            let mut times: Vec<f64> = recs.iter().filter(|_| draw(4) > 0).map(|r| r.2).collect();
-            times.sort_by(f64::total_cmp);
-            times.dedup();
-            let mut sweep = RiskSweep::new(recs.iter().copied(), 3).expect("integer weights");
-            for t in times {
-                sweep.advance(t);
-                let (mut at_risk, mut fail, mut lost) = ([0.0; 3], [0.0; 3], [0.0; 3]);
-                for &(g, t0, ti, d, w) in &recs {
-                    if t0 < t && ti >= t {
-                        at_risk[g] += w;
-                    }
-                    if ti == t {
-                        if d {
-                            fail[g] += w;
-                        } else {
-                            lost[g] += w;
-                        }
-                    }
-                }
-                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-                assert_eq!(bits(&sweep.at_risk), bits(&at_risk), "case {case}, t {t}");
-                assert_eq!(bits(&sweep.fail), bits(&fail), "case {case}, t {t}");
-                assert_eq!(bits(&sweep.lost), bits(&lost), "case {case}, t {t}");
-            }
-        }
-        // Totals that are not exact keep the scan in record order.
-        for w in [0.5, 1.1, 9_007_199_254_740_992.0] {
-            assert!(RiskSweep::new([(0, 0.0, 1.0, true, w)].into_iter(), 1).is_none());
-        }
     }
 
     #[test]

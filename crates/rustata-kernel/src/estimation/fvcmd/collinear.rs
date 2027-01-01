@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::{Comp, ExpTerm, RMCOLL_TOL, comp_values, level_key, source_of, term_values};
+use super::{Comp, ExpTerm, RMCOLL_TOL, comp_values_at, level_key, source_of, term_values_at};
 use crate::session::{SessionError, StataSession};
 
 /// A column is as good as zero if its root mean square is not above this.
@@ -37,7 +37,7 @@ const SAFE_SQUARES: std::ops::RangeInclusive<f64> = 1e-100..=1e100;
 pub(super) struct Screen<'a> {
     pub(super) session: &'a StataSession,
     pub(super) rows: &'a [usize],
-    /// The weight of every observation of the data.
+    /// The weight of each of these rows.
     pub(super) weights: &'a [f64],
     pub(super) wsum: f64,
     pub(super) noconstant: bool,
@@ -67,14 +67,14 @@ impl Screen<'_> {
             return Vec::new();
         }
         let norm = self.wsum.sqrt();
-        let rows = self.rows.iter();
-        vec![rows.map(|&r| self.weights[r].sqrt() / norm).collect()]
+        let weights = self.weights.iter();
+        vec![weights.map(|weight| weight.sqrt() / norm).collect()]
     }
 
-    /// The column of a term in the sample.
+    /// The column of a term with these `values` in the rows of the sample.
     pub(super) fn column(&self, values: &[Option<f64>]) -> Vec<f64> {
-        let rows = self.rows.iter();
-        rows.map(|&r| self.weights[r].sqrt() * values[r].unwrap_or(0.0))
+        let rows = self.weights.iter().zip(values);
+        rows.map(|(weight, value)| weight.sqrt() * value.unwrap_or(0.0))
             .collect()
     }
 
@@ -94,7 +94,7 @@ impl Screen<'_> {
         let mut basis = self.constant();
         let mut answers = Vec::with_capacity(terms.len());
         for term in terms {
-            let mut v = self.column(&term_values(self.session, term)?);
+            let mut v = self.column(&term_values_at(self.session, term, self.rows)?);
             let orig = norm(&v);
             take_out(&basis, &mut v);
             let rest = norm(&v);
@@ -236,13 +236,13 @@ struct Levels {
 
 impl Levels {
     fn new(screen: &Screen, comp: &Comp) -> Option<Self> {
-        let values = comp_values(screen.session, comp).ok()?;
+        let values = comp_values_at(screen.session, comp, screen.rows).ok()?;
         // The numbers of 0, 1, 2, ... are in a table as well, which is faster than the map
         let mut small: Vec<u32> = Vec::new();
         let mut numbers: HashMap<u64, u32> = HashMap::new();
         let mut of_row = Vec::with_capacity(screen.rows.len());
-        for &row in screen.rows {
-            let level = values[row]?;
+        for level in values {
+            let level = level?;
             let place = ((0.0..TABLE_LEVELS).contains(&level) && level.fract() == 0.0)
                 .then_some(level as usize);
             if let Some(&number) = place.and_then(|place| small.get(place))
@@ -326,7 +326,7 @@ impl<'a> Design<'a> {
     }
 
     fn read_values(&mut self, screen: &Screen) -> Option<()> {
-        let is_unweighted = screen.rows.iter().all(|&r| screen.weights[r] == 1.0);
+        let is_unweighted = screen.weights.iter().all(|&weight| weight == 1.0);
         for at in 0..self.families.len() {
             let (done, rest) = self.families.split_at_mut(at);
             let family = &mut rest[0];
@@ -343,13 +343,13 @@ impl<'a> Design<'a> {
             }
             let mut values = vec![1.0; screen.rows.len()];
             for comp in continuous() {
-                let factor = comp_values(screen.session, comp).ok()?;
-                for (value, &row) in values.iter_mut().zip(screen.rows) {
-                    *value *= factor[row]?;
+                let factor = comp_values_at(screen.session, comp, screen.rows).ok()?;
+                for (value, factor) in values.iter_mut().zip(factor) {
+                    *value *= factor?;
                 }
             }
-            for (value, &row) in values.iter_mut().zip(screen.rows) {
-                *value *= screen.weights[row].sqrt();
+            for (value, weight) in values.iter_mut().zip(screen.weights) {
+                *value *= weight.sqrt();
             }
             // Infinity is not zero in the rows outside of a cell: 0 x infinity is not a number
             if !values.iter().all(|value| value.is_finite()) {
@@ -942,11 +942,12 @@ mod tests {
                     continue;
                 }
                 let weights = weights(&mut random, n);
+                let weights: Vec<f64> = rows.iter().map(|&row| weights[row]).collect();
                 let screen = Screen {
                     session: &s,
                     rows: &rows,
                     weights: &weights,
-                    wsum: rows.iter().map(|&row| weights[row]).sum(),
+                    wsum: weights.iter().sum(),
                     noconstant: random.below(4) == 0,
                 };
                 let expansion = expand(&s, &text, &sample);

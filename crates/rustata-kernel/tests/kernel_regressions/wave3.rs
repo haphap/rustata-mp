@@ -324,7 +324,7 @@ capture assert 1 == 1
     assert!(svg.contains("Edited X"), "svg missing x title");
     assert!(svg.contains("Edited Y"), "svg missing y title");
     assert!(svg.contains("rs-gr-edit-line"), "svg missing added line");
-    assert!(svg.contains("stroke=\"#d62728\""), "svg missing red stroke");
+    assert!(svg.contains("stroke=\"#ff0000\""), "svg missing red stroke");
     assert!(svg.contains("stroke-dasharray=\"6 3\""), "svg missing dash");
     assert!(
         svg.contains("Peak annotation"),
@@ -740,7 +740,8 @@ tw area y x, cmiss(n) name(a_cmiss_n, replace)
     assert!(!a_y.metadata.contains_key("subpath_starts"));
     assert!(a_n.metadata.contains_key("subpath_starts"));
     let a_y_svg = a_y.svg.as_deref().unwrap();
-    assert!(a_y_svg.contains("fill=\"#1a476f\""));
+    // Black-box Stata 19.5: navy with half the intensity.
+    assert!(a_y_svg.contains("fill=\"#8da3b7\""));
     assert!(a_y_svg.contains("stroke=\"#c10534\""));
 }
 
@@ -1693,9 +1694,11 @@ gen double x4 = 0.6 * x3 + rnormal()
 pca x1 x2 x3 x4, comp(3)
 rotate, varimax comp(2)
 predict double pr*
-confirm variable pr1 pr2
-capture confirm variable pr3
-scalar rc_pr3 = _rc
+confirm variable pr1 pr2 pr3
+predict double pn*, norotated
+generate double third = abs(pr3 - pn3)
+summarize third
+scalar third_moved = r(max)
 
 pca x1 x2 x3 x4, comp(2)
 predict double pu1 double pu2
@@ -1718,7 +1721,8 @@ end
 "#,
         )
         .unwrap();
-    assert_eq!(sc(&session, "rc_pr3"), Some(111.0));
+    // The component that is not rotated keeps its scores, as in Stata.
+    assert_eq!(sc(&session, "third_moved"), Some(0.0));
     assert!(sc(&session, "ev_v1").unwrap() > sc(&session, "ev_v2").unwrap());
     assert!(sc(&session, "ev_p1").unwrap() > sc(&session, "ev_p2").unwrap());
     let od = sc(&session, "oblique_diff");

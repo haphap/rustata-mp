@@ -1,0 +1,111 @@
+# Builds and tests a pull request from a fork, offline and without Stata. This runs the contributor's
+# code, and the contributor can change this file as well. So it gets no secret and a token that can
+# only read, and a green result is a help for the contributor and the reviewer, not a proof. What
+# has to hold is checked by external-pr-guard.yml.
+#
+# GitHub starts it only after a maintainer's approval for every outside contributor (Settings >
+# Actions > General > "Require approval for all external contributors"). Keep that setting.
+#
+# No cache, neither read nor written: the caches of the release builds take up 8 of the 10 GB that
+# GitHub keeps for a repository, and one of a pull request would push them out.
+#
+# Size: GitHub's machine usually has 15 GB of memory and plenty of disk, but release builds have met
+# ones with 8 GB and 14 GB. Measured with 4 cores and 8 GB, every job below fits. In one job they
+# would not: cargo compiles the kernel and its unit tests side by side, at 5 to 7 GB each, and both
+# `cargo clippy` and `cargo test` for the whole workspace ran out of memory. So clippy compiles one
+# crate at a time, and the unit tests of the kernel have a job of their own. The jobs leave 2, 3 and
+# 6 GB in `target`. Tests that need Stata or the files of a published paper skip themselves.
+name: External pull request checks
+
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: external-pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: ${{ matrix.name }}
+    if: github.event.pull_request.head.repo.fork == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Format, lints and guard tests
+            run: |
+              cargo fmt --all -- --check
+              scripts/test-pr-guard.sh
+              CARGO_BUILD_JOBS=1 cargo clippy --locked --workspace --all-targets -- -D warnings
+          - name: Unit tests of the kernel
+            run: |
+              cargo test --locked -p rustata-kernel --lib
+          - name: All other tests
+            # The test harness runs each do-file in a bubblewrap sandbox. Ubuntu forbids the
+            # namespaces of such a sandbox by default; `-e` is for a kernel without that setting. The
+            # fourth line tries one.
+            run: |
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends bubblewrap
+              sudo sysctl -e -w kernel.apparmor_restrict_unprivileged_userns=0
+              bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net --unshare-pid true
+              cargo test --locked --no-fail-fast --workspace --exclude rustata-kernel
+              cargo test --locked --no-fail-fast -p rustata-kernel --test '*'
+              cargo test --locked -p rustata-kernel --doc
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Add swap, and make room on a small disk
+        run: |
+          if (($(df --output=avail --block-size=1G / | tail -n 1) < 30)); then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          fi
+          sudo fallocate -l 8G /swapfile-rustata
+          sudo chmod 600 /swapfile-rustata
+          sudo mkswap /swapfile-rustata
+          sudo swapon /swapfile-rustata
+          df -h / && free -h
+
+      - uses: dtolnay/rust-toolchain@eecf45b96324731e2a3f6b1c1978aed2ee5e57db # 1.94.1
+        with:
+          components: clippy, rustfmt
+
+      - name: ${{ matrix.name }}
+        run: ${{ matrix.run }}
+
+      - name: Disk and memory at the end
+        if: always()
+        run: df -h / && free -h
+
+  # On every pull request, not only after a change in ui/: these tests also read fixtures and sources
+  # from outside that folder, and they take about a minute.
+  ui:
+    name: Build and tests of ui/
+    if: github.event.pull_request.head.repo.fork == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: npx vitest run

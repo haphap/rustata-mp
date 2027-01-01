@@ -2,14 +2,14 @@
 //! and `fixreg-core`'s Stata-oriented [`fixreg_core::Session`] API.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 use faer::Mat;
 use fixreg_core::api::{Ctx, FactorValues, RfError, WeightKind as FrWeightKind};
 
 use crate::dataset::{ColumnData, StataDataset, StrLValue};
 use crate::estimation::factor::{FittedDesignSpec, borrow_finite_column};
-use crate::estimation::result::{AbsorbedFeEstimate, FeGroupKey, FeKeyAtom};
+use crate::estimation::product_factor::{doubt, has_used_blocks, is_in_doubt};
+use crate::estimation::result::{AbsorbedFeEstimate, GroupEffects};
 use crate::estimation::sample::WeightKind;
 use crate::session::{CancelToken, SessionError, StataSession};
 
@@ -54,7 +54,7 @@ impl OwnedFactorValues {
 }
 
 #[inline]
-fn is_identity_rows(kept_rows: &[usize], n_obs: usize) -> bool {
+pub(crate) fn is_identity_rows(kept_rows: &[usize], n_obs: usize) -> bool {
     kept_rows.len() == n_obs && kept_rows.iter().enumerate().all(|(i, &r)| r == i)
 }
 
@@ -213,8 +213,16 @@ fn discard_log(_: &str) {}
 /// `fixreg-core` solver context whose `interrupt` polls `cancel` (the session's
 /// [`CancelToken`]): a cancellation aborts the solver between kernels and iterations with
 /// [`RfError::Interrupted`], reported as [`SessionError::interrupted`] (`_rc = 1`).
+///
+/// A fit on a thread of a pool, such as a repetition, starts no threads of its own: the others
+/// are busy with the other fits.
 #[must_use]
 pub fn make_ctx(cancel: &CancelToken, threads: usize) -> Ctx<'_> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let threads = match rayon::current_thread_index() {
+        Some(_) => 1,
+        None => threads,
+    };
     Ctx {
         threads,
         verbose: 0,
@@ -233,7 +241,7 @@ pub fn with_interrupt_rollback<T>(
     let snapshot = session.estimation_snapshot();
     let result = run(session);
     if let Err(err) = &result
-        && err.is_interrupted()
+        && (err.is_interrupted() || is_in_doubt())
     {
         session.restore_estimation_snapshot(snapshot);
     }
@@ -311,53 +319,24 @@ pub fn embed_fixreg_b_v(
     Ok((b_full, v_full))
 }
 
-/// Build an [`AbsorbedFeEstimate`] mapping group keys to estimated FE values from a
-/// solver-kept per-observation FE vector (`len() == solver_orig_rows.len()`).
-pub fn build_absorbed_fe_map(
+/// The effects of the groups of `group_var`, for `predict`. `first_rows` has a row of each group.
+pub(crate) fn absorbed_group_effects(
     dataset: &StataDataset,
-    group_vars: Vec<String>,
-    slope_var: Option<String>,
-    saved_var: Option<String>,
-    solver_orig_rows: &[usize],
-    fe_values: &[f64],
+    group_var: String,
+    first_rows: &[usize],
+    effects: &[f64],
 ) -> Result<AbsorbedFeEstimate, SessionError> {
-    let mut group_values: BTreeMap<FeGroupKey, f64> = BTreeMap::new();
-    let var_refs: Vec<_> = group_vars
-        .iter()
-        .map(|name| {
-            dataset
-                .variable(name)
-                .ok_or_else(|| SessionError::runtime(111, format!("variable {name} not found")))
-        })
-        .collect::<Result<_, _>>()?;
-
-    for (&orig_row, &val) in solver_orig_rows.iter().zip(fe_values.iter()) {
-        if !val.is_finite() {
-            continue;
-        }
-        let mut atoms = Vec::with_capacity(var_refs.len());
-        let mut ok = true;
-        for var in &var_refs {
-            let Some(cell) = var.data().get(orig_row) else {
-                ok = false;
-                break;
-            };
-            let Some(atom) = FeKeyAtom::from_stata_value(&cell) else {
-                ok = false;
-                break;
-            };
-            atoms.push(atom);
-        }
-        if ok {
-            group_values.entry(FeGroupKey::Tuple(atoms)).or_insert(val);
-        }
-    }
-
+    let variable = dataset
+        .variable(&group_var)
+        .ok_or_else(|| SessionError::runtime(111, format!("variable {group_var} not found")))?;
+    let (rows, effects): (Vec<usize>, Vec<f64>) = (first_rows.iter().zip(effects))
+        .filter(|(_, effect)| effect.is_finite())
+        .unzip();
     Ok(AbsorbedFeEstimate {
-        group_vars,
-        slope_var,
-        saved_var,
-        group_values,
+        group_vars: vec![group_var],
+        slope_var: None,
+        saved_var: None,
+        group_values: GroupEffects::from_cells(variable.data().gather_rows(&rows), effects),
     })
 }
 
@@ -387,6 +366,12 @@ fn linked_blocks(m: usize, linked: impl Fn(usize, usize) -> bool) -> Vec<Vec<usi
 /// Compute scale-invariant numerical rank of a symmetric row-major `k × k` covariance matrix `V`.
 #[must_use]
 pub fn scale_invariant_rank_row_major(v: &[f64], k: usize) -> usize {
+    if has_used_blocks() {
+        return super::ml_common::certain_rank(v, k).unwrap_or_else(|| {
+            doubt();
+            0
+        });
+    }
     let active: Vec<(usize, f64)> = (0..k)
         .filter_map(|i| {
             let d = v[i * k + i];

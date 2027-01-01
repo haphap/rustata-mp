@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use super::dense::regularization;
 use crate::error::RfError;
 use crate::operator::Csr;
-use crate::par::{CHUNK, Pool, alloc_uninit, assume_init};
+use crate::par::{CHUNK, Pool, alloc_uninit, assume_init, held};
 use crate::structure::split_bounds;
 
 pub struct SparseChol {
@@ -295,6 +295,18 @@ impl SparseChol {
     /// Entries of the factor L (the solve streams them twice per right-hand side).
     pub fn len_val(&self) -> usize {
         self.symbolic.len_val()
+    }
+
+    /// Bytes of the factor and its pattern, that of L estimated.
+    pub fn bytes(&self) -> usize {
+        let known = held(&self.values) + held(&self.col_ptr) + held(&self.row_idx) + held(&self.scale);
+        let of_symbolic = match self.symbolic.raw() {
+            SymbolicCholeskyRaw::Simplicial(s) => s.row_idx().len() + s.col_ptr().len(),
+            // Also the elimination order of the supernodes, and where their rows lie.
+            SymbolicCholeskyRaw::Supernodal(s) => s.row_idx().len() + 6 * s.n_supernodes(),
+        };
+        // The permutation and its inverse.
+        known + 4 * (of_symbolic + 2 * self.scale.len())
     }
 
     /// sum_j (entries of column j of L)^2: the multiply-add count of the numeric factorization.

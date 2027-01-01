@@ -263,6 +263,7 @@ impl MemoryFs {
         replace: bool,
         create_parents: bool,
     ) -> io::Result<()> {
+        super::write_file::write_waiting(Some(path));
         let norm = Self::normalize(&self.root, path);
         let mut guard = self.write_lock();
         if guard.dirs.contains(&norm) {
@@ -294,6 +295,12 @@ impl MemoryFs {
 
     /// Append bytes to `path`, creating it if missing (parent directory must exist).
     pub fn append_bytes(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        super::write_file::write_waiting(Some(path));
+        self.append_waiting(path, bytes)
+    }
+
+    /// [`Self::append_bytes`] for the text of `file write` itself.
+    pub(super) fn append_waiting(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let norm = Self::normalize(&self.root, path);
         let mut guard = self.write_lock();
         if guard.dirs.contains(&norm) {
@@ -347,6 +354,7 @@ impl MemoryFs {
 
     /// Remove a regular file.
     pub fn remove_file(&self, path: &Path) -> io::Result<()> {
+        super::write_file::write_waiting(Some(path));
         let norm = Self::normalize(&self.root, path);
         let mut guard = self.write_lock();
         if guard.files.remove(&norm).is_some() {

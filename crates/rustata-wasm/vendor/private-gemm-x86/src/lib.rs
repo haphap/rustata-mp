@@ -94,6 +94,15 @@ unsafe fn pack_rhs(dst: *mut (), src: *const (), depth: usize, nr: usize, rs: is
 	}
 }
 
+/// Empties the upper halves of the vector registers, which the assembly leaves in use.
+///
+/// As long as one of them is, the processor keeps it at every SSE instruction, and ordinary loops of
+/// this thread take up to three times as long. The compiler ends its own AVX functions like this.
+#[target_feature(enable = "avx")]
+unsafe fn zeroupper() {
+	core::arch::x86_64::_mm256_zeroupper();
+}
+
 #[inline(always)]
 pub unsafe fn call_microkernel(
 	microkernel: unsafe extern "C" fn(),
@@ -872,6 +881,7 @@ unsafe impl Millikernel for MilliPar {
 			loop {
 				let tid = gtid.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 				if tid >= n {
+					zeroupper();
 					return;
 				}
 				let milli = { milli }.0;
@@ -1516,6 +1526,7 @@ pub unsafe fn gemm(
 			f();
 		}
 	});
+	unsafe { zeroupper() };
 }
 
 pub unsafe fn kernel(

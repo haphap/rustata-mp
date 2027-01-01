@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "case_id": "infix_dictionary_comments_depend_on_earlier_lines",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 0,
+      "variables": [],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "infix using c, clear -> 198 0 0 0\ninfix using c, clear -> 198 0 0 0\ninfix using c, clear -> 614 0 0 0\ninfix using c, clear -> 614 0 0 0\ninfix using c, clear -> 614 0 0 0\ninfix using c, clear -> 198 0 0 0\ninfix using c, clear -> 198 0 0 0\ninfix using c, clear -> 614 0 0 0\ninfix using c, clear -> 198 0 0 0\n",
+    "output_files": {},
+    "completed": true
+  }
+}

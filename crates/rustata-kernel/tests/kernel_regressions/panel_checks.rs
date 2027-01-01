@@ -90,3 +90,38 @@ fn repeated_times_are_reported_before_short_steps() {
         assert!(err.to_string().contains(message), "{script}: {err}");
     }
 }
+
+/// Each group of `by` runs on a copy of its rows, where the panels that `i()` declares would be lost.
+/// Stata runs it; here it stops before the first group, in any spelling.
+#[test]
+fn xtsum_with_panels_stops_under_by() {
+    for call in [
+        "bysort t: xtsum id, i(t)",
+        "by t, sort: xtsum id if _n <= 3, i(t)",
+        "bysort t, rc0: xtsum id, i(t)",
+        "quietly bysort t: xtsum id, i()",
+        "bysort t: xtsum id, , if id > 0,i(t)",
+        "bysort t: xtsum id,,,i(t)",
+    ] {
+        let mut session = StataSession::new(std::env::temp_dir());
+        session
+            .run_script(&format!("{PANELS}xtset id t"))
+            .expect("panels");
+        let err = session.run_script(call).expect_err(call);
+        assert_eq!(err.rc(), 199, "{call}: {err}");
+        assert_eq!(session.dataset().ts_panel(), Some("id"), "{call}");
+    }
+    // What only looks like the option.
+    for call in [
+        "bysort t: xtsum id",
+        "bysort t: xtsum id, , if i == 1",
+        "bysort t: xtsum id, , if s != \"(\"",
+        "bysort t: xtsum id, , if s == \"a i b\"",
+        "bysort t, rc0: xtsum id, bad(",
+    ] {
+        let data = format!("{PANELS}xtset id t\ngen i = 1\ngen s = \"a i b\"\n{call}");
+        StataSession::new(std::env::temp_dir())
+            .run_script(&data)
+            .unwrap_or_else(|err| panic!("{call}: {err}"));
+    }
+}

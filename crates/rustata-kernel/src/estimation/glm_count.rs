@@ -23,43 +23,53 @@
 //! ([`MlEvaluator`]), so `e(V)` can carry another one than `e(phi)`.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
 
-use rustata_mata::linalg::QuadSum;
 use rustata_mata::opt_core::{
-    EvalOutput, OptConfig, OptEvaluator, OptTechnique, SingularHMethod, TechniqueSchedule,
-    optimize_derivative,
+    EvalOutput, OptConfig, OptEvaluator, OptResult, OptTechnique, SingularHMethod,
+    TechniqueSchedule, optimize_derivative,
 };
+use rustata_mata::vmath;
 use statrs::distribution::{Continuous, ContinuousCDF, Normal};
 use statrs::function::gamma::{digamma, ln_gamma};
 
 use crate::commands::split_options;
-use crate::dataset::StataNum;
 use crate::dataset::ts_ops::with_ts_columns;
-use crate::estimation::design_rows::{DesignRows, TASK_ROWS, likelihood_threads};
+use crate::dataset::{ColumnData, StataNum, StataVariable};
+use crate::estimation::count_rows::{Counts, ln_factorials};
+use crate::estimation::design_rows::{DesignRows, likelihood_threads};
 use crate::estimation::factor::{FittedColumnSpec, FittedComponent, UnseenLevelPolicy};
 use crate::estimation::ml::free_beside_others;
 use crate::estimation::ml_common::{
-    MlDerivs, MlFit, MlProblem, ModelData, ModelDataSpec, Technique, VceSpec, abbrev,
+    Bread, MlDerivs, MlFit, MlProblem, ModelData, ModelDataSpec, Technique, VceSpec, abbrev,
     build_model_data, chi2_tail, cluster_groups, effective_n, embed, gather_x, invert_sym,
     is_ignorable_ml_option, kept_values, maximize, maximize_as_ml, opg_variance, parse_iterate,
-    parse_vce, put, put_macros, put_weight_macros, sandwich_rows, screen_collinear_with_threads,
-    sym_invsym_pivoted, wald,
+    parse_vce, put, put_macros, put_weight_macros, rank_of_pivots, sandwich_rows,
+    screen_collinear_with_threads, sym_invsym_pivoted, wald,
 };
 use crate::estimation::ml_constraints::{Restricted, is_constraints};
 use crate::estimation::predict::{
     add_prediction_variable, parse_predict_targets, predict_head_and_mask,
 };
 use crate::estimation::probit::{build_omitted_screen_cols, screen_column_float32};
+use crate::estimation::product_factor::{Decisions, SparseInverse, all_cells, settle};
 use crate::estimation::result::{DisplayOptions, EstimationResult, PredictionLink};
+use crate::estimation::row_blocks::{Ahead, LookAhead, ROWS};
 use crate::estimation::sample::{SampleIndexMap, WeightKind};
 use crate::estimation::selection_multi::MlTolerances;
-use crate::parallel::for_each_task;
+use crate::estimation::xb_rows::{Covariance, XbRows};
 use crate::runtime::ado_loader::{
     VarlistRules, expand_varlist, resolve_var_abbrev, split_option_tokens,
 };
 use crate::runtime::expr::{Expr, eval_expr, parse_expr};
 use crate::session::{SessionError, StataSession, format_macro_number};
+
+mod dispersion;
+mod rows;
+
+use self::dispersion::NbMlDispProblem;
+use self::rows::GlmDerivs;
 
 fn std_normal() -> Normal {
     Normal::new(0.0, 1.0).expect("standard normal")
@@ -539,30 +549,21 @@ struct GlmProblem<'a> {
     limits: bool,
     /// Threads for the passes over the rows; the sums take the rows in their order.
     threads: usize,
+    /// The last row without a likelihood.
+    refused: AtomicUsize,
+    /// The observed information that was computed last.
+    known: Mutex<Option<Known>>,
+}
+
+/// The observed information at the coefficients `b`.
+struct Known {
+    b: Vec<f64>,
+    information: Vec<f64>,
 }
 
 impl GlmProblem<'_> {
     fn n(&self) -> usize {
         self.y.len()
-    }
-
-    /// `row(i)` for all rows, or `None` if that is one of them.
-    fn each_row<T: Copy + Default + Send>(
-        &self,
-        row: impl Fn(usize) -> Option<T> + Sync,
-    ) -> Option<Vec<T>> {
-        let mut out = vec![T::default(); self.n()];
-        let failed = AtomicBool::new(false);
-        let tasks = out.chunks_mut(TASK_ROWS).enumerate().collect();
-        for_each_task(self.threads, tasks, |(task, out)| {
-            for (k, out) in out.iter_mut().enumerate() {
-                match row(task * TASK_ROWS + k) {
-                    Some(value) => *out = value,
-                    None => return failed.store(true, Ordering::Relaxed),
-                }
-            }
-        });
-        (!failed.into_inner()).then_some(out)
     }
 
     /// Linear predictor at `b` as a function of the row.
@@ -578,28 +579,6 @@ impl GlmProblem<'_> {
             true => limited_mean(&self.family, self.link, eta, self.m[i]),
             false => (self.link.mu(eta, self.m[i]), eta),
         }
-    }
-
-    fn limited_means(&self, b: &[f64]) -> Vec<f64> {
-        let eta = self.eta(b);
-        (0..self.n())
-            .map(|i| self.limited_mean(i, eta(i)).0)
-            .collect()
-    }
-
-    /// Deviance and Pearson statistic at the means of the rows.
-    fn fit_statistics(&self, mus: &[f64]) -> [f64; 2] {
-        let mut sums = [0.0; 2];
-        for (i, &mu) in mus.iter().enumerate() {
-            let (v, _) = self.family.variance(mu, self.m[i]);
-            // Black-box: a gamma outcome of 0 or below has no deviance, and the sum leaves it out.
-            let deviance = self.family.deviance(self.y[i], mu, self.m[i]);
-            if deviance.is_finite() || self.y[i] > 0.0 {
-                sums[0] += self.w[i] * deviance;
-            }
-            sums[1] += self.w[i] * (self.y[i] - mu) * (self.y[i] - mu) / v;
-        }
-        sums
     }
 
     /// A binomial model with its canonical link. The general formulas for the weights cancel to the
@@ -691,21 +670,6 @@ impl GlmProblem<'_> {
         }
     }
 
-    /// Weight of row `i` in the expected information. Black-box Stata 19.5: the mean has no limits
-    /// here, so the weight can be negative. A row without a finite weight adds nothing.
-    fn expected_weight(&self, i: usize, eta: f64) -> f64 {
-        let m = self.m[i];
-        let mu = self.link.mu(eta, m);
-        let (v, _) = self.family.variance(mu, m);
-        let (g1, _) = self.link.derivs(mu, eta, m);
-        let weight = 1.0 / (v * g1 * g1);
-        match weight.is_finite() {
-            true if self.is_logit() => v,
-            true => weight,
-            false => 0.0,
-        }
-    }
-
     fn obs_terms(&self, i: usize, eta: f64) -> Option<(f64, f64, f64, f64)> {
         self.obs_terms_inner(i, eta, false)
     }
@@ -750,65 +714,16 @@ impl GlmProblem<'_> {
         s.is_finite().then_some([term, w * s, w * w_oim])
     }
 
-    /// The sum of the likelihood `terms`, as Stata adds them: in quad precision. With `s2` they are
-    /// those of the gaussian density with this variance.
-    fn total(&self, terms: impl Iterator<Item = f64>, s2: Option<f64>) -> f64 {
-        let mut ll = QuadSum::default();
-        let level = s2.map(|s2| (s2, 0.5 * (2.0 * std::f64::consts::PI * s2).ln()));
-        for (term, w) in terms.zip(&self.w) {
-            ll.add(level.map_or(term, |(s2, level)| term / s2 - w * level));
-        }
-        ll.value()
-    }
-
-    /// The log likelihood at `b`; see [`Self::total`] for `s2`.
-    fn scaled_loglik(&self, b: &[f64], s2: Option<f64>) -> f64 {
-        let eta = self.eta(b);
-        let terms = self.each_row(|i| self.loglik_term(i, eta(i)));
-        terms.map_or(f64::NEG_INFINITY, |terms| self.total(terms.into_iter(), s2))
-    }
-
-    /// [`Self::scaled_loglik`] with its derivatives, of which `phi` divides the gradient alone.
-    fn scaled_derivs(&self, b: &[f64], phi: Option<f64>, s2: Option<f64>) -> MlDerivs {
-        let p = self.p;
-        let mut grad = vec![0.0; p];
-        let eta = self.eta(b);
-        let Some(rows) = self.each_row(|i| self.derivs_terms(i, eta(i), phi)) else {
-            return MlDerivs {
-                ll: f64::NEG_INFINITY,
-                grad,
-                neg_h: vec![0.0; p * p],
-            };
-        };
-        for (i, [_, ws, _]) in rows.iter().enumerate() {
-            self.x.add_row(i, *ws, 1.0, &mut grad);
-        }
-        let ll = self.total(rows.iter().map(|[term, ..]| *term), s2);
-        let h_row_w: Vec<f64> = rows.into_iter().map(|[.., wh]| wh).collect();
-        let neg_h = self.x.weighted_xtx(&h_row_w);
-        MlDerivs { ll, grad, neg_h }
-    }
-
     fn scores(&self, b: &[f64]) -> DesignRows<'static> {
-        let eta = self.eta(b);
-        let score = |i| self.obs_terms(i, eta(i)).map_or(0.0, |(s, ..)| s);
-        let s = self.each_row(|i| Some(score(i))).unwrap_or_default();
-        self.x.scaled(&s, 1)
+        self.x.scaled(&self.row_scores(b), 1)
     }
 
     fn information(&self, b: &[f64], expected: bool) -> Vec<f64> {
-        let eta = self.eta(b);
-        let weight = |i: usize| {
-            let weight = if expected {
-                self.expected_weight(i, eta(i))
-            } else {
-                let terms = self.obs_terms_inner(i, eta(i), true);
-                terms.map_or(0.0, |(_, w_oim, ..)| w_oim)
-            };
-            self.w[i] * weight
-        };
-        let row_w = self.each_row(|i| Some(weight(i))).unwrap_or_default();
-        self.x.weighted_xtx(&row_w)
+        if expected {
+            self.expected_information(b)
+        } else {
+            self.observed_information(b)
+        }
     }
 
     /// Per-observation score `dl/deta` and observed / expected weights at an explicit `(eta, mu)`
@@ -827,78 +742,33 @@ impl GlmProblem<'_> {
         self.row_weights(i, mu, (v, dv), (g1, g2))
     }
 
-    fn scores_with_mu(&self, b: &[f64], mu_opt: &[Option<f64>]) -> DesignRows<'static> {
-        let eta = self.eta(b);
-        let score = |i: usize| {
-            let terms = mu_opt[i].and_then(|mu| self.obs_terms_at(i, eta(i), mu));
-            terms.map_or(0.0, |(s, ..)| s)
-        };
-        let s: Vec<f64> = (0..self.n()).map(score).collect();
-        self.x.scaled(&s, 1)
+    /// [`Self::scores`] at given means. A NaN is a row without a mean.
+    fn scores_with_mu(&self, b: &[f64], mu: &[f64]) -> DesignRows<'static> {
+        self.x.scaled(&self.irls_scores(b, mu), 1)
     }
 
-    fn information_with_mu(&self, b: &[f64], mu_opt: &[Option<f64>], expected: bool) -> Vec<f64> {
-        let p = self.p;
-        let mut h = vec![0.0; p * p];
-        let eta = self.eta(b);
-        for (i, &opt_mu) in mu_opt.iter().enumerate().take(self.n()) {
-            let Some(mu) = opt_mu else {
-                continue;
-            };
-            let Some((_, w_oim, w_eim)) = self.obs_terms_at(i, eta(i), mu) else {
-                continue;
-            };
-            let wt = self.w[i] * if expected { w_eim } else { w_oim };
-            self.x.add_outer(i, wt, &mut h, p);
-        }
-        h
-    }
-
-    /// Weighted least-squares step of IRLS from explicit `(eta_opt, mu_opt)` vectors, skipping
-    /// observations where `mu_opt[i]` or `eta_opt[i]` is `None` or derivatives/variance are
+    /// Weighted least-squares step of IRLS from explicit `(eta, mu)` vectors, skipping
+    /// observations where `mu[i]` or `eta[i]` is NaN or derivatives/variance are
     /// invalid. Returns `b`, `(X' W X)^{-1}`, and the mean of `W` over the observations. Black-box:
     /// a step without any usable observation is `r(459)`.
     fn irls_wls_step(
         &self,
-        eta_opt: &[Option<f64>],
-        mu_opt: &[Option<f64>],
+        eta: &[f64],
+        mu: &[f64],
         cons_pos: Option<usize>,
         allow_rank_drop: bool,
     ) -> Result<(Vec<f64>, Vec<f64>, f64), SessionError> {
         let p = self.p;
         let singular = || SessionError::runtime(430, "convergence not achieved");
-        let mut xtwx = vec![0.0; p * p];
-        let mut xtwz = vec![0.0; p];
-        let (mut sum_wt, mut sum_w) = (0.0, 0.0);
-        for i in 0..self.n() {
-            let (Some(eta), Some(mu_i)) = (eta_opt[i], mu_opt[i]) else {
-                continue;
-            };
-            let m = self.m[i];
-            let (v, _) = self.family.variance(mu_i, m);
-            // Black-box: the slope is that of the held mean, not of the linear predictor.
-            let g1 = match self.link {
-                Link::Probit => self.link.slope_at(mu_i, m),
-                link => link.derivs(mu_i, eta, m).0,
-            };
-            if !eta.is_finite() || !v.is_finite() || v == 0.0 || !g1.is_finite() || g1 == 0.0 {
-                continue;
-            }
-            let z = eta - self.off[i] + (self.y[i] - mu_i) * g1;
-            let wt = self.w[i] / (v * g1 * g1);
-            if !(wt.is_finite() && z.is_finite()) {
-                continue;
-            }
-            sum_wt += wt;
-            sum_w += self.w[i];
-            self.x.add_row(i, wt, z, &mut xtwz);
-            self.x.add_outer(i, wt, &mut xtwx, p);
-        }
+        let (xtwx, xtwz, [sum_wt, sum_w]) = self.working_sums(eta, mu);
         if sum_w == 0.0 {
             let text = "no observation has a mean inside the range of the link";
             return Err(SessionError::runtime(459, text));
         }
         let mean_wt = sum_wt / sum_w;
+        if let Some(blocks) = SparseInverse::of(&xtwx, p) {
+            return Ok((blocks.times(&xtwz), blocks.cells(), mean_wt));
+        }
         if let Some(inv) = invert_sym_scaled(&xtwx, p) {
             let b = crate::estimation::ml_common::mat_vec(&inv, &xtwz, p);
             return Ok((b, inv, mean_wt));
@@ -957,25 +827,86 @@ impl GlmProblem<'_> {
         Ok((full_b, full_inv, mean_wt))
     }
 
+    /// The size of the outcome, for the links whose predictor grows with it. It is 1 for the others and
+    /// for small outcomes.
+    fn outcome_unit(&self) -> f64 {
+        let grows = match self.link {
+            Link::Identity => true,
+            Link::Power(a) => a > 0.0,
+            _ => false,
+        };
+        if !(grows && self.family.has_dispersion()) {
+            return 1.0;
+        }
+        let squares = self.w.iter().zip(&self.y).map(|(w, y)| w * y * y);
+        let size = (squares.sum::<f64>() / self.w.iter().sum::<f64>()).sqrt();
+        // With a power of 2 the outcome over its unit has the same digits
+        let unit = size.log2().floor().exp2();
+        if unit > 1.0 && self.link.eta(unit, 1.0).powi(2).is_finite() {
+            unit
+        } else {
+            1.0
+        }
+    }
+
+    /// The dispersion of this family for an outcome of `unit`, as a multiple of that for one of 1.
+    fn dispersion_unit(&self, unit: f64) -> f64 {
+        unit * unit / self.family.variance(unit, 1.0).0
+    }
+
+    /// The inverse of the information at `b` over the dispersion `phi`, without the terms that the rest
+    /// does not identify, and whether the unit of the outcome decided about them.
+    ///
+    /// Black-box: the limits for that hold for this matrix. GitHub #69: they have a fixed size, so Stata
+    /// also drops terms because the outcome is counted in small units. Terms that are identified with
+    /// the outcome in units of its own size stay, if `in_units`.
+    fn swept_information(&self, b: &[f64], phi: f64, in_units: bool) -> (Bread, bool) {
+        let scaled =
+            |cells: &[f64], by: f64| -> Vec<f64> { cells.iter().map(|x| x * by).collect() };
+        let information = scaled(&self.information(b, false), 1.0 / phi);
+        // The rest identifies all terms then.
+        if let Some(blocks) = SparseInverse::of(&information, self.p) {
+            return (blocks.into(), false);
+        }
+        let (inverse, rank) = sym_invsym_pivoted(&information, self.p);
+        let unit = if in_units && rank < self.p {
+            self.link.eta(self.outcome_unit(), 1.0).powi(2)
+        } else {
+            1.0
+        };
+        if unit > 1.0 {
+            let (wider, wider_rank) = sym_invsym_pivoted(&scaled(&information, unit), self.p);
+            if wider_rank > rank {
+                return (scaled(&wider, unit).into(), true);
+            }
+        }
+        (inverse.into(), false)
+    }
+
     /// The first weighted least-squares step, from means of the rows, and its numerical rank. Black-box:
     /// that is the rank of the inverse matrix behind it, for weights with a mean of 1. Rows where the
-    /// link has no value are skipped, and with nothing else the result is `None`. Terms that the
-    /// rest does not identify are left out, `_cons` (`cons_pos`) last.
-    fn first_step(
-        &self,
-        means: impl Iterator<Item = Option<f64>>,
-        cons_pos: Option<usize>,
-    ) -> Option<(Vec<f64>, usize)> {
-        let (eta, mu): (Vec<_>, Vec<_>) = means
-            .zip(&self.m)
-            .map(|(mu, &m)| {
-                let eta = mu.map(|mu| self.link.eta(mu, m)).filter(|e| e.is_finite());
-                (eta, eta.and(mu))
-            })
-            .unzip();
-        let (b, mut inverse, mean) = self.irls_wls_step(&eta, &mu, cons_pos, true).ok()?;
+    /// link has no value are skipped, among them those without a mean, and with nothing else the
+    /// result is `None`. Terms that the rest does not identify are left out, `_cons` (`cons_pos`) last.
+    fn first_step(&self, means: &[f64], cons_pos: Option<usize>) -> Option<(Vec<f64>, usize)> {
+        let (b, mut inverse, mean) = {
+            let (eta, mu) = self.working_rows(means);
+            self.irls_wls_step(&eta, &mu, cons_pos, true).ok()?
+        };
         inverse.iter_mut().for_each(|x| *x *= mean);
         Some((b, sym_invsym_pivoted(&inverse, self.p).1))
+    }
+
+    /// The predictors that belong to the means `mu`, and these. Both are NaN where the link has no
+    /// value.
+    fn working_rows(&self, mu: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let mut eta = self.predictors(mu);
+        let mut mu = mu.to_vec();
+        for (eta, mu) in eta.iter_mut().zip(&mut mu) {
+            if !eta.is_finite() {
+                (*eta, *mu) = (f64::NAN, f64::NAN);
+            }
+        }
+        (eta, mu)
     }
 
     /// Where `poisson` starts.
@@ -985,39 +916,36 @@ impl GlmProblem<'_> {
     fn poisson_start(&self, cons_pos: Option<usize>) -> Vec<f64> {
         let n = self.n();
         let total: f64 = self.w.iter().zip(&self.y).map(|(w, y)| w * y).sum();
-        let step = |eta: &[Option<f64>], mu: &[Option<f64>]| {
+        let step = |eta: &[f64], mu: &[f64]| {
             let step = self.irls_wls_step(eta, mu, cons_pos, true).ok()?;
             Some(step.0)
-        };
-        let means = |b: &[f64]| -> (Vec<Option<f64>>, Vec<Option<f64>>) {
-            let index = self.x.index(b);
-            let eta = (0..n).map(|i| index.at(i, self.off[i]));
-            eta.map(|eta| (Some(eta), Some(eta.exp()))).unzip()
         };
         // Moves the constant of `b` to the right total.
         let level = |b: &mut [f64]| {
             if let Some(cons) = cons_pos {
-                let mu = means(b).1.into_iter().flatten();
+                let [_, mu] = self.exponentials(b);
                 let fitted: f64 = self.w.iter().zip(mu).map(|(w, mu)| w * mu).sum();
                 b[cons] += (total / fitted).ln();
             }
         };
-        let usable = |b: &Vec<f64>| self.loglik(b).is_finite();
 
         let mean = total / self.w.iter().sum::<f64>();
-        let least_squares = step(&vec![Some(1.0); n], &vec![Some(mean); n]).map(|mut b| {
+        let least_squares = step(&vec![1.0; n], &vec![mean; n]).and_then(|mut b| {
             level(&mut b);
-            b
+            let ll = self.loglik(&b);
+            ll.is_finite().then_some((b, ll))
         });
-        let Some(b) = least_squares.filter(usable) else {
+        let Some((b, ll)) = least_squares else {
             let mut b = vec![0.0; self.p];
             if total > 0.0 {
                 level(&mut b);
             }
             return b;
         };
-        let (eta, mu) = means(&b);
-        let next = step(&eta, &mu).filter(|next| self.loglik(next) > self.loglik(&b));
+        let [eta, mu] = self.exponentials(&b);
+        let decisions = Decisions::default();
+        let is_better = |next: &Vec<f64>| decisions.is_large_gain(self.loglik(next), ll, 0.0);
+        let next = step(&eta, &mu).filter(is_better);
         next.unwrap_or(b)
     }
 
@@ -1025,23 +953,9 @@ impl GlmProblem<'_> {
     /// its earlier mean. Black-box: the means at `b` do not count the offset. A row counts where that
     /// variance exists, also if the earlier mean is outside the range of the link; the gaussian one is 1
     /// even without a mean. `None` if nothing is left.
-    fn first_dispersion(
-        &self,
-        means: impl Iterator<Item = Option<f64>>,
-        b: &[f64],
-        df: f64,
-    ) -> Option<f64> {
-        let eta = self.eta(b);
-        let squares = means.enumerate().filter_map(|(i, old)| {
-            let old = match self.family {
-                Family::Gaussian => 1.0,
-                _ => old?,
-            };
-            let (new, _) = self.limited_mean(i, eta(i) - self.off[i]);
-            let square = (self.y[i] - new).powi(2) / self.family.variance(old, self.m[i]).0;
-            Some(self.w[i] * square).filter(|square| square.is_finite())
-        });
-        Some(squares.sum::<f64>() / df).filter(|phi| phi.is_finite() && *phi != 0.0)
+    fn first_dispersion(&self, means: &[f64], b: &[f64], df: f64) -> Option<f64> {
+        let phi = self.squares_without_offset(b, means) / df;
+        Some(phi).filter(|phi| phi.is_finite() && *phi != 0.0)
     }
 }
 
@@ -1050,6 +964,9 @@ impl GlmProblem<'_> {
 fn cholesky_invert_scaled(a: &[f64], p: usize) -> Option<Vec<f64>> {
     if p == 0 {
         return Some(Vec::new());
+    }
+    if let Some(inverse) = SparseInverse::of(a, p) {
+        return Some(inverse.cells());
     }
     let mut d = vec![0.0; p];
     for j in 0..p {
@@ -1120,11 +1037,16 @@ fn cholesky_invert_scaled(a: &[f64], p: usize) -> Option<Vec<f64>> {
 /// - Non-PD / indefinite matrices fail closed (`None`, mapped to `r(507)`) when `strict_pd` is set
 ///   (`glm, irls vce(oim)`), or apply Stata's pivoted PSD `invsym` (`sym_invsym_pivoted`, zeroing
 ///   non-PD pivots so `e(V)` never has negative diagonal entries) under ML.
-fn invert_info_pd_or_invsym(a: &[f64], p: usize, strict_pd: bool) -> Option<Vec<f64>> {
+fn invert_info_pd_or_invsym(a: &[f64], p: usize, strict_pd: bool) -> Option<Bread> {
     if p == 0 {
-        return Some(Vec::new());
+        return Some(Vec::new().into());
     }
-    cholesky_invert_scaled(a, p).or_else(|| (!strict_pd).then(|| sym_invsym_pivoted(a, p).0))
+    if let Some(inverse) = SparseInverse::of(a, p) {
+        return Some(inverse.into());
+    }
+    cholesky_invert_scaled(a, p)
+        .or_else(|| (!strict_pd).then(|| sym_invsym_pivoted(a, p).0))
+        .map(Bread::from)
 }
 
 /// Jacobi-preconditioned symmetric inverse for scale-invariant GLM solves (`x ~ 1e-8..1e+8`).
@@ -1256,151 +1178,6 @@ fn nb_trigamma_diff(y: f64, m: f64) -> f64 {
     trigamma(y + m) - trigamma(m)
 }
 
-/// Joint NB2 (`nbreg`) ML problem over `(beta_scaled, theta = ln alpha)` used to estimate the
-/// dispersion parameter `e(a)` for `glm, family(nbinomial ml)`.
-struct NbMlDispProblem<'a> {
-    x_scaled: &'a [f64],
-    y: &'a [f64],
-    w: &'a [f64],
-    off: &'a [f64],
-    n: usize,
-    px: usize,
-}
-
-impl NbMlDispProblem<'_> {
-    #[inline]
-    fn obs_derivs(y: f64, eta: f64, theta: f64) -> (f64, f64, f64, f64, f64, f64) {
-        let mu = eta.exp();
-        if !mu.is_finite() || mu <= 0.0 {
-            return (f64::NEG_INFINITY, 0.0, 0.0, 0.0, 0.0, 0.0);
-        }
-        let theta_c = theta.clamp(-25.0, 20.0);
-        let alpha = theta_c.exp();
-        let am = alpha * mu;
-        if alpha < 1e-11 && am < 1e-11 {
-            let ll = (if y > 0.0 { y * eta } else { 0.0 }) - mu - ln_gamma(y + 1.0);
-            let d_eta = y - mu;
-            let d2_eta = -mu;
-            let g_theta = 0.5 * alpha * ((y - mu) * (y - mu) - y);
-            let d2_theta = g_theta;
-            return (ll, d_eta, g_theta, d2_eta, 0.0, d2_theta);
-        }
-        let m = 1.0 / alpha;
-        let one_plus = 1.0 + am;
-        let ln1p = am.ln_1p();
-        let lgd = nb_ln_gamma_diff_scaled(y, m);
-        let ll = lgd - ln_gamma(y + 1.0) + (if y > 0.0 { y * eta } else { 0.0 }) - (m + y) * ln1p;
-
-        let d_eta = (y - mu) / one_plus;
-        let d2_eta = -mu * (1.0 + alpha * y) / (one_plus * one_plus);
-        let dgd = nb_digamma_diff(y, m);
-        let tgd = nb_trigamma_diff(y, m);
-        let g_theta = if am < 1e-6 && alpha * y.max(1.0) < 1e-6 {
-            0.5 * alpha * ((y - mu) * (y - mu) - y)
-        } else {
-            -m * (dgd - ln1p + alpha * (mu - y) / one_plus)
-        };
-        let d2_eta_theta = -alpha * mu * (y - mu) / (one_plus * one_plus);
-        let d2_theta = if am < 1e-6 && alpha * y.max(1.0) < 1e-6 {
-            g_theta
-        } else {
-            -g_theta + m * m * tgd + (alpha * mu * mu + y) / (one_plus * one_plus)
-        };
-        (ll, d_eta, g_theta, d2_eta, d2_eta_theta, d2_theta)
-    }
-}
-
-impl MlProblem for NbMlDispProblem<'_> {
-    fn dim(&self) -> usize {
-        self.px + 1
-    }
-
-    fn loglik(&self, params: &[f64]) -> f64 {
-        let px = self.px;
-        let theta = params[px];
-        if !theta.is_finite() || !(-35.0..=25.0).contains(&theta) {
-            return f64::NEG_INFINITY;
-        }
-        let mut total = 0.0;
-        for i in 0..self.n {
-            let xi = &self.x_scaled[i * px..(i + 1) * px];
-            let eta: f64 = xi
-                .iter()
-                .zip(&params[..px])
-                .map(|(a, b)| a * b)
-                .sum::<f64>()
-                + self.off[i];
-            if !eta.is_finite() || eta > 500.0 {
-                return f64::NEG_INFINITY;
-            }
-            let (ll, ..) = Self::obs_derivs(self.y[i], eta, theta);
-            if !ll.is_finite() {
-                return f64::NEG_INFINITY;
-            }
-            total += self.w[i] * ll;
-        }
-        total
-    }
-
-    fn derivs(&self, params: &[f64]) -> MlDerivs {
-        let px = self.px;
-        let dim = px + 1;
-        let theta = params[px];
-        let mut grad = vec![0.0; dim];
-        let mut neg_h = vec![0.0; dim * dim];
-        if !theta.is_finite() || !(-35.0..=25.0).contains(&theta) {
-            return MlDerivs {
-                ll: f64::NEG_INFINITY,
-                grad,
-                neg_h,
-            };
-        }
-        let mut total = 0.0;
-        for i in 0..self.n {
-            let xi = &self.x_scaled[i * px..(i + 1) * px];
-            let eta: f64 = xi
-                .iter()
-                .zip(&params[..px])
-                .map(|(a, b)| a * b)
-                .sum::<f64>()
-                + self.off[i];
-            if !eta.is_finite() || eta > 500.0 {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad,
-                    neg_h,
-                };
-            }
-            let (ll, d_eta, g_theta, d2_eta, d2_eta_theta, d2_theta) =
-                Self::obs_derivs(self.y[i], eta, theta);
-            if !ll.is_finite() {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad,
-                    neg_h,
-                };
-            }
-            let wi = self.w[i];
-            total += wi * ll;
-            for a in 0..px {
-                grad[a] += wi * d_eta * xi[a];
-                for c in 0..px {
-                    neg_h[a * dim + c] -= wi * d2_eta * xi[a] * xi[c];
-                }
-                neg_h[a * dim + px] -= wi * d2_eta_theta * xi[a];
-                neg_h[px * dim + a] -= wi * d2_eta_theta * xi[a];
-            }
-            grad[px] += wi * g_theta;
-            neg_h[px * dim + px] -= wi * d2_theta;
-        }
-        MlDerivs {
-            ll: total,
-            grad,
-            neg_h,
-        }
-    }
-}
-
 /// Estimate the NB2 ML dispersion parameter `alpha` (`e(a)`) for `glm, family(nbinomial ml)`,
 /// matching Stata 19.5's `nbreg` ML pre-pass on the exact same `y`, `X`, `w`, and `offset`.
 #[allow(clippy::too_many_arguments)]
@@ -1412,8 +1189,11 @@ fn estimate_nb_ml_alpha(
     off: &[f64],
     cons_pos: Option<usize>,
     max_iter: usize,
+    threads: usize,
     cancel: &crate::session::CancelToken,
 ) -> Result<f64, SessionError> {
+    // Fits are compared with each other here.
+    let _cells = all_cells();
     let n = y.len();
     // Column-scale X for complete scale invariance (e.g. x ~ 1e-8 or x ~ 1e+8).
     let mut scales = vec![1.0; p];
@@ -1435,19 +1215,23 @@ fn estimate_nb_ml_alpha(
         }
     }
 
+    let counts = Counts::new(y, threads);
+
     // Step 1: Poisson MLE on (y, x_scaled, w, off) for rock-solid starting values and
     // boundary comparison when the data are underdispersed (alpha -> 0).
     let pois_problem = GlmProblem {
         family: Family::Poisson,
         link: Link::Log,
-        x: DesignRows::all(&x_scaled, n, p),
+        x: DesignRows::of(&x_scaled[..], n, p, threads),
         p,
         y: y.to_vec(),
         w: w.to_vec(),
         off: off.to_vec(),
         m: vec![1.0; n],
         limits: false,
-        threads: 1,
+        threads,
+        refused: AtomicUsize::default(),
+        known: Mutex::default(),
     };
     let mut pois_b0 = vec![0.0; p];
     if let Some(cp) = cons_pos {
@@ -1457,21 +1241,33 @@ fn estimate_nb_ml_alpha(
             pois_b0[cp] = (num / den).ln();
         }
     }
-    let pois_b = maximize(&pois_problem, pois_b0, max_iter.max(200), cancel)
-        .map(|f| f.b)
-        .unwrap_or_else(|_| vec![0.0; p]);
+    let pois_b = maximize(
+        &LookAhead::new(&pois_problem),
+        pois_b0,
+        max_iter.max(200),
+        cancel,
+    )
+    .map(|f| f.b)
+    .unwrap_or_else(|_| vec![0.0; p]);
 
     // Cameron-Trivedi score test + MoM starting alpha.
     let mut score_num = 0.0;
     let mut mom_den = 0.0;
     let mut pois_ll = 0.0;
     let eta_at = pois_problem.eta(&pois_b);
-    for i in 0..n {
-        let eta = eta_at(i);
-        let mu = eta.exp();
-        score_num += w[i] * ((y[i] - mu).powi(2) - y[i]);
-        mom_den += w[i] * mu * mu;
-        pois_ll += w[i] * ((if y[i] > 0.0 { y[i] * eta } else { 0.0 }) - mu - ln_gamma(y[i] + 1.0));
+    for start in (0..n).step_by(ROWS) {
+        let rows = start..n.min(start + ROWS);
+        let ln_factorial = counts.look_up(counts.ln_factorials(), &rows);
+        let mut eta = [0.0; ROWS];
+        (eta.iter_mut().zip(rows.clone())).for_each(|(eta, i)| *eta = eta_at(i));
+        let mut mu = eta;
+        vmath::exp(&mut mu[..rows.len()]);
+        for (k, i) in rows.enumerate() {
+            let (y, w, eta, mu) = (y[i], w[i], eta[k], mu[k]);
+            score_num += w * ((y - mu).powi(2) - y);
+            mom_den += w * mu * mu;
+            pois_ll += w * ((if y > 0.0 { y * eta } else { 0.0 }) - mu - ln_factorial[k]);
+        }
     }
     let alpha_mom = if mom_den > 0.0 && score_num > 0.0 {
         (score_num / mom_den).clamp(1e-4, 50.0)
@@ -1480,17 +1276,16 @@ fn estimate_nb_ml_alpha(
     };
 
     let nb_prob = NbMlDispProblem {
-        x_scaled: &x_scaled,
-        y,
+        x_scaled: DesignRows::of(&x_scaled[..], n, p, threads),
+        counts,
         w,
         off,
-        n,
         px: p,
     };
 
     let mut init = pois_b.clone();
     init.push(alpha_mom.ln());
-    let fit = maximize(&nb_prob, init, max_iter.max(200), cancel);
+    let fit = maximize(&LookAhead::new(&nb_prob), init, max_iter.max(200), cancel);
 
     // If underdispersed or boundary-seeking, also probe a tiny-alpha start to verify whether
     // alpha -> 0 maximizes the likelihood.
@@ -1506,7 +1301,7 @@ fn estimate_nb_ml_alpha(
             if ll_p.is_finite() && best_theta.is_none_or(|(b_ll, _)| ll_p > b_ll) {
                 best_theta = Some((ll_p, probe_theta));
             }
-            if let Ok(f) = maximize(&nb_prob, probe, max_iter.max(200), cancel)
+            if let Ok(f) = maximize(&LookAhead::new(&nb_prob), probe, max_iter.max(200), cancel)
                 && f.derivs.ll.is_finite()
                 && best_theta.is_none_or(|(b_ll, _)| f.derivs.ll > b_ll)
             {
@@ -1649,50 +1444,49 @@ impl MlProblem for GlmProblem<'_> {
         self.p
     }
 
+    fn has_probabilities(&self) -> bool {
+        matches!(self.family, Family::Binomial(_))
+    }
+
     fn loglik(&self, b: &[f64]) -> f64 {
         self.scaled_loglik(b, None)
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
-        self.scaled_derivs(b, None, None)
+        self.scaled_derivs(b, None, None, false).ml
     }
 }
 
-fn irls_init_mu(problem: &GlmProblem<'_>) -> Vec<f64> {
-    let n = problem.n();
-    let sw: f64 = problem.w.iter().sum();
-    let ybar = problem
-        .y
-        .iter()
-        .zip(&problem.w)
-        .map(|(y, w)| y * w)
-        .sum::<f64>()
-        / sw;
-    (0..n)
-        .map(|i| {
-            let y = problem.y[i];
-            let m = problem.m[i];
-            match problem.family {
-                Family::Binomial(_) => m * (y + 0.5) / (m + 1.0),
-                Family::Gaussian => {
-                    if matches!(problem.link, Link::Identity) {
-                        y
-                    } else {
-                        (y + ybar) / 2.0
-                    }
-                }
-                _ => (y + ybar) / 2.0,
-            }
-        })
-        .collect()
+/// The default starting mean of each row.
+fn irls_init_mu(problem: &GlmProblem<'_>) -> impl Fn(usize) -> f64 {
+    let is_outcome = matches!(
+        (&problem.family, problem.link),
+        (Family::Gaussian, Link::Identity)
+    );
+    let ybar = if is_outcome || matches!(problem.family, Family::Binomial(_)) {
+        f64::NAN
+    } else {
+        let sw: f64 = problem.w.iter().sum();
+        let products = problem.y.iter().zip(&problem.w).map(|(y, w)| y * w);
+        products.sum::<f64>() / sw
+    };
+    move |i| {
+        let y = problem.y[i];
+        let m = problem.m[i];
+        match problem.family {
+            Family::Binomial(_) => m * (y + 0.5) / (m + 1.0),
+            _ if is_outcome => y,
+            _ => (y + ybar) / 2.0,
+        }
+    }
 }
 
 /// True iff at least one observation's default starting mean `mu0 = irls_init_mu(problem)` lies
 /// inside the link and variance domain with finite, nonzero `V(mu0)` and `g'(mu0)`.
 fn has_valid_default_start(problem: &GlmProblem<'_>) -> bool {
     let mu0 = irls_init_mu(problem);
-    for (i, v) in mu0.into_iter().enumerate() {
-        let m = problem.m[i];
+    for (i, &m) in problem.m.iter().enumerate() {
+        let v = mu0(i);
         let e = problem.link.eta(v, m);
         if !e.is_finite() {
             continue;
@@ -1750,6 +1544,9 @@ struct MlEvaluator<'a, 'b> {
     constant: f64,
     /// Whether [`GlmProblem::leaves_the_link`] at some point of the search.
     outside: bool,
+    /// The derivatives at the end of a step, which `ml` asks for right after the likelihood there.
+    /// `phi` changes only after them.
+    ahead: Ahead<GlmDerivs>,
 }
 
 impl MlEvaluator<'_, '_> {
@@ -1771,9 +1568,18 @@ impl OptEvaluator<SessionError> for MlEvaluator<'_, '_> {
         let problem = self.problem;
         let phi = problem.family.has_dispersion().then_some(self.phi);
         let s2 = self.gaussian.map(|_| self.variance(self.phi));
-        let derivs = (todo > 0).then(|| problem.scaled_derivs(b, phi, s2));
-        let ll = derivs.as_ref().map(|derivs| derivs.ll);
-        let ll = ll.unwrap_or_else(|| problem.scaled_loglik(b, s2));
+        let with_pearson = self.refresh.is_some();
+        let derivs = || {
+            let derivs = problem.scaled_derivs(b, phi, s2, with_pearson);
+            (derivs.ml.ll, derivs)
+        };
+        let (ll, derivs) = if todo > 0 {
+            let (ll, derivs) = self.ahead.derivs(b, derivs);
+            (ll, Some(derivs))
+        } else {
+            let alone = || problem.scaled_loglik(b, s2);
+            (self.ahead.loglik(b, derivs, alone), None)
+        };
         let value = ll + if s2.is_some() { 0.0 } else { self.constant };
         let mut out = EvalOutput {
             value: Some(value).filter(|value| value.is_finite() && self.phi.is_finite()),
@@ -1787,16 +1593,15 @@ impl OptEvaluator<SessionError> for MlEvaluator<'_, '_> {
         if out.value.is_none() && todo > 0 {
             self.outside |= problem.leaves_the_link(b);
         }
-        let Some(derivs) = derivs.filter(|_| out.value.is_some()) else {
+        let Some(GlmDerivs { ml, pearson }) = derivs.filter(|_| out.value.is_some()) else {
             return Ok(out);
         };
         let over = |cells: Vec<f64>, by: f64| Some(cells.into_iter().map(|x| x / by).collect());
-        out.grad = Some(derivs.grad);
+        out.grad = Some(ml.grad);
         if todo == 2 {
-            out.hess = over(derivs.neg_h, -self.phi);
+            out.hess = over(ml.neg_h, -self.phi);
             self.used = self.phi;
             if let Some(df) = self.refresh {
-                let [_, pearson] = self.problem.fit_statistics(&self.problem.limited_means(b));
                 // Black-box Stata 19.5: it passes through a macro. A huge one keeps 12 digits, which
                 // decides whether a longer step still gains.
                 let phi = pearson / df;
@@ -1832,13 +1637,15 @@ impl OptEvaluator<SessionError> for MlEvaluator<'_, '_> {
     }
 }
 
+/// The smallest mean of [`clamp_irls_mu`], and the least distance to all trials.
+const LIMIT: f64 = 1e-8;
+
 /// Clamp an IRLS predicted mean `mu_raw = g^{-1}(eta)` to the family's open domain matching
 /// Stata 19.5 (`1e-8` boundary for positive/binomial families). A binomial mean that does not exist
 /// goes to the upper limit. In other families it stays `None` and is skipped in that iteration's
 /// deviance, Pearson and WLS sums.
 #[inline]
 fn clamp_irls_mu(family: &Family, mu_raw: f64, m: f64) -> Option<f64> {
-    const EPS: f64 = 1e-8;
     let mu_raw = match family {
         _ if mu_raw.is_finite() => mu_raw,
         Family::Binomial(_) => m,
@@ -1847,11 +1654,11 @@ fn clamp_irls_mu(family: &Family, mu_raw: f64, m: f64) -> Option<f64> {
     match family {
         Family::Gaussian => Some(mu_raw),
         Family::Binomial(_) => {
-            let hi = (m - EPS).max(EPS);
-            Some(mu_raw.clamp(EPS, hi))
+            let hi = (m - LIMIT).max(LIMIT);
+            Some(mu_raw.clamp(LIMIT, hi))
         }
         Family::Poisson | Family::Gamma | Family::IGaussian | Family::Nbinomial { .. } => {
-            Some(mu_raw.max(EPS))
+            Some(mu_raw.max(LIMIT))
         }
     }
 }
@@ -1875,7 +1682,8 @@ struct IrlsFit {
     hinv_last: Vec<f64>,
     dev: f64,
     pearson: f64,
-    mu_final: Vec<Option<f64>>,
+    /// NaN for a row without a mean.
+    mu_final: Vec<f64>,
 }
 
 /// Fit a GLM by Iteratively Reweighted Least Squares (Fisher scoring), matching Stata 19.5's
@@ -1891,7 +1699,7 @@ struct IrlsFit {
 fn fit_irls(
     problem: &GlmProblem<'_>,
     cons_pos: Option<usize>,
-    mu_init_opt: Option<&[Option<f64>]>,
+    mu_init_opt: Option<&[f64]>,
     max_iter: usize,
     ltol: f64,
     cancel: &crate::session::CancelToken,
@@ -1901,35 +1709,13 @@ fn fit_irls(
     if max_iter == 0 && !is_gaussian_identity {
         return Err(SessionError::runtime(430, "convergence not achieved"));
     }
-    let n = problem.n();
-    let mut mu_prev: Vec<Option<f64>> = Vec::with_capacity(n);
-    let mut eta_prev: Vec<Option<f64>> = Vec::with_capacity(n);
-    if let Some(user_mu) = mu_init_opt {
-        for (i, &opt_v) in user_mu.iter().enumerate().take(n) {
-            if let Some(v) = opt_v {
-                let e = problem.link.eta(v, problem.m[i]);
-                if e.is_finite() {
-                    mu_prev.push(Some(v));
-                    eta_prev.push(Some(e));
-                    continue;
-                }
-            }
-            mu_prev.push(None);
-            eta_prev.push(None);
+    let (mut eta_prev, mut mu_prev) = match mu_init_opt {
+        Some(means) => problem.working_rows(means),
+        None => {
+            let means: Vec<f64> = (0..problem.n()).map(irls_init_mu(problem)).collect();
+            problem.working_rows(&means)
         }
-    } else {
-        let init = irls_init_mu(problem);
-        for (i, v) in init.into_iter().enumerate() {
-            let e = problem.link.eta(v, problem.m[i]);
-            if v.is_finite() && e.is_finite() {
-                mu_prev.push(Some(v));
-                eta_prev.push(Some(e));
-            } else {
-                mu_prev.push(None);
-                eta_prev.push(None);
-            }
-        }
-    }
+    };
 
     let limit = if is_gaussian_identity { 1 } else { max_iter };
     let mut dev_prev = 0.0_f64;
@@ -1938,37 +1724,7 @@ fn fit_irls(
         let allow_rank_drop = ic == 1 && mu_init_opt.is_some();
         let (b_k, hinv_k, _) =
             problem.irls_wls_step(&eta_prev, &mu_prev, cons_pos, allow_rank_drop)?;
-        let mut eta_cur: Vec<Option<f64>> = Vec::with_capacity(n);
-        let mut mu_cur: Vec<Option<f64>> = Vec::with_capacity(n);
-        let mut dev_k = 0.0_f64;
-        let mut pearson_k = 0.0_f64;
-        let etas: Vec<f64> = (0..n).map(problem.eta(&b_k)).collect();
-        for (i, (&mp_opt, e_i)) in mu_prev.iter().zip(etas).enumerate() {
-            eta_cur.push(if e_i.is_finite() { Some(e_i) } else { None });
-            let m_c = if e_i.is_finite() {
-                let mu = problem.link.mu(e_i, problem.m[i]);
-                clamp_irls_mu(&problem.family, mu, problem.m[i])
-            } else {
-                None
-            };
-            mu_cur.push(m_c);
-            if let Some(mc) = m_c {
-                let d_i = problem.family.deviance(problem.y[i], mc, problem.m[i]);
-                if d_i.is_finite() {
-                    dev_k += problem.w[i] * d_i;
-                }
-                if matches!(problem.family, Family::Gaussian) {
-                    let r = problem.y[i] - mc;
-                    pearson_k += problem.w[i] * r * r;
-                } else if let Some(mp) = mp_opt {
-                    let (v_prev, _) = problem.family.variance(mp, problem.m[i]);
-                    if v_prev.is_finite() && v_prev != 0.0 {
-                        let r = problem.y[i] - mc;
-                        pearson_k += problem.w[i] * r * r / v_prev;
-                    }
-                }
-            }
-        }
+        let (eta_cur, mu_cur, dev_k, pearson_k) = problem.irls_pass(&b_k, &mu_prev);
         if !dev_k.is_finite() {
             return Err(SessionError::runtime(430, "convergence not achieved"));
         }
@@ -2836,6 +2592,10 @@ fn parse_glm_opts(cmd: &str, opts_raw: &str, default_level: f64) -> Result<GlmOp
 
 /// Execute `poisson depvar [indepvars] [if] [in] [weight] [, options]`.
 pub fn exec_poisson(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
+    settle(session, |session| run_poisson(session, rest))
+}
+
+fn run_poisson(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
     crate::estimation::fixreg_bridge::with_interrupt_rollback(session, |session| {
         with_ts_columns(session, true, |session| {
             exec_glm_inner(session, rest, "poisson")
@@ -2845,6 +2605,10 @@ pub fn exec_poisson(session: &mut StataSession, rest: &str) -> Result<(), Sessio
 
 /// Execute `glm depvar [indepvars] [if] [in] [weight] [, options]`.
 pub fn exec_glm(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
+    settle(session, |session| run_glm(session, rest))
+}
+
+fn run_glm(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
     crate::estimation::fixreg_bridge::with_interrupt_rollback(session, |session| {
         with_ts_columns(session, true, |session| {
             exec_glm_inner(session, rest, "glm")
@@ -3314,6 +3078,7 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
             &off_vals,
             cons_pos,
             opts.max_iter,
+            likelihood_threads(n, session),
             &cancel,
         )?;
         family = Family::Nbinomial {
@@ -3333,10 +3098,14 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
         m: m_vals.clone(),
         limits: is_glm,
         threads,
+        refused: AtomicUsize::default(),
+        known: Mutex::default(),
     };
     let stripes = md.expanded.spec.stripes();
     let constraints = opts.constraints.as_deref();
     let restricted = Restricted::read(session, cmd, constraints, &stripes, &cols)?;
+    // The steps of `glm` have no `Decisions`: they have to find the last digits as they always were.
+    let cells = is_glm.then(all_cells);
     // Optional `mu(varname)` / `init(varname)` starting mean estimates. Matches Stata 19.5:
     // - resolves single numeric variable (abbreviations/wildcards allowed; numeric/type token ->
     //   r(101); >1 var -> r(103); string var -> r(109); missing var -> r(111)),
@@ -3361,7 +3130,8 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
         (None, None) => None,
     };
     type FirstStep = (Vec<f64>, usize);
-    let (mu_init_opt, mu_init_b0): (Option<Vec<Option<f64>>>, Option<FirstStep>) =
+    // A NaN is a row without a value
+    let (mu_init_opt, mu_init_b0): (Option<Vec<f64>>, Option<FirstStep>) =
         if let Some(vname) = resolved_mu_var.as_deref() {
             let var = session
                 .dataset()
@@ -3370,12 +3140,12 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
             if var.storage_type().is_string() {
                 return Err(SessionError::runtime(109, "type mismatch"));
             }
-            let mut mu_opt: Vec<Option<f64>> = vec![None; n];
+            let mut mu_opt = vec![f64::NAN; n];
             // The weights of the first step: of all rows, and of those with a value of the link
             let (mut all, mut kept) = (0.0, 0.0);
             for (i, &ds_row) in md.sample.kept_rows().iter().enumerate() {
                 if let Some(StataNum::Finite(v)) = var.data().get_num(ds_row) {
-                    mu_opt[i] = Some(v);
+                    mu_opt[i] = v;
                     let (variance, _) = family.variance(v, m_vals[i]);
                     let eta = link.eta(v, m_vals[i]);
                     let (slope, _) = link.derivs(v, eta, m_vals[i]);
@@ -3392,11 +3162,9 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
                 let text = format!("{vname} has too many values outside the range of the link");
                 return Err(SessionError::runtime(459, text));
             }
-            let b0 = problem
-                .first_step(mu_opt.iter().copied(), cons_pos)
-                .ok_or_else(|| {
-                    SessionError::runtime(459, format!("{vname} has no valid starting values"))
-                })?;
+            let b0 = problem.first_step(&mu_opt, cons_pos).ok_or_else(|| {
+                SessionError::runtime(459, format!("{vname} has no valid starting values"))
+            })?;
             (Some(mu_opt), Some(b0))
         } else {
             (None, None)
@@ -3419,6 +3187,8 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
     // it is not the final one.
     let mut ml_dispersion = None;
     let mut failed = None;
+    // Whether the steps lost terms to the units of the outcome and found no maximum
+    let mut stopped = false;
     let (b, ic_iters, converged, irls_fit) = if opts.irls {
         session.clear_estimation();
         let fit = fit_irls(
@@ -3433,6 +3203,7 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
         let ic = fit.ic;
         (b_irls, ic, true, Some(fit))
     } else {
+        let init_mu = || -> Vec<f64> { (0..n).map(irls_init_mu(&problem)).collect() };
         let default_b0 = if cmd == "poisson" {
             problem.poisson_start(cons_pos)
         } else {
@@ -3445,13 +3216,12 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
                 // Black-box Stata 19.5: `ml` starts after one step, also if that throws rows out of the
                 // domain of the link. More of them can leave an outlying row at the limit of its
                 // mean, where the likelihood is flat.
-                let means = irls_init_mu(&problem).into_iter().map(Some);
                 // One step meets an outcome that never varies to the last digit.
                 let level = cons_pos.filter(|_| {
                     let same = md.y.iter().all(|&y| y == md.y[0]);
                     same && family.has_dispersion() && off_vals.iter().all(|&off| off == 0.0)
                 });
-                match problem.first_step(means, cons_pos) {
+                match problem.first_step(&init_mu(), cons_pos) {
                     Some((mut b, rank)) => {
                         start_rank = rank;
                         if let Some(cp) = level {
@@ -3481,10 +3251,8 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
         }
         let n_eff = effective_n(&md.w, &rows, weight_kind);
         let first_phi = || {
-            let means = mu_init_opt
-                .clone()
-                .unwrap_or_else(|| irls_init_mu(&problem).into_iter().map(Some).collect());
-            problem.first_dispersion(means.into_iter(), &b0, n_eff - start_rank as f64)
+            let means = mu_init_opt.clone().unwrap_or_else(init_mu);
+            problem.first_dispersion(&means, &b0, n_eff - start_rank as f64)
         };
         if p == 0 && family.has_dispersion() {
             // Black-box: without a parameter the dispersion of the start stays, also if it is 0, and the
@@ -3498,61 +3266,134 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
             };
             ml_dispersion = Some((phi, s2, Some(phi)));
         }
-        let factorials = |(w, y): (&f64, &f64)| w * ln_gamma(y + 1.0);
+        let factorials = |y: &[f64]| -> f64 {
+            let products = md.w.iter().zip(ln_factorials(y));
+            products.map(|(w, ln_factorial)| w * ln_factorial).sum()
+        };
         let poisson = WholePoisson {
             problem: &problem,
-            factorials: md.w.iter().zip(&md.y).map(factorials).sum(),
+            factorials: if is_glm { 0.0 } else { factorials(&md.y) },
         };
         let whole: &dyn MlProblem = if is_glm { &problem } else { &poisson };
+        let whole = LookAhead::new(whole);
         let fit = match &restricted {
-            Some(r) => r.maximize(whole, &b0, true, opts.max_iter, &cancel)?,
+            Some(r) => r.maximize(&whole, &b0, true, opts.max_iter, &cancel)?,
             None if !is_glm || p == 0 => {
-                maximize_as_ml(whole, b0.clone(), opts.max_iter, &tolerances, &cancel)?
+                maximize_as_ml(&whole, b0.clone(), opts.max_iter, &tolerances, &cancel)?
             }
             None => {
                 let left = n_eff - p as f64;
                 let gaussian = matches!(family, Family::Gaussian);
                 let schedule = technique_schedule(opts.technique.name());
-                // The constant of the likelihood is the same at every mean. At those of a far start both
-                // sums would be huge, and their difference noise.
-                let near = |(&y, &m): (&f64, &f64)| match family {
-                    Family::Binomial(_) => m / 2.0,
-                    _ if y > 0.0 => y,
-                    _ => 1.0,
-                };
-                let mus: Vec<f64> = md.y.iter().zip(&m_vals).map(near).collect();
-                let quasi = |i: usize| md.w[i] * family.quasi_ll(md.y[i], mus[i], m_vals[i]);
-                let mut evaluator = MlEvaluator {
-                    problem: &problem,
-                    cancel: &cancel,
-                    weight_kind,
-                    bhhh: schedule.uses_bhhh(),
-                    refresh: (family.has_dispersion() && !matches!(opts.scale, Scale::Fixed(_)))
-                        .then_some(left),
-                    phi: 1.0,
-                    used: 1.0,
-                    scored: 1.0,
-                    gaussian: gaussian.then_some((n_eff, left)),
-                    constant: glm_loglik(&family, &md.y, &mus, &m_vals, &md.w, 1.0)
-                        - problem.total((0..n).map(quasi), None),
-                    outside: false,
-                };
-                match opts.scale {
-                    Scale::Fixed(v) if family.has_dispersion() => evaluator.phi = v,
-                    _ if evaluator.refresh.is_some() && opts.from_spec.is_none() => {
-                        let infeasible =
-                            || SessionError::runtime(1400, "initial values not feasible");
-                        evaluator.phi = first_phi().ok_or_else(infeasible)?;
-                    }
-                    _ => {}
-                }
+                let refresh = (family.has_dispersion() && !matches!(opts.scale, Scale::Fixed(_)))
+                    .then_some(left);
                 let mut config = opts.ml.clone();
                 (config.schedule, config.max_iter) = (schedule, opts.max_iter);
                 if starts_at_solution {
                     config.max_iter = 0;
                 }
-                let fit = optimize_derivative(&mut evaluator, &b0, &config);
-                if evaluator.outside {
+                // The fit from `b0` and the dispersion `phi`, and what the evaluator then knows
+                let search =
+                    |problem: &GlmProblem<'_>, b0: &[f64], phi: f64, config: &OptConfig| {
+                        // The constant of the likelihood is the same at every mean. At those of a far start
+                        // both sums would be huge, and their difference noise.
+                        let near = |(&y, &m): (&f64, &f64)| match family {
+                            Family::Binomial(_) => m / 2.0,
+                            _ if y > 0.0 => y,
+                            _ => 1.0,
+                        };
+                        let mus: Vec<f64> = problem.y.iter().zip(&m_vals).map(near).collect();
+                        let mut evaluator = MlEvaluator {
+                            problem,
+                            cancel: &cancel,
+                            weight_kind,
+                            bhhh: config.schedule.uses_bhhh(),
+                            refresh,
+                            phi,
+                            used: 1.0,
+                            scored: 1.0,
+                            gaussian: gaussian.then_some((n_eff, left)),
+                            constant: problem.family_loglik(&mus, 1.0) - problem.total_at(&mus),
+                            outside: false,
+                            ahead: Ahead::default(),
+                        };
+                        let fit = optimize_derivative(&mut evaluator, b0, config);
+                        (fit, [evaluator.used, evaluator.scored], evaluator.outside)
+                    };
+                let phi = match opts.scale {
+                    Scale::Fixed(v) if family.has_dispersion() => v,
+                    _ if refresh.is_some() && opts.from_spec.is_none() => {
+                        let infeasible =
+                            || SessionError::runtime(1400, "initial values not feasible");
+                        first_phi().ok_or_else(infeasible)?
+                    }
+                    _ => 1.0,
+                };
+                let mut found = search(&problem, &b0, phi, &config);
+                // GitHub #69: the steps meet the limits of `swept_information` too, and stop anywhere.
+                // Newton steps that converged with all terms are right.
+                let sound =
+                    |fit: &OptResult| fit.error_code == 0 && fit.converged && !config.ignore_nrtol;
+                stopped = found.0.as_ref().is_ok_and(|fit| {
+                    !starts_at_solution
+                        && (problem.swept_information(&fit.params, found.1[0], true).1
+                            || !sound(fit) && problem.swept_information(&b0, phi, true).1)
+                });
+                if stopped {
+                    // The same model for the outcome in units of its own size
+                    let unit = problem.outcome_unit();
+                    let of_b = link.eta(unit, 1.0);
+                    let over = |cells: &[f64], by: f64| cells.iter().map(|x| x / by).collect();
+                    let natural = GlmProblem {
+                        family: family.clone(),
+                        link,
+                        x: DesignRows::gather_with_threads(&md.expanded, &rows, &cols, threads),
+                        p,
+                        y: over(&md.y, unit),
+                        w: md.w.clone(),
+                        off: over(&off_vals, of_b),
+                        m: m_vals.clone(),
+                        limits: is_glm,
+                        threads,
+                        refused: AtomicUsize::default(),
+                        known: Mutex::default(),
+                    };
+                    let b0: Vec<f64> = over(&b0, of_b);
+                    let from_1 = refresh.is_some() && opts.from_spec.is_some();
+                    let of_phi = problem.dispersion_unit(unit);
+                    let start = if from_1 { 1.0 } else { phi / of_phi };
+                    // Only a maximum may count, so `nonrtolerance` does not hold here
+                    let strict = OptConfig {
+                        ignore_nrtol: false,
+                        ..config.clone()
+                    };
+                    let (fit, phis, outside) = search(&natural, &b0, start, &strict);
+                    cancel.check()?;
+                    if let Ok(mut fit) = fit {
+                        // The limits of the means have a fixed size as well
+                        let within = |(a, b): (&f64, &f64)| (a * unit - b).abs() <= 1e-6 * b.abs();
+                        let (_, small) = natural.fit_statistics(&fit.params);
+                        fit.params.iter_mut().for_each(|x| *x *= of_b);
+                        let ([_, pearson], large) = problem.fit_statistics(&fit.params);
+                        let same = small.iter().zip(&large).all(within);
+                        // The dispersion of Newton steps lags as in smaller units. That of the others
+                        // depends on the steps, and the 1 of `from()` has no unit.
+                        let newton = |(step, _): &(OptTechnique, usize)| *step == OptTechnique::Nr;
+                        let lags = config.schedule.entries.iter().all(newton)
+                            && !(from_1 && phis[0] == 1.0);
+                        let phis = match refresh {
+                            Some(left) if !lags => [pearson / left; 2],
+                            _ => phis.map(|phi| phi * of_phi),
+                        };
+                        // An exact fit has none, and nor has one without degrees of freedom
+                        let known = phis.iter().all(|&phi| phi.is_finite() && phi > 0.0);
+                        if same && known && fit.error_code == 0 && fit.converged {
+                            (found, stopped) = ((Ok(fit), phis, outside), false);
+                        }
+                    }
+                }
+                let (fit, [used, scored], outside) = found;
+                if outside {
                     return Err(outside_the_link(&md.depvar));
                 }
                 let fit = fit?;
@@ -3562,13 +3403,13 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
                 // tell the variance, and the dispersion is that of the last look, if there was one.
                 let sandwich = is_pw || matches!(vce, VceSpec::Robust | VceSpec::Cluster(_));
                 let outer = optimizer_vce.is_some() && !sandwich;
-                let phi = if outer {
-                    evaluator.scored
-                } else {
-                    evaluator.used
+                let phi = if outer { scored } else { used };
+                let kept = (outer && !fit.converged).then_some(used);
+                let variance = match refresh {
+                    Some(left) if gaussian => phi * left / n_eff,
+                    _ => phi,
                 };
-                let kept = (outer && !fit.converged).then_some(evaluator.used);
-                ml_dispersion = Some((phi, evaluator.variance(phi), kept));
+                ml_dispersion = Some((phi, variance, kept));
                 MlFit {
                     derivs: MlDerivs {
                         ll: fit.value,
@@ -3591,13 +3432,13 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
         session.clear_estimation();
         (fit.b, fit.iterations, fit.converged || p == 0, None)
     };
+    drop(cells);
 
     // Fit statistics.
     let (dev, pearson, mus) = if let Some(ref fit) = irls_fit {
         (fit.dev, fit.pearson, Vec::new())
     } else {
-        let mus = problem.limited_means(&b);
-        let [dev, pearson] = problem.fit_statistics(&mus);
+        let ([dev, pearson], mus) = problem.fit_statistics(&b);
         (dev, pearson, mus)
     };
     let n_eff = match weight_kind {
@@ -3622,13 +3463,15 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
         (Scale::X2 | Scale::Default, _) => scale_pearson / df,
     };
     let (dev, pearson) = counted;
-    // The inverse observed information after `ml`, which sweeps the terms out that the rest does not
-    // identify. Black-box: the limits for that hold for the Hessian, so with the dispersion.
+    // The inverse observed information after `ml`.
     let ml_inverse = (irls_fit.is_none() && restricted.is_none()).then(|| {
         let phi = ml_dispersion.map_or(1.0, |(phi, _, _)| phi);
-        let scaled = |cells: Vec<f64>, by: f64| cells.into_iter().map(|x| x * by).collect();
-        let information: Vec<f64> = scaled(problem.information(&b, false), 1.0 / phi);
-        scaled(sym_invsym_pivoted(&information, p).0, 1.0 / phi)
+        let (inverse, _) = problem.swept_information(&b, phi, !stopped);
+        if phi == 1.0 {
+            return inverse;
+        }
+        let over_phi = inverse.iter().map(|x| x * (1.0 / phi));
+        Bread::from(over_phi.collect::<Vec<_>>())
     });
     let (ml_scale, gaussian_s2) =
         ml_dispersion.map_or((scale_v, f64::NAN), |(phi, s2, _)| (phi, s2));
@@ -3641,16 +3484,8 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
     };
 
     // Log likelihood of the fitted model (ML only; IRLS omits e(ll)).
-    let ll = if cmd == "poisson" {
-        (0..n)
-            .map(|i| {
-                let y = md.y[i];
-                let mu = mus[i];
-                md.w[i] * (if y > 0.0 { y * mu.ln() } else { 0.0 } - mu - ln_gamma(y + 1.0))
-            })
-            .sum()
-    } else if !opts.irls {
-        glm_loglik(&family, &md.y, &mus, &m_vals, &md.w, gaussian_s2)
+    let ll = if !opts.irls {
+        problem.family_loglik(&mus, gaussian_s2)
     } else {
         f64::NAN
     };
@@ -3665,19 +3500,19 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
     // Under `glm, irls` with default/explicit `vce(eim)` (non-robust, non-cluster, non-pw),
     // Stata posts the inverse information from the final WLS solve (weights at `mu_{k-1}`).
     // Under `oim`/`robust`/`cluster`/`opg`/`[pw]`, it evaluates at the clamped final `mu_k`.
-    let bread = if let Some(ref fit) = irls_fit {
+    let own_bread: Option<Bread> = if let Some(ref fit) = irls_fit {
         if !is_pw && matches!(vce, VceSpec::Eim) {
-            fit.hinv_last.clone()
+            Some(fit.hinv_last.clone().into())
         } else {
-            invert_info_pd_or_invsym(
-                &problem.information_with_mu(&b, &fit.mu_final, info_kind_expected),
+            let inverse = invert_info_pd_or_invsym(
+                &problem.irls_information(&b, &fit.mu_final, info_kind_expected),
                 p,
                 true,
-            )
-            .ok_or_else(|| SessionError::runtime(507, "matrix has missing values"))?
+            );
+            Some(inverse.ok_or_else(|| SessionError::runtime(507, "matrix has missing values"))?)
         }
     } else if let Some(r) = &restricted {
-        r.inverse(&problem.information(&b, false))?
+        Some(r.inverse(&problem.information(&b, false))?.into())
     } else if info_kind_expected {
         // Black-box Stata 19.5: `vce(eim)` needs information about every term, also about the base
         // levels and the omitted ones.
@@ -3694,11 +3529,14 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
         {
             return Err(singular());
         }
-        invert_info_pd_or_invsym(&problem.information(&b, true), p, true).ok_or_else(singular)?
+        let inverse = invert_info_pd_or_invsym(&problem.information(&b, true), p, true);
+        Some(inverse.ok_or_else(singular)?)
     } else {
-        let not_concave = || SessionError::runtime(430, "Hessian is not negative semidefinite");
-        ml_inverse.clone().ok_or_else(not_concave)?
+        None
     };
+    let bread = own_bread.as_ref().or(ml_inverse.as_ref());
+    let bread =
+        bread.ok_or_else(|| SessionError::runtime(430, "Hessian is not negative semidefinite"))?;
     let eval_scores = || {
         if let Some(ref fit) = irls_fit {
             problem.scores_with_mu(&b, &fit.mu_final)
@@ -3721,7 +3559,8 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
             .iter()
             .copied()
             .filter(|&i| {
-                fit.mu_final[i].is_some_and(|mu| !link.is_share() || link.has_slope(mu, m_vals[i]))
+                let mu = fit.mu_final[i];
+                !mu.is_nan() && (!link.is_share() || link.has_slope(mu, m_vals[i]))
             })
             .collect();
         effective_n(&md.w, &valid_rows, weight_kind)
@@ -3731,12 +3570,12 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
     let (v, n_clust) = if opts.irls && is_pw && !matches!(vce, VceSpec::Cluster(_)) {
         let s = eval_scores();
         (
-            sandwich_rows(&bread, p, &s, &md.w, weight_kind, None, n_eff_vce),
+            sandwich_rows(bread, p, &s, &md.w, weight_kind, None, n_eff_vce),
             None,
         )
     } else if is_ml_pw_oim {
         let s = eval_scores();
-        let mut raw = sandwich_rows(&bread, p, &s, &md.w, weight_kind, None, n_eff_vce);
+        let mut raw = sandwich_rows(bread, p, &s, &md.w, weight_kind, None, n_eff_vce);
         if scale_pw_sandwich {
             for val in &mut raw {
                 *val *= scale_v;
@@ -3775,7 +3614,7 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
             }
             VceSpec::Robust => {
                 let s = eval_scores();
-                let mut v = sandwich_rows(&bread, p, &s, &md.w, weight_kind, None, n_eff_vce);
+                let mut v = sandwich_rows(bread, p, &s, &md.w, weight_kind, None, n_eff_vce);
                 if scale_pw_sandwich && !explicit_vce {
                     for val in &mut v {
                         *val *= scale_v;
@@ -3787,15 +3626,7 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
                 let s = eval_scores();
                 let (ids, g) = cluster_groups(session, cv, &md.sample, &rows)?;
                 (
-                    sandwich_rows(
-                        &bread,
-                        p,
-                        &s,
-                        &md.w,
-                        weight_kind,
-                        Some((&ids, g)),
-                        n_eff_vce,
-                    ),
+                    sandwich_rows(bread, p, &s, &md.w, weight_kind, Some((&ids, g)), n_eff_vce),
                     Some(g),
                 )
             }
@@ -3812,9 +3643,9 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
     // Black-box Stata 19.5: the rank is that of `e(V)`, with a fixed limit for the smallest variance.
     // `ml` with `vce(eim)` takes it before the dispersion of the family is multiplied in.
     let v_rank = if matches!(vce, VceSpec::Eim) && !opts.irls && family.has_dispersion() {
-        sym_invsym_pivoted(&bread, p).1
+        rank_of_pivots(bread, p)
     } else {
-        sym_invsym_pivoted(&v, p).1
+        rank_of_pivots(&v, p)
     };
 
     let mut scalars = BTreeMap::new();
@@ -4276,79 +4107,6 @@ fn exec_glm_inner(session: &mut StataSession, rest: &str, cmd: &str) -> Result<(
     result.publish_owned_with_display(session, opts.level, display)
 }
 
-/// Family log likelihood of a fitted GLM (Stata `glm` conventions: Gaussian at the variance
-/// `s2`, gamma and inverse Gaussian at the dispersion `phi`).
-fn glm_loglik(family: &Family, y: &[f64], mu: &[f64], m: &[f64], w: &[f64], s2: f64) -> f64 {
-    let two_pi = 2.0 * std::f64::consts::PI;
-    match family {
-        Family::Gaussian => {
-            -0.5 * (0..y.len())
-                .map(|i| w[i] * ((y[i] - mu[i]).powi(2) / s2 + (two_pi * s2).ln()))
-                .sum::<f64>()
-        }
-        Family::Binomial(_) => (0..y.len())
-            .map(|i| {
-                let (yi, mi) = (y[i], m[i]);
-                let p = mu[i] / mi;
-                let comb = ln_gamma(mi + 1.0) - ln_gamma(yi + 1.0) - ln_gamma(mi - yi + 1.0);
-                let a = if yi > 0.0 { yi * p.ln() } else { 0.0 };
-                let b = if mi - yi > 0.0 {
-                    (mi - yi) * (1.0 - p).ln()
-                } else {
-                    0.0
-                };
-                w[i] * (comb + a + b)
-            })
-            .sum(),
-        Family::Poisson => (0..y.len())
-            .map(|i| {
-                let yi = y[i];
-                w[i] * (if yi > 0.0 { yi * mu[i].ln() } else { 0.0 } - mu[i] - ln_gamma(yi + 1.0))
-            })
-            .sum(),
-        // Black-box Stata 19.5: the gamma and inverse Gaussian likelihoods are evaluated at
-        // unit scale whatever the dispersion estimate.
-        Family::Gamma => (0..y.len())
-            .map(|i| w[i] * (-y[i] / mu[i] - mu[i].ln()))
-            .sum(),
-        Family::IGaussian => {
-            -0.5 * (0..y.len())
-                .map(|i| {
-                    let yi = y[i];
-                    w[i] * ((yi - mu[i]).powi(2) / (yi * mu[i] * mu[i])
-                        + yi.powi(3).ln()
-                        + two_pi.ln())
-                })
-                .sum::<f64>()
-        }
-        Family::Nbinomial { alpha, .. } => {
-            let a = *alpha;
-            (0..y.len())
-                .map(|i| {
-                    let yi = y[i];
-                    let mui = mu[i];
-                    let am = a * mui;
-                    let term = if a < 1e-12 && am < 1e-12 {
-                        (if yi > 0.0 { yi * mui.ln() } else { 0.0 }) - mui - ln_gamma(yi + 1.0)
-                    } else {
-                        let r = 1.0 / a;
-                        let lgd = nb_ln_gamma_diff_scaled(yi, r);
-                        let t1 = if yi > 0.0 { yi * mui.ln() } else { 0.0 };
-                        let t2 = if am < 1e-8 {
-                            let series = 1.0 - am * (0.5 - am * (1.0 / 3.0 - 0.25 * am));
-                            yi * am.ln_1p() + mui * series
-                        } else {
-                            (yi + r) * am.ln_1p()
-                        };
-                        lgd - ln_gamma(yi + 1.0) + t1 - t2
-                    };
-                    w[i] * term
-                })
-                .sum()
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // predict
 // ---------------------------------------------------------------------------------------------
@@ -4666,9 +4424,12 @@ impl Leverage {
         let (inverse, _) = sym_invsym_pivoted(&products, k);
         let mut diagonal = vec![None; data.n_obs()];
         let all: Vec<usize> = (0..k).collect();
+        let inverse = Covariance::new(&inverse, k);
+        let mut found = Vec::new();
         for (row, x, _, own) in &rows {
-            diagonal[*row] =
-                Some(own * crate::estimation::discrete::quad_form(x, &inverse, k, &all));
+            found.clear();
+            found.extend(x.iter().copied().enumerate().filter(|(_, x)| *x != 0.0));
+            diagonal[*row] = Some(own * inverse.quad_form(&found, &all).max(0.0));
         }
         Ok(Self(diagonal))
     }
@@ -4858,15 +4619,17 @@ pub(crate) fn predict_glm_count(
     let k = est.stripes.len();
     let range: Vec<usize> = (0..k).collect();
     let n_obs = session.dataset().n_obs();
-    let num_at = |session: &StataSession, var: &str, row: usize| -> Option<f64> {
-        match session
-            .dataset()
-            .variable(var)
-            .and_then(|v| v.data().get_num(row))
-        {
-            Some(StataNum::Finite(v)) => Some(v),
-            _ => None,
-        }
+    let data_of = |name: &str| session.dataset().variable(name).map(StataVariable::data);
+    let num_at = |data: Option<&ColumnData>, row: usize| match data?.get_num(row) {
+        Some(StataNum::Finite(v)) => Some(v),
+        _ => None,
+    };
+    let depvar = data_of(&est.depvar);
+    let offset = offset_expr.as_ref().filter(|_| !nooffset);
+    let offset = offset.map(|(name, is_log)| (data_of(name), *is_log));
+    let denom_var = match &denom {
+        Denom::Const(_) => None,
+        Denom::Var(name) => data_of(name),
     };
     let outside_the_family = || {
         let text = format!("{} has values outside the family's domain", est.depvar);
@@ -4901,12 +4664,12 @@ pub(crate) fn predict_glm_count(
         // Black-box: `ml` evaluates the likelihood again. It first looks at the outcome and the trials
         // of all rows that were asked for, whatever else is missing there.
         for row in (0..n_obs).filter(|&row| mask[row]) {
-            let y = num_at(session, &est.depvar, row);
+            let y = num_at(depvar, row);
             let outside = match &family {
                 Family::Binomial(trials) => {
                     let m = match trials {
                         Denom::Const(m) => Some(*m),
-                        Denom::Var(name) => num_at(session, name, row),
+                        Denom::Var(_) => num_at(denom_var, row),
                     };
                     m.is_some_and(|m| m <= 0.0 || y.is_some_and(|y| y > m))
                         || y.is_some_and(|y| y < 0.0)
@@ -4935,15 +4698,15 @@ pub(crate) fn predict_glm_count(
         Some(crate::session::StataScalar::Float(phi)) => *phi,
         _ => 1.0,
     };
+    let mut rows = XbRows::of_model(est, session.dataset());
+    let covariance = Covariance::new(&est.v, k);
+    let mut x = Vec::new();
     let mut values: Vec<Option<f64>> = vec![None; n_obs];
     for (row, &active) in mask.iter().enumerate() {
         if !active {
             continue;
         }
-        let Some(xrow) =
-            est.design
-                .evaluate_row(session.dataset(), row, UnseenLevelPolicy::Zero)?
-        else {
+        let Some(xb0) = rows.get(row)? else {
             continue;
         };
         if stat == CountStat::Hat {
@@ -4953,7 +4716,7 @@ pub(crate) fn predict_glm_count(
         if ml_score {
             // Black-box: rows without an outcome or a weight, or with a weight of 0, are left out. Other
             // weights are checked before anything else can be missing.
-            if num_at(session, &est.depvar, row).is_none() {
+            if num_at(depvar, row).is_none() {
                 continue;
             }
             if let Some(weight) = &weight {
@@ -4971,10 +4734,9 @@ pub(crate) fn predict_glm_count(
                 }
             }
         }
-        let xb0: f64 = xrow.iter().zip(&est.b).map(|(a, c)| a * c).sum();
-        let off = match &offset_expr {
-            Some((var, is_log)) if !nooffset => match num_at(session, var, row) {
-                Some(v) if *is_log => {
+        let off = match offset {
+            Some((data, is_log)) => match num_at(data, row) {
+                Some(v) if is_log => {
                     if v > 0.0 {
                         v.ln()
                     } else if stat == CountStat::Score && !after_irls {
@@ -4991,7 +4753,7 @@ pub(crate) fn predict_glm_count(
         let eta = xb0 + off;
         let m = match &denom {
             Denom::Const(c) => *c,
-            Denom::Var(v) => match num_at(session, v, row) {
+            Denom::Var(_) => match num_at(denom_var, row) {
                 Some(x) => x,
                 None if is_glm && stat == CountStat::Stdp => 1.0,
                 None => {
@@ -5003,7 +4765,8 @@ pub(crate) fn predict_glm_count(
         let val = match stat {
             CountStat::Xb => eta,
             CountStat::Stdp => {
-                crate::estimation::discrete::quad_form(&xrow, &est.v, k, &range).sqrt()
+                rows.nonzeros(row, &mut x)?;
+                covariance.quad_form(&x, &range).max(0.0).sqrt()
             }
             CountStat::N | CountStat::Mu => link.mu(eta, m),
             CountStat::Ir => xb0.exp(),
@@ -5013,7 +4776,7 @@ pub(crate) fn predict_glm_count(
             }
             CountStat::Hat => unreachable!("done above"),
             CountStat::Score => {
-                let Some(y) = num_at(session, &est.depvar, row) else {
+                let Some(y) = num_at(depvar, row) else {
                     continue;
                 };
                 if after_irls {
@@ -5037,7 +4800,7 @@ pub(crate) fn predict_glm_count(
             | CountStat::Likelihood
             | CountStat::Working
             | CountStat::Anscombe => {
-                let Some(y) = num_at(session, &est.depvar, row) else {
+                let Some(y) = num_at(depvar, row) else {
                     continue;
                 };
                 let mu = link.mu(eta, m);
@@ -5098,6 +4861,7 @@ pub(crate) fn predict_glm_count(
             values[row] = Some(val);
         }
     }
+    drop(rows);
     if stat == CountStat::Score && !after_irls {
         if scored_rows == 0 {
             return Err(SessionError::runtime(2000, "no observations"));

@@ -1,0 +1,490 @@
+{
+  "schema_version": 1,
+  "case_id": "xtpcse_with_more_panels_than_rows_of_a_matrix",
+  "reference_engine": "stata-se",
+  "run": {
+    "checkpoints": [
+      {
+        "observed_rc": 0,
+        "scalars": {
+          "e(N)": {
+            "kind": "float",
+            "value": 33003.0
+          },
+          "e(N_g)": {
+            "kind": "float",
+            "value": 11001.0
+          },
+          "e(n_cf)": {
+            "kind": "float",
+            "value": 2.0
+          },
+          "e(n_cr)": {
+            "kind": "float",
+            "value": 0.0
+          },
+          "e(n_cv)": {
+            "kind": "float",
+            "value": 1.0
+          },
+          "scalar(correlated)": {
+            "kind": "float",
+            "value": 915.0
+          },
+          "scalar(has_sigma)": {
+            "kind": "float",
+            "value": 0.0
+          },
+          "scalar(pairwise)": {
+            "kind": "float",
+            "value": 915.0
+          }
+        },
+        "matrices": {
+          "e(V)": {
+            "rows": 2,
+            "cols": 2,
+            "row_stripes": [
+              [
+                "",
+                "x"
+              ],
+              [
+                "",
+                "_cons"
+              ]
+            ],
+            "col_stripes": [
+              [
+                "",
+                "x"
+              ],
+              [
+                "",
+                "_cons"
+              ]
+            ],
+            "values": [
+              {
+                "kind": "finite",
+                "value": 0.00014266609246303086
+              },
+              {
+                "kind": "finite",
+                "value": 1.1952989658134524e-8
+              },
+              {
+                "kind": "finite",
+                "value": 1.1952989658134524e-8
+              },
+              {
+                "kind": "finite",
+                "value": 0.00014319912974184985
+              }
+            ]
+          },
+          "e(b)": {
+            "rows": 1,
+            "cols": 2,
+            "row_stripes": [
+              [
+                "",
+                "y1"
+              ]
+            ],
+            "col_stripes": [
+              [
+                "",
+                "x"
+              ],
+              [
+                "",
+                "_cons"
+              ]
+            ],
+            "values": [
+              {
+                "kind": "finite",
+                "value": 0.9962865656583043
+              },
+              {
+                "kind": "finite",
+                "value": -0.008698723516890506
+              }
+            ]
+          }
+        },
+        "sample": null,
+        "dataset": null,
+        "stdout": "Number of observations (_N) was 0, now 33,003.\n\nPanel variable: id (strongly balanced)\n Time variable: yr, 0 to 2\n         Delta: 1 unit\ncould not save matrix e(Sigma), too many elements\n\nLinear regression, independent panels corrected standard errors\n\nGroup variable:   id                            Number of obs     =     33,003\nTime variable:    yr                            Number of groups  =     11,001\nPanels:           independent (balanced)        Obs per group:\nAutocorrelation:  no autocorrelation                          min =          3\n                                                              avg =          3\n                                                              max =          3\nEstimated covariances      =         1          R-squared         =     0.1741\nEstimated autocorrelations =         0          Wald chi2(1)      =    6957.41\nEstimated coefficients     =         2          Prob > chi2       =     0.0000\n\n------------------------------------------------------------------------------\n             |           Indep-corrected\n           y | Coefficient  std. err.      z    P>|z|     [95% conf. interval]\n-------------+----------------------------------------------------------------\n           x |   .9962866   .0119443    83.41   0.000     .9728762    1.019697\n       _cons |  -.0086987   .0119666    -0.73   0.467    -.0321528    .0147553\n------------------------------------------------------------------------------\n",
+        "output_files": {},
+        "completed": true
+      },
+      {
+        "observed_rc": 0,
+        "scalars": {
+          "e(N)": {
+            "kind": "float",
+            "value": 33003.0
+          },
+          "e(N_g)": {
+            "kind": "float",
+            "value": 11001.0
+          },
+          "e(n_cf)": {
+            "kind": "float",
+            "value": 2.0
+          },
+          "e(n_cr)": {
+            "kind": "float",
+            "value": 1.0
+          },
+          "e(n_cv)": {
+            "kind": "float",
+            "value": 11001.0
+          },
+          "scalar(correlated)": {
+            "kind": "float",
+            "value": 915.0
+          },
+          "scalar(has_rho)": {
+            "kind": "float",
+            "value": 1.0
+          },
+          "scalar(has_sigma)": {
+            "kind": "float",
+            "value": 0.0
+          },
+          "scalar(pairwise)": {
+            "kind": "float",
+            "value": 915.0
+          }
+        },
+        "matrices": {
+          "e(V)": {
+            "rows": 2,
+            "cols": 2,
+            "row_stripes": [
+              [
+                "",
+                "x"
+              ],
+              [
+                "",
+                "_cons"
+              ]
+            ],
+            "col_stripes": [
+              [
+                "",
+                "x"
+              ],
+              [
+                "",
+                "_cons"
+              ]
+            ],
+            "values": [
+              {
+                "kind": "finite",
+                "value": 0.00014242288771061475
+              },
+              {
+                "kind": "finite",
+                "value": -6.238404512966744e-7
+              },
+              {
+                "kind": "finite",
+                "value": -6.238404512966744e-7
+              },
+              {
+                "kind": "finite",
+                "value": 0.0001428173446112462
+              }
+            ]
+          },
+          "e(b)": {
+            "rows": 1,
+            "cols": 2,
+            "row_stripes": [
+              [
+                "",
+                "y1"
+              ]
+            ],
+            "col_stripes": [
+              [
+                "",
+                "x"
+              ],
+              [
+                "",
+                "_cons"
+              ]
+            ],
+            "values": [
+              {
+                "kind": "finite",
+                "value": 0.9962831080393957
+              },
+              {
+                "kind": "finite",
+                "value": -0.008701696679436806
+              }
+            ]
+          }
+        },
+        "sample": null,
+        "dataset": null,
+        "stdout": "note: estimates of rho outside [-1,1] bounded to be in the range [-1,1].\ncould not save matrix e(Sigma), too many elements\n\nPrais–Winsten regression, heteroskedastic panels corrected standard errors\n\nGroup variable:   id                            Number of obs     =     33,003\nTime variable:    yr                            Number of groups  =     11,001\nPanels:           heteroskedastic (balanced)    Obs per group:\nAutocorrelation:  common AR(1)                                min =          3\n                                                              avg =          3\n                                                              max =          3\nEstimated covariances      =     11001          R-squared         =     0.1741\nEstimated autocorrelations =         1          Wald chi2(1)      =    6969.25\nEstimated coefficients     =         2          Prob > chi2       =     0.0000\n\n------------------------------------------------------------------------------\n             |            Het-corrected\n           y | Coefficient  std. err.      z    P>|z|     [95% conf. interval]\n-------------+----------------------------------------------------------------\n           x |   .9962831   .0119341    83.48   0.000     .9728927    1.019674\n       _cons |  -.0087017   .0119506    -0.73   0.467    -.0321245    .0147211\n-------------+----------------------------------------------------------------\n         rho |   -.002014\n------------------------------------------------------------------------------\n",
+        "output_files": {},
+        "completed": true
+      },
+      {
+        "observed_rc": 0,
+        "scalars": {
+          "e(N)": {
+            "kind": "float",
+            "value": 33003.0
+          },
+          "e(N_g)": {
+            "kind": "float",
+            "value": 11001.0
+          },
+          "e(n_cf)": {
+            "kind": "float",
+            "value": 2.0
+          },
+          "e(n_cr)": {
+            "kind": "float",
+            "value": 11001.0
+          },
+          "e(n_cv)": {
+            "kind": "float",
+            "value": 11001.0
+          },
+          "scalar(correlated)": {
+            "kind": "float",
+            "value": 915.0
+          },
+          "scalar(has_rho)": {
+            "kind": "float",
+            "value": 0.0
+          },
+          "scalar(has_sigma)": {
+            "kind": "float",
+            "value": 0.0
+          },
+          "scalar(pairwise)": {
+            "kind": "float",
+            "value": 915.0
+          }
+        },
+        "matrices": {
+          "e(V)": {
+            "rows": 2,
+            "cols": 2,
+            "row_stripes": [
+              [
+                "",
+                "x"
+              ],
+              [
+                "",
+                "_cons"
+              ]
+            ],
+            "col_stripes": [
+              [
+                "",
+                "x"
+              ],
+              [
+                "",
+                "_cons"
+              ]
+            ],
+            "values": [
+              {
+                "kind": "finite",
+                "value": 0.00008808820697688531
+              },
+              {
+                "kind": "finite",
+                "value": -1.5226061705037551e-7
+              },
+              {
+                "kind": "finite",
+                "value": -1.5226061705037551e-7
+              },
+              {
+                "kind": "finite",
+                "value": 0.00008768729153598909
+              }
+            ]
+          },
+          "e(b)": {
+            "rows": 1,
+            "cols": 2,
+            "row_stripes": [
+              [
+                "",
+                "y1"
+              ]
+            ],
+            "col_stripes": [
+              [
+                "",
+                "x"
+              ],
+              [
+                "",
+                "_cons"
+              ]
+            ],
+            "values": [
+              {
+                "kind": "finite",
+                "value": 0.9959773309829865
+              },
+              {
+                "kind": "finite",
+                "value": -0.0009937662257029115
+              }
+            ]
+          }
+        },
+        "sample": null,
+        "dataset": null,
+        "stdout": "could not save matrix e(rhomat), too many elements\nnote: estimates of rho outside [-1,1] bounded to be in the range [-1,1].\ncould not save matrix e(Sigma), too many elements\n\nPrais–Winsten regression, heteroskedastic panels corrected standard errors\n\nGroup variable:   id                            Number of obs     =     33,003\nTime variable:    yr                            Number of groups  =     11,001\nPanels:           heteroskedastic (balanced)    Obs per group:\nAutocorrelation:  panel-specific AR(1)                        min =          3\n                                                              avg =          3\n                                                              max =          3\nEstimated covariances      =     11001          R-squared         =     0.2458\nEstimated autocorrelations =     11001          Wald chi2(1)      =   11261.11\nEstimated coefficients     =         2          Prob > chi2       =     0.0000\n\n------------------------------------------------------------------------------\n             |            Het-corrected\n           y | Coefficient  std. err.      z    P>|z|     [95% conf. interval]\n-------------+----------------------------------------------------------------\n           x |   .9959773   .0093855   106.12   0.000      .977582    1.014373\n       _cons |  -.0009938   .0093641    -0.11   0.915    -.0193472    .0173596\n------------------------------------------------------------------------------\n        rhos = (not saved)\n------------------------------------------------------------------------------\n",
+        "output_files": {},
+        "completed": true
+      },
+      {
+        "observed_rc": 0,
+        "scalars": {
+          "e(N)": {
+            "kind": "float",
+            "value": 33000.0
+          },
+          "e(N_g)": {
+            "kind": "float",
+            "value": 11000.0
+          },
+          "e(n_cf)": {
+            "kind": "float",
+            "value": 2.0
+          },
+          "e(n_cr)": {
+            "kind": "float",
+            "value": 0.0
+          },
+          "e(n_cv)": {
+            "kind": "float",
+            "value": 11000.0
+          },
+          "scalar(correlated)": {
+            "kind": "float",
+            "value": 915.0
+          },
+          "scalar(has_rho)": {
+            "kind": "float",
+            "value": 0.0
+          },
+          "scalar(has_sigma)": {
+            "kind": "float",
+            "value": 1.0
+          },
+          "scalar(pairwise)": {
+            "kind": "float",
+            "value": 915.0
+          }
+        },
+        "matrices": {
+          "e(V)": {
+            "rows": 2,
+            "cols": 2,
+            "row_stripes": [
+              [
+                "",
+                "x"
+              ],
+              [
+                "",
+                "_cons"
+              ]
+            ],
+            "col_stripes": [
+              [
+                "",
+                "x"
+              ],
+              [
+                "",
+                "_cons"
+              ]
+            ],
+            "values": [
+              {
+                "kind": "finite",
+                "value": 0.0001424443651926261
+              },
+              {
+                "kind": "finite",
+                "value": -6.331195518115874e-7
+              },
+              {
+                "kind": "finite",
+                "value": -6.331195518115874e-7
+              },
+              {
+                "kind": "finite",
+                "value": 0.00014322206008021742
+              }
+            ]
+          },
+          "e(b)": {
+            "rows": 1,
+            "cols": 2,
+            "row_stripes": [
+              [
+                "",
+                "y1"
+              ]
+            ],
+            "col_stripes": [
+              [
+                "",
+                "x"
+              ],
+              [
+                "",
+                "_cons"
+              ]
+            ],
+            "values": [
+              {
+                "kind": "finite",
+                "value": 0.9962621055351291
+              },
+              {
+                "kind": "finite",
+                "value": -0.008673773936289967
+              }
+            ]
+          }
+        },
+        "sample": null,
+        "dataset": null,
+        "stdout": "\nLinear regression, heteroskedastic panels corrected standard errors\n\nGroup variable:   id                            Number of obs     =     33,000\nTime variable:    yr                            Number of groups  =     11,000\nPanels:           heteroskedastic (balanced)    Obs per group:\nAutocorrelation:  no autocorrelation                          min =          3\n                                                              avg =          3\n                                                              max =          3\nEstimated covariances      =     11000          R-squared         =     0.1741\nEstimated autocorrelations =         0          Wald chi2(1)      =    6967.90\nEstimated coefficients     =         2          Prob > chi2       =     0.0000\n\n------------------------------------------------------------------------------\n             |            Het-corrected\n           y | Coefficient  std. err.      z    P>|z|     [95% conf. interval]\n-------------+----------------------------------------------------------------\n           x |   .9962621    .011935    83.47   0.000     .9728699    1.019654\n       _cons |  -.0086738   .0119675    -0.72   0.469    -.0321297    .0147822\n------------------------------------------------------------------------------\n",
+        "output_files": {},
+        "completed": true
+      }
+    ],
+    "eof_rc": 0,
+    "eof_completed": true,
+    "eof_diagnostic": null,
+    "execution_trace": [],
+    "confinement": null
+  }
+}

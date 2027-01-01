@@ -70,6 +70,14 @@ pub enum DifferentialError {
     #[error("missing golden snapshot for case {case_id:?} at {path}")]
     MissingGolden { case_id: String, path: PathBuf },
 
+    #[error(
+        "case {case_id:?} is listed as pending but already has the golden {golden}: remove its line from the list of pending goldens"
+    )]
+    StalePendingGolden { case_id: String, golden: PathBuf },
+
+    #[error("invalid list of pending goldens {manifest}: {reason}")]
+    InvalidPendingManifest { manifest: PathBuf, reason: String },
+
     #[error("engine {engine:?} execution failed: {message}")]
     EngineFailure { engine: String, message: String },
 
@@ -429,6 +437,9 @@ pub fn assert_parity(
 }
 
 /// Execute a differential test case under `mode` (`GoldenOnly` or `Live`).
+///
+/// Under `GoldenOnly`, a case that waits for its golden ([`GoldenStore::is_pending`]) is compared
+/// with nothing: the candidate runs, and its observation is returned for the test's own assertions.
 pub fn run_differential_case(
     case: &DiffCase,
     candidate: &dyn DifferentialEngine,
@@ -459,6 +470,11 @@ pub fn run_differential_case(
                 store.save_observation(case, reference.name(), &obs)?;
             }
             obs
+        }
+        ExecutionMode::GoldenOnly if store.is_pending(&case.case_id)? => {
+            let candidate_obs = candidate.execute(case)?;
+            golden::report_pending(&case.case_id, candidate_obs.observed_rc);
+            return Ok(candidate_obs);
         }
         ExecutionMode::GoldenOnly => store.load(&case.case_id)?.observation,
     };
@@ -557,6 +573,7 @@ pub fn load_run_golden(
     case_id: &str,
 ) -> Result<CapturedRun, DifferentialError> {
     let path = run_golden_path(store, case_id)?;
+    store.is_pending(case_id)?;
     if !path.exists() {
         return Err(DifferentialError::MissingGolden {
             case_id: case_id.to_string(),
@@ -615,6 +632,11 @@ pub fn run_differential_run(
                 store.save_run(case, reference.name(), &run)?;
             }
             run
+        }
+        ExecutionMode::GoldenOnly if store.is_pending(&case.case_id)? => {
+            let candidate_run = candidate.execute_run(case)?;
+            golden::report_pending(&case.case_id, candidate_run.eof_rc);
+            return Ok(candidate_run);
         }
         ExecutionMode::GoldenOnly => load_run_golden(store, &case.case_id)?,
     };

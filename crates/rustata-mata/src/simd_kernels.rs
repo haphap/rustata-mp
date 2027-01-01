@@ -1258,20 +1258,25 @@ impl WithSimd for MatmulIpjOp<'_> {
     #[inline(always)]
     fn with_simd<S: Simd>(self, simd: S) -> bool {
         MatmulPartOp::<false> {
-            rows: 0..self.k,
+            a_cols: self.k,
+            first: true,
+            last: true,
             sums: &mut [],
             symmetric: false,
-            whole: self,
+            block: self,
         }
         .with_simd(simd)
     }
 }
 
-/// The kernel of [`MatmulIpjOp`]. With `PART` (for `A' * B` only) it adds the products of a block
-/// of `rows` to the sums of the blocks before it.
+/// The kernel of [`MatmulIpjOp`]. With `PART` the `k` products of each cell are a block of all its
+/// products, which are added to the sums of the blocks before it.
 struct MatmulPartOp<'a, const PART: bool> {
-    whole: MatmulIpjOp<'a>,
-    rows: core::ops::Range<usize>,
+    block: MatmulIpjOp<'a>,
+    /// Cells from one row of `a` to the next, for `A * B`.
+    a_cols: usize,
+    first: bool,
+    last: bool,
     /// The sums so far (`n x m`), for all but a first block that is also the last one.
     sums: &'a mut [f64],
     /// Leaves out the cells below the diagonal strips.
@@ -1292,14 +1297,13 @@ impl<const PART: bool> WithSimd for MatmulPartOp<'_, PART> {
             a,
             b,
             out,
-        } = self.whole;
-        debug_assert!(transpose_a || !PART);
-        let (p0, p1) = if PART {
-            (self.rows.start, self.rows.end)
+        } = self.block;
+        let (first, last) = if PART {
+            (self.first, self.last)
         } else {
-            (0, k)
+            (true, true)
         };
-        let (first, last) = (p0 == 0, p1 == k);
+        let a_cols = if PART { self.a_cols } else { k };
         // Rows of the result that the columns before `end` need.
         let rows_to = |end: usize| if PART && self.symmetric { end } else { n };
         let w = S::F64_LANES;
@@ -1353,7 +1357,7 @@ impl<const PART: bool> WithSimd for MatmulPartOp<'_, PART> {
                 let (mut c20, mut c21) = (start_vec!(i + 2, j), start_vec!(i + 2, j + w));
                 let (mut c30, mut c31) = (start_vec!(i + 3, j), start_vec!(i + 3, j + w));
                 if transpose_a {
-                    for p in p0..p1 {
+                    for p in 0..k {
                         let b_off = p * m + j;
                         let b_chunks = S::as_simd_f64s(&b[b_off..b_off + two_w]).0;
                         let b0 = b_chunks[0];
@@ -1373,10 +1377,10 @@ impl<const PART: bool> WithSimd for MatmulPartOp<'_, PART> {
                         c31 = simd.add_f64s(c31, simd.mul_f64s(a3, b1));
                     }
                 } else {
-                    let r0 = &a[i * k..(i + 1) * k];
-                    let r1 = &a[(i + 1) * k..(i + 2) * k];
-                    let r2 = &a[(i + 2) * k..(i + 3) * k];
-                    let r3 = &a[(i + 3) * k..(i + 4) * k];
+                    let r0 = &a[i * a_cols..i * a_cols + k];
+                    let r1 = &a[(i + 1) * a_cols..(i + 1) * a_cols + k];
+                    let r2 = &a[(i + 2) * a_cols..(i + 2) * a_cols + k];
+                    let r3 = &a[(i + 3) * a_cols..(i + 3) * a_cols + k];
                     for p in 0..k {
                         let b_off = p * m + j;
                         let b_chunks = S::as_simd_f64s(&b[b_off..b_off + two_w]).0;
@@ -1409,7 +1413,7 @@ impl<const PART: bool> WithSimd for MatmulPartOp<'_, PART> {
             while i < n_to {
                 let (mut c0, mut c1) = (start_vec!(i, j), start_vec!(i, j + w));
                 if transpose_a {
-                    for p in p0..p1 {
+                    for p in 0..k {
                         let b_off = p * m + j;
                         let b_chunks = S::as_simd_f64s(&b[b_off..b_off + two_w]).0;
                         let a0 = simd.splat_f64s(a[p * n + i]);
@@ -1417,7 +1421,7 @@ impl<const PART: bool> WithSimd for MatmulPartOp<'_, PART> {
                         c1 = simd.add_f64s(c1, simd.mul_f64s(a0, b_chunks[1]));
                     }
                 } else {
-                    let r0 = &a[i * k..(i + 1) * k];
+                    let r0 = &a[i * a_cols..i * a_cols + k];
                     for (p, &av) in r0.iter().enumerate() {
                         let b_off = p * m + j;
                         let b_chunks = S::as_simd_f64s(&b[b_off..b_off + two_w]).0;
@@ -1441,7 +1445,7 @@ impl<const PART: bool> WithSimd for MatmulPartOp<'_, PART> {
                 let (mut c0, mut c1) = (start_vec!(i, j), start_vec!(i + 1, j));
                 let (mut c2, mut c3) = (start_vec!(i + 2, j), start_vec!(i + 3, j));
                 if transpose_a {
-                    for p in p0..p1 {
+                    for p in 0..k {
                         let b_off = p * m + j;
                         let b0 = S::as_simd_f64s(&b[b_off..b_off + w]).0[0];
                         let a_p = &a[p * n + i..p * n + i + 4];
@@ -1451,10 +1455,10 @@ impl<const PART: bool> WithSimd for MatmulPartOp<'_, PART> {
                         c3 = simd.add_f64s(c3, simd.mul_f64s(simd.splat_f64s(a_p[3]), b0));
                     }
                 } else {
-                    let r0 = &a[i * k..(i + 1) * k];
-                    let r1 = &a[(i + 1) * k..(i + 2) * k];
-                    let r2 = &a[(i + 2) * k..(i + 3) * k];
-                    let r3 = &a[(i + 3) * k..(i + 4) * k];
+                    let r0 = &a[i * a_cols..i * a_cols + k];
+                    let r1 = &a[(i + 1) * a_cols..(i + 1) * a_cols + k];
+                    let r2 = &a[(i + 2) * a_cols..(i + 2) * a_cols + k];
+                    let r3 = &a[(i + 3) * a_cols..(i + 3) * a_cols + k];
                     for p in 0..k {
                         let b_off = p * m + j;
                         let b0 = S::as_simd_f64s(&b[b_off..b_off + w]).0[0];
@@ -1473,13 +1477,13 @@ impl<const PART: bool> WithSimd for MatmulPartOp<'_, PART> {
             while i < n_to {
                 let mut c0 = start_vec!(i, j);
                 if transpose_a {
-                    for p in p0..p1 {
+                    for p in 0..k {
                         let b_off = p * m + j;
                         let b0 = S::as_simd_f64s(&b[b_off..b_off + w]).0[0];
                         c0 = simd.add_f64s(c0, simd.mul_f64s(simd.splat_f64s(a[p * n + i]), b0));
                     }
                 } else {
-                    let r0 = &a[i * k..(i + 1) * k];
+                    let r0 = &a[i * a_cols..i * a_cols + k];
                     for (p, &av) in r0.iter().enumerate() {
                         let b_off = p * m + j;
                         let b0 = S::as_simd_f64s(&b[b_off..b_off + w]).0[0];
@@ -1506,7 +1510,7 @@ impl<const PART: bool> WithSimd for MatmulPartOp<'_, PART> {
                 };
                 let (mut s0, mut s1, mut s2, mut s3) = (start(0), start(1), start(2), start(3));
                 if transpose_a {
-                    for p in p0..p1 {
+                    for p in 0..k {
                         let bv = b[p * m + jj];
                         let a_p = &a[p * n + i..p * n + i + 4];
                         s0 += a_p[0] * bv;
@@ -1515,10 +1519,10 @@ impl<const PART: bool> WithSimd for MatmulPartOp<'_, PART> {
                         s3 += a_p[3] * bv;
                     }
                 } else {
-                    let r0 = &a[i * k..(i + 1) * k];
-                    let r1 = &a[(i + 1) * k..(i + 2) * k];
-                    let r2 = &a[(i + 2) * k..(i + 3) * k];
-                    let r3 = &a[(i + 3) * k..(i + 4) * k];
+                    let r0 = &a[i * a_cols..i * a_cols + k];
+                    let r1 = &a[(i + 1) * a_cols..(i + 1) * a_cols + k];
+                    let r2 = &a[(i + 2) * a_cols..(i + 2) * a_cols + k];
+                    let r3 = &a[(i + 3) * a_cols..(i + 3) * a_cols + k];
                     for p in 0..k {
                         let bv = b[p * m + jj];
                         s0 += r0[p] * bv;
@@ -1543,11 +1547,11 @@ impl<const PART: bool> WithSimd for MatmulPartOp<'_, PART> {
             while i < n_to {
                 let mut s0 = if first { 0.0 } else { self.sums[i * m + jj] };
                 if transpose_a {
-                    for p in p0..p1 {
+                    for p in 0..k {
                         s0 += a[p * n + i] * b[p * m + jj];
                     }
                 } else {
-                    let r0 = &a[i * k..(i + 1) * k];
+                    let r0 = &a[i * a_cols..i * a_cols + k];
                     for (p, &av) in r0.iter().enumerate() {
                         s0 += av * b[p * m + jj];
                     }
@@ -1732,13 +1736,8 @@ pub(crate) fn matmul_finite_simd_with_scratch(
         ));
     }
 
-    // 1 x k * k x m rowvec-mat AND general n x k * k x m:
-    // Row-by-row output-vectorized `i-p-j` SIMD tiled in stack `[f64; STACK_ACC_CAP]` (zero heap
-    // scratch beyond `out`).
-    #[cfg(not(target_arch = "wasm32"))]
-    let scheduler = scratch.as_deref().and_then(|pool| pool.product_rows);
-    let mut out = crate::cells::Cells::output(take_overwritten_reals(scratch, n, m)?);
     if MatmulSparseRowsOp::is_worth_it(af, k, m) {
+        let mut out = crate::cells::Cells::output(take_overwritten_reals(scratch, n, m)?);
         let has_missing = arch().dispatch(MatmulSparseRowsOp {
             k,
             m,
@@ -1748,75 +1747,323 @@ pub(crate) fn matmul_finite_simd_with_scratch(
         });
         return Ok((RealMatrix::from_product(n, m, out, has_missing), true));
     }
-    let fill = |first: usize, dst: &mut [MataReal]| {
-        let rows = dst.len() / m;
-        arch().dispatch(MatmulIpjOp {
-            n: rows,
-            k,
-            m,
-            out_cols: m,
-            transpose_a: false,
-            a: &af[first * k..(first + rows) * k],
-            b: bf,
-            out: dst,
-        })
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let parallel = scheduler.and_then(|(pool, limit, run)| run(pool, limit, k, m, &mut out, &fill));
-    #[cfg(target_arch = "wasm32")]
-    let parallel = None;
-    let has_missing = parallel.unwrap_or_else(|| fill(0, &mut out));
-    Ok((RealMatrix::from_product(n, m, out, has_missing), true))
+
+    // 1 x k * k x m rowvec-mat AND general n x k * k x m.
+    let product = matmul_blocks((n, k, m), (false, false), a, b, scratch)?;
+    Ok((product, true))
 }
 
-/// Matrix product when an operand has missing values (`n, k, m >= 1`, `a.cols() == b.rows()`). A
-/// missing value makes its row (of `a`) or its column (of `b`) of the product missing, and no
-/// other cell depends on it: with zeros in its place the product has every other cell right.
-pub(crate) fn matmul_missing_simd(
+/// Cells of both operands in one block of a product: 256 KiB, a part of a level-2 cache.
+const BLOCK_CELLS: usize = 1 << 15;
+
+/// Whether the operands (over 2 MiB) of a product do not stay in the cache for all columns of the
+/// result. Blocks of them do, and pay as long as the result, which every block reads and writes, is
+/// much smaller.
+fn worth_blocks((n, k, m): (usize, usize, usize)) -> bool {
+    let cells = k.saturating_mul(n.saturating_add(m));
+    cells > 1 << 18 && n.saturating_mul(m) <= cells / 8
+}
+
+/// `A * B`, with `A: n x k` and `B: k x m` for `n, k, m >= 1`. An operand marked in `transposed` is
+/// the transpose of that. The products of each cell are added in the order `p = 0..k`, without FMA.
+///
+/// A missing value makes its row (that of `A`) or its column (that of `B`) of the product missing,
+/// and no other cell depends on it: with zeros in its place the product has every other cell right.
+fn matmul_blocks(
+    (n, k, m): (usize, usize, usize),
+    transposed: (bool, bool),
     a: &RealMatrix,
     b: &RealMatrix,
     mut scratch: Option<&mut ScratchPool>,
 ) -> MataResult<RealMatrix> {
-    let (n, k, m) = (a.rows(), a.cols(), b.cols());
-    let mut zeros_for_missing = |x: &RealMatrix| {
-        let mut cells = take_empty_reals(scratch.as_deref_mut(), x.rows(), x.cols())?;
-        let zero_or = |&v: &MataReal| if v.is_missing() { MataReal::ZERO } else { v };
-        cells.extend(x.as_slice().iter().map(zero_or));
-        MataResult::Ok(cells)
+    let (transpose_a, transpose_b) = transposed;
+    // `X' * X` or `X * X'`: the factors of a product may change places, so that the cells on both
+    // sides of the diagonal have the same bits. Below 8,192 products the second half costs less than
+    // the copy.
+    let symmetric = transpose_a != transpose_b
+        && std::ptr::eq(a.as_slice(), b.as_slice())
+        && n == m
+        && n.saturating_mul(n).saturating_mul(k) >= 1 << 13;
+    let blocks = worth_blocks((n, k, m));
+    let mut out =
+        crate::cells::Cells::output(take_overwritten_reals(scratch.as_deref_mut(), n, m)?);
+    if !transpose_a && !transpose_b && !a.has_missing() && !b.has_missing() {
+        let af = RealMatrix::raw_slice_as_f64(a.as_slice());
+        let bf = RealMatrix::raw_slice_as_f64(b.as_slice());
+        // Workers own complete rows, including the full inner dimension. A
+        // declined dispatch still uses upstream's cache blocking for long dots.
+        let fill = |first: usize, dst: &mut [MataReal]| {
+            let rows = dst.len() / m;
+            arch().dispatch(MatmulIpjOp {
+                n: rows,
+                k,
+                m,
+                out_cols: m,
+                transpose_a: false,
+                a: &af[first * k..(first + rows) * k],
+                b: bf,
+                out: dst,
+            })
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((pool, limit, run)) = scratch.as_deref().and_then(|pool| pool.product_rows)
+            && let Some(missing) = run(pool, limit, k, m, &mut out, &fill)
+        {
+            return Ok(RealMatrix::from_product(n, m, out, missing));
+        }
+        if !blocks {
+            let missing = fill(0, &mut out);
+            return Ok(RealMatrix::from_product(n, m, out, missing));
+        }
+    } else if !(symmetric || blocks || transpose_b || a.has_missing() || b.has_missing()) {
+        let has_missing = arch().dispatch(MatmulIpjOp {
+            n,
+            k,
+            m,
+            out_cols: m,
+            transpose_a,
+            a: RealMatrix::raw_slice_as_f64(a.as_slice()),
+            b: RealMatrix::raw_slice_as_f64(b.as_slice()),
+            out: &mut out,
+        });
+        return Ok(RealMatrix::from_product(n, m, out, has_missing));
+    }
+    let depth = if blocks {
+        (BLOCK_CELLS / (n + m)).max(128).min(k)
+    } else {
+        k
     };
-    let (af, bf) = (zeros_for_missing(a)?, zeros_for_missing(b)?);
-    let mut out = take_overwritten_reals(scratch.as_deref_mut(), n, m)?;
-    arch().dispatch(MatmulIpjOp {
-        n,
-        k,
-        m,
-        out_cols: m,
-        transpose_a: false,
-        a: RealMatrix::raw_slice_as_f64(&af),
-        b: RealMatrix::raw_slice_as_f64(&bf),
-        out: &mut out,
-    });
-    let mut missing_cols = alloc_filled(1, m, false)?;
-    for b_row in b.as_slice().chunks_exact(m) {
-        for (missing, v) in missing_cols.iter_mut().zip(b_row) {
-            *missing |= v.is_missing();
+    let mut sums = if depth < k {
+        alloc_filled(n, m, 0.0f64)?
+    } else {
+        Vec::new()
+    };
+    let mut left = Operand::new(a, n, depth, false, scratch.as_deref_mut())?;
+    let mut right = if symmetric && transpose_a {
+        None
+    } else {
+        let b = Operand::new(b, m, depth, transpose_b, scratch.as_deref_mut())?;
+        Some(b)
+    };
+    let mut has_missing = false;
+    for start in (0..k).step_by(depth) {
+        let p = start..(start + depth).min(k);
+        let (first, last) = (start == 0, p.end == k);
+        let (a, a_cols) = if transpose_a {
+            (left.rows(p.clone()), n)
+        } else {
+            left.columns(p.clone())
+        };
+        let block = MatmulIpjOp {
+            n,
+            k: p.len(),
+            m,
+            out_cols: m,
+            transpose_a,
+            a,
+            b: match &mut right {
+                Some(b) if transpose_b => b.turned(p),
+                Some(b) => b.rows(p),
+                None => a,
+            },
+            out: &mut out,
+        };
+        has_missing = if depth < k || symmetric {
+            arch().dispatch(MatmulPartOp::<true> {
+                block,
+                a_cols,
+                first,
+                last,
+                sums: &mut sums,
+                symmetric,
+            })
+        } else {
+            arch().dispatch(block)
+        };
+    }
+    if symmetric {
+        copy_upper_to_lower(&mut out, n);
+    }
+    let (rows, left_tile) = (left.missing, left.tile);
+    let (cols, right_tile) = match right {
+        Some(right) => (right.missing, right.tile),
+        None => (rows.clone(), Vec::new()),
+    };
+    has_missing |= set_missing(&mut out, &rows, &cols);
+    if let Some(pool) = scratch {
+        pool.recycle_vec(left_tile);
+        pool.recycle_vec(right_tile);
+    }
+    Ok(RealMatrix::from_product(n, m, out, has_missing))
+}
+
+/// An operand of a product, read in blocks with zeros in place of its missing values.
+struct Operand<'a> {
+    cells: &'a [MataReal],
+    cols: usize,
+    /// The lines of the product (rows for the left operand, columns for the right one) that a
+    /// missing value in the blocks so far makes missing. Empty for an operand without any.
+    missing: Vec<bool>,
+    /// The copy of a block, if it has missing values or must be turned.
+    tile: Vec<MataReal>,
+}
+
+impl<'a> Operand<'a> {
+    /// `x` is `lines` by `k` or `k` by `lines`, and blocks have up to `depth` of the `k`.
+    fn new(
+        x: &'a RealMatrix,
+        lines: usize,
+        depth: usize,
+        turned: bool,
+        scratch: Option<&mut ScratchPool>,
+    ) -> MataResult<Self> {
+        let has_missing = x.has_missing();
+        let missing = if has_missing {
+            alloc_filled(1, lines, false)?
+        } else {
+            Vec::new()
+        };
+        let tile = if has_missing || turned {
+            take_empty_reals(scratch, depth, lines)?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            cells: x.as_slice(),
+            cols: x.cols(),
+            missing,
+            tile,
+        })
+    }
+
+    /// The rows `p` of an operand that has a column for each line of the product.
+    fn rows(&mut self, p: core::ops::Range<usize>) -> &[f64] {
+        let part = &self.cells[p.start * self.cols..p.end * self.cols];
+        if self.missing.is_empty() || !slice_has_missing(part) {
+            return RealMatrix::raw_slice_as_f64(part);
+        }
+        self.tile.clear();
+        self.tile.extend(part.iter().map(zero_for_missing));
+        for row in part.chunks_exact(self.cols) {
+            if any_missing(row) {
+                for (missing, v) in self.missing.iter_mut().zip(row) {
+                    *missing |= v.is_missing();
+                }
+            }
+        }
+        RealMatrix::raw_slice_as_f64(&self.tile)
+    }
+
+    /// The columns `p` of an operand that has a row for each line of the product, and the number of
+    /// cells from one of these rows to the next.
+    fn columns(&mut self, p: core::ops::Range<usize>) -> (&[f64], usize) {
+        if self.missing.is_empty() {
+            return (
+                RealMatrix::raw_slice_as_f64(&self.cells[p.start..]),
+                self.cols,
+            );
+        }
+        self.tile.clear();
+        for (row, missing) in self.cells.chunks_exact(self.cols).zip(&mut self.missing) {
+            let part = &row[p.clone()];
+            if any_missing(part) {
+                *missing = true;
+                self.tile.extend(part.iter().map(zero_for_missing));
+            } else {
+                self.tile.extend_from_slice(part);
+            }
+        }
+        (RealMatrix::raw_slice_as_f64(&self.tile), p.len())
+    }
+
+    /// The columns `p` of an operand that has a row for each line of the product, as rows.
+    fn turned(&mut self, p: core::ops::Range<usize>) -> &[f64] {
+        let lines = self.cells.len() / self.cols;
+        self.tile.resize(p.len() * lines, MataReal::ZERO);
+        turn_rows(self.cells, self.cols, p, &mut self.tile);
+        if !self.missing.is_empty() && slice_has_missing(&self.tile) {
+            for row in self.tile.chunks_exact_mut(lines) {
+                for (v, missing) in row.iter_mut().zip(&mut self.missing) {
+                    *missing |= v.is_missing();
+                    *v = zero_for_missing(v);
+                }
+            }
+        }
+        RealMatrix::raw_slice_as_f64(&self.tile)
+    }
+}
+
+/// Writes the cells `p` of each row of `cells`, which has `cols` columns, into a column of `tile`.
+fn turn_rows(cells: &[MataReal], cols: usize, p: core::ops::Range<usize>, tile: &mut [MataReal]) {
+    let lines = cells.len() / cols;
+    let mut fours = cells.chunks_exact(4 * cols);
+    let mut c = 0;
+    for four in &mut fours {
+        let (r0, rest) = four.split_at(cols);
+        let (r1, rest) = rest.split_at(cols);
+        let (r2, r3) = rest.split_at(cols);
+        let [r0, r1, r2, r3] = [r0, r1, r2, r3].map(|r| &r[p.clone()]);
+        for (q, line) in tile.chunks_exact_mut(lines).enumerate() {
+            line[c..c + 4].copy_from_slice(&[r0[q], r1[q], r2[q], r3[q]]);
+        }
+        c += 4;
+    }
+    for row in fours.remainder().chunks_exact(cols) {
+        for (line, &v) in tile.chunks_exact_mut(lines).zip(&row[p.clone()]) {
+            line[c] = v;
+        }
+        c += 1;
+    }
+}
+
+/// [`slice_has_missing`] for a line of an operand, which may be short.
+#[inline(always)]
+fn any_missing(line: &[MataReal]) -> bool {
+    if line.len() < 16 {
+        line.iter().any(|v| v.is_missing())
+    } else {
+        slice_has_missing(line)
+    }
+}
+
+#[inline(always)]
+fn zero_for_missing(v: &MataReal) -> MataReal {
+    if v.is_missing() { MataReal::ZERO } else { *v }
+}
+
+/// Makes the marked rows and columns of a product missing. `rows` or `cols` may be empty: no marks.
+/// Returns whether there was a mark.
+fn set_missing(out: &mut [MataReal], rows: &[bool], cols: &[bool]) -> bool {
+    let marked = |lines: &[bool]| lines.contains(&true);
+    let (any_row, any_col) = (marked(rows), marked(cols));
+    if any_row {
+        let m = out.len() / rows.len();
+        for (row, _) in out
+            .chunks_exact_mut(m)
+            .zip(rows)
+            .filter(|(_, missing)| **missing)
+        {
+            row.fill(MataReal::MISSING);
         }
     }
-    let any_missing = |cells: &[MataReal]| cells.iter().any(|v| v.is_missing());
-    for (row, a_row) in out.chunks_exact_mut(m).zip(a.as_slice().chunks_exact(k)) {
-        let missing_row = any_missing(a_row);
-        for (cell, &missing_col) in row.iter_mut().zip(&missing_cols) {
-            if missing_row || missing_col {
+    if any_col {
+        for row in out.chunks_exact_mut(cols.len()) {
+            for (cell, _) in row.iter_mut().zip(cols).filter(|(_, missing)| **missing) {
                 *cell = MataReal::MISSING;
             }
         }
     }
-    if let Some(pool) = scratch {
-        pool.recycle_vec(af);
-        pool.recycle_vec(bf);
-    }
-    let has_missing = any_missing(&out);
-    RealMatrix::from_certified_vec(n, m, out, has_missing)
+    any_row || any_col
+}
+
+/// `A * B` when an operand has missing values (`n, k, m >= 1`, `a.cols() == b.rows()`).
+pub(crate) fn matmul_missing_simd(
+    a: &RealMatrix,
+    b: &RealMatrix,
+    scratch: Option<&mut ScratchPool>,
+) -> MataResult<RealMatrix> {
+    let size = (a.rows(), a.cols(), b.cols());
+    matmul_blocks(size, (false, false), a, b, scratch)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3307,7 +3554,7 @@ fn quad_cross_sparse<'a>(
         products = products.saturating_add(in_x * in_z);
         entries = (entries.0 + in_x, entries.1 + in_z);
     }
-    if products > n.saturating_mul(kx * kz) / 32 {
+    if products > n.saturating_mul(kx.saturating_mul(kz)) / 32 {
         return Ok(None);
     }
 
@@ -3421,7 +3668,8 @@ pub(crate) fn quad_cross_simd(
         Some(wm) => WeightSlice::Vector(RealMatrix::raw_slice_as_f64(wm.as_slice())),
     };
 
-    if let Some(product) = quad_cross_sparse(x, &ws, z, valid_rows.as_deref())? {
+    // Where there is no memory for the lists of entries, the other way may still have enough.
+    if let Ok(Some(product)) = quad_cross_sparse(x, &ws, z, valid_rows.as_deref()) {
         return Ok((product, false));
     }
 
@@ -4000,9 +4248,55 @@ impl WithSimd for MatmulTnVecOp<'_> {
     }
 }
 
-/// Lazy-transpose `A' * B` (`A: k x n`, `B: k x m` -> `n x m`) for missing-free `RealMatrix`.
+/// Adds `A' * b` for some rows of `A` (`n` columns) and as many cells of `b` to `sums`.
+struct AddTnVecOp<'a> {
+    a: &'a [f64],
+    b: &'a [f64],
+    sums: &'a mut [f64],
+}
+
+impl WithSimd for AddTnVecOp<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, simd: S) {
+        for (row, &bp) in self.a.chunks_exact(self.sums.len()).zip(self.b) {
+            axpy_row(simd, self.sums, bp, row);
+        }
+    }
+}
+
+/// Lazy-transpose `A' * b` (`A: k x n`, `b: k x 1`) for an `A` with missing values.
+fn matmul_tn_vec_missing(
+    a: &RealMatrix,
+    b: &[f64],
+    mut scratch: Option<&mut ScratchPool>,
+) -> MataResult<RealMatrix> {
+    let (k, n) = a.shape();
+    let depth = (BLOCK_CELLS / n).max(1).min(k);
+    let mut sums = alloc_filled(n, 1, 0.0f64)?;
+    let mut left = Operand::new(a, n, depth, false, scratch.as_deref_mut())?;
+    for (block, b) in b.chunks(depth).enumerate() {
+        let start = block * depth;
+        arch().dispatch(AddTnVecOp {
+            a: left.rows(start..start + b.len()),
+            b,
+            sums: &mut sums,
+        });
+    }
+    let mut out = take_empty_reals(scratch.as_deref_mut(), n, 1)?;
+    out.extend(sums.iter().map(|&s| MataReal::new(s)));
+    set_missing(&mut out, &left.missing, &[]);
+    if let Some(pool) = scratch {
+        pool.recycle_vec(left.tile);
+    }
+    // At least one cell is missing: that of a column of `A` with a missing value.
+    RealMatrix::from_certified_vec(n, 1, out, true)
+}
+
+/// Lazy-transpose `A' * B` (`A: k x n`, `B: k x m` -> `n x m`), also with missing values.
 /// Preserves exact `p = 0..k` sequential sum order and `+0.0`-seeded accumulators with zero FMA.
-pub(crate) fn matmul_tn_finite_simd(
+pub(crate) fn matmul_tn_simd(
     a: &RealMatrix,
     b: &RealMatrix,
     scratch: Option<&mut ScratchPool>,
@@ -4016,17 +4310,21 @@ pub(crate) fn matmul_tn_finite_simd(
     if k == 0 {
         return Ok((Matrix::filled(n, m, MataReal::ZERO)?, false));
     }
-    let af = a.as_finite_f64_slice().expect("missing-free a");
-    let bf = b.as_finite_f64_slice().expect("missing-free b");
-    if n == 1 && m == 1 {
-        let mut acc = 0.0f64;
-        for (&x, &y) in af.iter().zip(bf) {
-            acc += x * y;
-        }
-        return Ok((Matrix::scalar(MataReal::new(acc)), false));
-    }
-    let mut out = take_overwritten_reals(scratch, n, m)?;
     if m == 1 {
+        let Some(bf) = b.as_finite_f64_slice() else {
+            return Ok((Matrix::filled(n, 1, MataReal::MISSING)?, false));
+        };
+        let Some(af) = a.as_finite_f64_slice() else {
+            return Ok((matmul_tn_vec_missing(a, bf, scratch)?, true));
+        };
+        if n == 1 {
+            let mut acc = 0.0f64;
+            for (&x, &y) in af.iter().zip(bf) {
+                acc += x * y;
+            }
+            return Ok((Matrix::scalar(MataReal::new(acc)), false));
+        }
+        let mut out = take_overwritten_reals(scratch, n, m)?;
         let has_missing = arch().dispatch(MatmulTnVecOp {
             k,
             n,
@@ -4039,58 +4337,12 @@ pub(crate) fn matmul_tn_finite_simd(
             true,
         ));
     }
-    // `X' * X`: the factors of a product may change places, so that the cells on both sides of the
-    // diagonal have the same bits. Below 8,192 products the second half costs less than the copy.
-    let symmetric =
-        std::ptr::eq(af, bf) && n == m && n.saturating_mul(n).saturating_mul(k) >= 1 << 13;
-    // Blocks of rows that stay in the cache for all columns, when the operands (over 2 MiB) do not.
-    // They pay as long as the result, which every block reads and writes, is much smaller.
-    let cells = k * (n + m);
-    let blocks = cells > 1 << 18 && n * m <= cells / 8;
-    let depth = if blocks {
-        (ROW_BLOCK_CELLS / (n + m)).max(128)
-    } else {
-        k
-    };
-    let mut sums = if depth < k {
-        alloc_filled(n, m, 0.0f64)?
-    } else {
-        Vec::new()
-    };
-    let mut has_missing = false;
-    for start in (0..k).step_by(depth) {
-        let whole = MatmulIpjOp {
-            n,
-            k,
-            m,
-            out_cols: m,
-            transpose_a: true,
-            a: af,
-            b: bf,
-            out: &mut out,
-        };
-        has_missing = if depth < k || symmetric {
-            arch().dispatch(MatmulPartOp::<true> {
-                whole,
-                rows: start..(start + depth).min(k),
-                sums: &mut sums,
-                symmetric,
-            })
-        } else {
-            arch().dispatch(whole)
-        };
+    if n == 1 && a.has_missing() {
+        return Ok((Matrix::filled(1, m, MataReal::MISSING)?, false));
     }
-    if symmetric {
-        copy_upper_to_lower(&mut out, n);
-    }
-    Ok((
-        RealMatrix::from_certified_vec(n, m, out, has_missing)?,
-        true,
-    ))
+    let product = matmul_blocks((n, k, m), (true, false), a, b, scratch)?;
+    Ok((product, true))
 }
-
-/// Cells of both operands in one block of rows of `A' * B`: 256 KiB, a part of a level-2 cache.
-const ROW_BLOCK_CELLS: usize = 1 << 15;
 
 /// Copies the cells above the diagonal of an `n x n` matrix below it, in squares of 32 cells.
 fn copy_upper_to_lower(cells: &mut [MataReal], n: usize) {
@@ -4152,23 +4404,7 @@ fn matmul_turned_rhs(
     for (t, rows) in cells.chunks(tile_cols * k).enumerate() {
         let cols = rows.len() / k;
         let tile = &mut tile[..rows.len()];
-        let mut fours = rows.chunks_exact(4 * k);
-        let mut c = 0;
-        for four in &mut fours {
-            let (r0, rest) = four.split_at(k);
-            let (r1, rest) = rest.split_at(k);
-            let (r2, r3) = rest.split_at(k);
-            for (p, line) in tile.chunks_exact_mut(cols).enumerate() {
-                line[c..c + 4].copy_from_slice(&[r0[p], r1[p], r2[p], r3[p]]);
-            }
-            c += 4;
-        }
-        for row in fours.remainder().chunks_exact(k) {
-            for (line, &v) in tile.chunks_exact_mut(cols).zip(row) {
-                line[c] = v;
-            }
-            c += 1;
-        }
+        turn_rows(rows, k, 0..k, tile);
         has_missing |= kernel(
             cols,
             RealMatrix::raw_slice_as_f64(tile),
@@ -4181,8 +4417,80 @@ fn matmul_turned_rhs(
     RealMatrix::from_certified_vec(n, m, out, has_missing).map(Some)
 }
 
+/// Lazy-transpose `A * B'` (`A: n x k`, `B: m x k`), or `A' * B'` with `transpose_a` (`A: k x n`),
+/// also with missing values: [`matmul_blocks`] says what those do.
+pub(crate) fn matmul_with_turned_rhs(
+    a: &RealMatrix,
+    b: &RealMatrix,
+    transpose_a: bool,
+    mut scratch: Option<&mut ScratchPool>,
+) -> MataResult<RealMatrix> {
+    let product = if transpose_a {
+        matmul_tt_finite
+    } else {
+        matmul_nt_finite
+    };
+    let (n, k) = if transpose_a {
+        (a.cols(), a.rows())
+    } else {
+        a.shape()
+    };
+    let size = (n, k, b.rows());
+    // The only row of an operand makes the whole product missing.
+    if (b.rows() == 1 && b.has_missing()) || (n == 1 && a.has_missing()) {
+        return Matrix::filled(n, b.rows(), MataReal::MISSING);
+    }
+    // With fewer rows it costs more to turn `B` than it saves, and one column needs no blocks.
+    if n >= 4 && b.rows() >= 2 && worth_blocks(size) {
+        return matmul_blocks(size, (transpose_a, true), a, b, scratch);
+    }
+    let (a_missing, b_missing) = (a.has_missing(), b.has_missing());
+    if !a_missing && !b_missing {
+        return product(a, b, scratch);
+    }
+    // A copy without missing values, and the lines of the product that they make missing.
+    let mut cleaned = |x: &RealMatrix, by_column: bool| {
+        let (rows, cols) = x.shape();
+        let (lines, k) = if by_column {
+            (cols, rows)
+        } else {
+            (rows, cols)
+        };
+        let mut x = Operand::new(x, lines, k, false, scratch.as_deref_mut())?;
+        if by_column {
+            x.rows(0..k);
+        } else {
+            x.columns(0..k);
+        }
+        let cells = RealMatrix::from_certified_vec(rows, cols, x.tile, false)?;
+        MataResult::Ok((cells, x.missing))
+    };
+    let left = if a_missing {
+        Some(cleaned(a, transpose_a)?)
+    } else {
+        None
+    };
+    let right = if b_missing {
+        Some(cleaned(b, false)?)
+    } else {
+        None
+    };
+    let (a, rows) = left.as_ref().map_or((a, &[][..]), |(a, rows)| (a, rows));
+    let (b, cols) = right.as_ref().map_or((b, &[][..]), |(b, cols)| (b, cols));
+    let out = product(a, b, scratch.as_deref_mut())?;
+    let (n, m) = out.shape();
+    let mut out = out.into_vec();
+    set_missing(&mut out, rows, cols);
+    if let Some(pool) = scratch {
+        for (copy, _) in [left, right].into_iter().flatten() {
+            pool.recycle_vec(copy.into_vec());
+        }
+    }
+    RealMatrix::from_certified_vec(n, m, out, true)
+}
+
 /// Lazy-transpose `A * B'` (`A: n x k`, `B: m x k` -> `n x m`) for missing-free `RealMatrix`.
-pub(crate) fn matmul_nt_finite(
+fn matmul_nt_finite(
     a: &RealMatrix,
     b: &RealMatrix,
     mut scratch: Option<&mut ScratchPool>,
@@ -4262,7 +4570,7 @@ pub(crate) fn matmul_nt_finite(
 }
 
 /// Lazy-transpose `A' * B'` (`A: k x n`, `B: m x k` -> `n x m`) for missing-free `RealMatrix`.
-pub(crate) fn matmul_tt_finite(
+fn matmul_tt_finite(
     a: &RealMatrix,
     b: &RealMatrix,
     mut scratch: Option<&mut ScratchPool>,
@@ -5874,10 +6182,7 @@ mod tests {
             });
             let expected = Matrix::from_vec(n, m, sums.collect()).unwrap();
             for (name, got) in [
-                (
-                    "tn",
-                    matmul_tn_finite_simd(&at, &b, Some(&mut pool)).unwrap().0,
-                ),
+                ("tn", matmul_tn_simd(&at, &b, Some(&mut pool)).unwrap().0),
                 ("nt", matmul_nt_finite(&a, &bt, Some(&mut pool)).unwrap()),
                 ("tt", matmul_tt_finite(&at, &bt, Some(&mut pool)).unwrap()),
                 (
@@ -5954,7 +6259,7 @@ mod tests {
                 });
                 let expected = Matrix::from_vec(n, n, sums.collect()).unwrap();
                 for (name, y) in [("itself", &x), ("copy", &copy)] {
-                    let got = matmul_tn_finite_simd(&x, y, None).unwrap().0;
+                    let got = matmul_tn_simd(&x, y, None).unwrap().0;
                     assert_real_bits_eq(&format!("{name} ({k},{n}) {huge}"), &got, &expected);
                     assert_eq!(got.has_missing(), expected.has_missing());
                 }
@@ -5983,6 +6288,105 @@ mod tests {
                         let got = got.unwrap().0;
                         assert_real_bits_eq(&format!("({n},{k},{m})"), &got, &scalar);
                         assert_eq!(got.has_missing(), scalar.has_missing());
+                        pool.recycle_real_matrix(got);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `A * B`, `A' * B`, `A * B'`, `A' * B'` and `X' * X` in blocks and without, with missing
+    /// values in no, one, some or all lines.
+    #[test]
+    fn turned_products_with_missing_values_match_the_scalar_loop() {
+        let turned = |x: &RealMatrix| {
+            let (r, c) = x.shape();
+            let cells = (0..r * c).map(|i| x.as_slice()[i % r * c + i / r]);
+            Matrix::from_vec(c, r, cells.collect()).unwrap()
+        };
+        let mut rng = SplitMix64(0x51A0_00AD);
+        let mut pool = ScratchPool::default();
+        let mut shapes = vec![
+            // Blocks of `p`: the last one short, and one of a single `p`.
+            (9, 11_521, 14),
+            (13, 10_100, 13),
+            // One column: blocks of its own.
+            (7, 9_000, 1),
+            (300, 700, 1),
+            (1, 9_000, 1),
+            // Deeper than a tile of `A * B'`.
+            (4, RHS_TILE_MAX_DEPTH + 1, 5),
+        ];
+        for n in [1usize, 2, 4, 5, 9] {
+            for k in [1usize, 2, 9, 70] {
+                for m in [1usize, 2, 8, 13] {
+                    // `1 x 1` is a number, not a matrix.
+                    if n * k > 1 && k * m > 1 {
+                        shapes.push((n, k, m));
+                    }
+                }
+            }
+        }
+        for (n, k, m) in shapes {
+            for share in [1, n * k / 300 + 2, n * k] {
+                // Some missing values in `A`, in `B`, in both.
+                for sides in 1..=3 {
+                    let (mut a, mut b) = (rng.finite_matrix(n, k), rng.finite_matrix(k, m));
+                    for (side, x) in [(1, &mut a), (2, &mut b)] {
+                        if sides & side == 0 {
+                            continue;
+                        }
+                        let (rows, cols) = x.shape();
+                        for _ in 0..share {
+                            let (i, j) = (
+                                rng.next_u64() as usize % rows,
+                                rng.next_u64() as usize % cols,
+                            );
+                            let v = [MataReal::MISSING, MataReal::missing(MissingTag::B)][i % 2];
+                            x.set_real(i, j, v).unwrap();
+                        }
+                    }
+                    let (at, bt) = (turned(&a), turned(&b));
+                    let expected = crate::vm::matmul_scalar_ref(&a, &b).unwrap();
+                    let itself = crate::vm::matmul_scalar_ref(&bt, &b).unwrap();
+                    let rows = crate::vm::matmul_scalar_ref(&a, &at).unwrap();
+                    let shape = format!("({n},{k},{m}) {share} {sides}");
+                    for (name, got, expected) in [
+                        (
+                            "nn",
+                            crate::vm::matmul_with_scratch(&a, &b, Some(&mut pool))
+                                .unwrap()
+                                .0,
+                            &expected,
+                        ),
+                        (
+                            "tn",
+                            matmul_tn_simd(&at, &b, Some(&mut pool)).unwrap().0,
+                            &expected,
+                        ),
+                        (
+                            "nt",
+                            matmul_with_turned_rhs(&a, &bt, false, Some(&mut pool)).unwrap(),
+                            &expected,
+                        ),
+                        (
+                            "tt",
+                            matmul_with_turned_rhs(&at, &bt, true, None).unwrap(),
+                            &expected,
+                        ),
+                        (
+                            "rows",
+                            matmul_with_turned_rhs(&a, &a, false, Some(&mut pool)).unwrap(),
+                            &rows,
+                        ),
+                        (
+                            "itself",
+                            matmul_tn_simd(&b, &b, Some(&mut pool)).unwrap().0,
+                            &itself,
+                        ),
+                    ] {
+                        assert_real_bits_eq(&format!("{name} {shape}"), &got, expected);
+                        assert_eq!(got.has_missing(), expected.has_missing(), "{name} {shape}");
                         pool.recycle_real_matrix(got);
                     }
                 }

@@ -15,6 +15,8 @@
 //!
 //! Not supported (`_rc = 199`): `gmm2s`, `liml`, `cue`, `fuller`, `kclass`, `conley`.
 
+mod moment_sums;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -39,10 +41,14 @@ use crate::estimation::factor::{
     FittedDesignSpec, LevelTag, parse_factor_varlist, split_varlist_tokens,
 };
 use crate::estimation::fixreg_bridge::{
-    OwnedFactorValues, extract_factor_values, extract_numeric_vec, make_ctx, map_fixreg_error,
-    to_fixreg_weight_kind, with_interrupt_rollback,
+    OwnedFactorValues, extract_factor_values, extract_numeric_cow, extract_numeric_vec,
+    is_identity_rows, make_ctx, map_fixreg_error, to_fixreg_weight_kind, with_interrupt_rollback,
 };
 use crate::estimation::gram::{canonical_correlation_cross_matrix, project_columns_via_tsqr};
+use crate::estimation::iv::moment_sums::{
+    Cells, ClusterSets, ONES, Table, add_products, column_products, copied, fitted, fitted_columns,
+    inverse_deviations, mirror_upper, products, robust_moments, weighted,
+};
 use crate::estimation::ml_common::in_key_order;
 use crate::estimation::pair_sums::{PairSums, WeightOrder};
 use crate::estimation::reghdfe::{ParsedAbsorbTerm, parse_absorb_clause, resolve_absorb_abbrevs};
@@ -1052,36 +1058,20 @@ fn exec_iv_inner(
         .iter()
         .map(|&ki| y_vals[ki])
         .collect();
-    let mut exog_solver: Vec<Vec<f64>> = active_exog_indices
-        .iter()
-        .map(|&idx| {
-            solver_map
-                .solver_to_kept()
-                .iter()
-                .map(|&ki| exog_exp.full_columns[idx][ki])
-                .collect()
-        })
-        .collect();
-    let mut endog_solver: Vec<Vec<f64>> = active_endog_indices
-        .iter()
-        .map(|&idx| {
-            solver_map
-                .solver_to_kept()
-                .iter()
-                .map(|&ki| endog_exp.full_columns[idx][ki])
-                .collect()
-        })
-        .collect();
-    let mut inst_solver: Vec<Vec<f64>> = active_inst_indices
-        .iter()
-        .map(|&idx| {
-            solver_map
-                .solver_to_kept()
-                .iter()
-                .map(|&ki| inst_exp.full_columns[idx][ki])
-                .collect()
-        })
-        .collect();
+    let solver_columns = |expanded: &ExpandedDesignMatrix, indices: &[usize]| -> Vec<Vec<f64>> {
+        let rows = solver_map.solver_to_kept();
+        let all = is_identity_rows(rows, expanded.n_rows);
+        let columns = indices.iter().map(|&idx| &expanded.full_columns[idx]);
+        columns
+            .map(|column| match all {
+                true => column.clone(),
+                false => rows.iter().map(|&ki| column[ki]).collect(),
+            })
+            .collect()
+    };
+    let mut exog_solver = solver_columns(&exog_exp, &active_exog_indices);
+    let mut endog_solver = solver_columns(&endog_exp, &active_endog_indices);
+    let mut inst_solver = solver_columns(&inst_exp, &active_inst_indices);
 
     let sqrt_w_solver: Vec<f64> = match sample.weights() {
         Some(ws) => solver_map
@@ -1501,6 +1491,7 @@ fn exec_iv_inner(
                     &in_all,
                     cons_combined_idx,
                     0.0,
+                    threads,
                 ) {
                     let n_cols_tot = combined_spec.n_cols();
                     let k_sub = idx_map.len();
@@ -2057,6 +2048,7 @@ fn exec_iv_inner(
             &active_in_cols,
             cons_combined_idx,
             sdof,
+            threads,
         ) {
             let n_cols_tot = combined_spec.n_cols();
             v_full.fill(0.0);
@@ -2183,6 +2175,7 @@ fn exec_iv_inner(
                 sdof,
                 false,
                 false,
+                threads,
             );
             if let Some(rkf_val) = rkf_fixed
                 && rkf_val.is_finite()
@@ -2335,6 +2328,7 @@ fn exec_iv_inner(
                 &in_active,
                 cons_combined_idx,
                 sdof,
+                threads,
             ) {
                 let n_cols_tot = combined_spec.n_cols();
                 let k_sub = idx_map.len();
@@ -2474,6 +2468,7 @@ fn exec_iv_inner(
                     sdof,
                     use_robust,
                     true,
+                    threads,
                 );
                 if let (Some(rkf_v), Some(id_v)) = (rkf_opt, id_opt)
                     && rkf_v.is_finite()
@@ -2675,6 +2670,7 @@ fn exec_iv_inner(
                     &active_ex_cols,
                     &active_en_cols,
                     &active_in_cols,
+                    threads,
                 ) {
                     if scalars.contains_key("rankS") {
                         scalars.insert("rankS".to_string(), StataScalar::from_f64(rs as f64));
@@ -3567,6 +3563,7 @@ fn exec_iv_inner(
                             &joint_refs,
                             1 + pe,
                             &z_f_refs,
+                            threads,
                         ) {
                             let s_stripes = canonicalize_eb_stripes(
                                 active_kept
@@ -4119,6 +4116,7 @@ fn exec_iv_inner(
                     &in_refs,
                     None,
                     partial_ct_val,
+                    threads,
                 ) {
                     // Map `rep.v_out` (`rep.k x rep.k` over `rep.x_combined_idx`) into `v_new`.
                     v_new.fill(0.0);
@@ -6227,6 +6225,7 @@ fn apply_cluster_psd_repair(
     active_in_cols: &[&[f64]],
     cons_combined_idx: Option<usize>,
     sdof: f64,
+    threads: usize,
 ) -> Option<ClusterPsdRepair> {
     let n = fr_session.n();
     let k2_no_cons = active_ex_cols.len();
@@ -6320,32 +6319,11 @@ fn apply_cluster_psd_repair(
     }
 
     // Gram matrices `zz = Z' W Z`, `xz = X' W Z`, `zy = Z' W y`.
-    let mut zz = vec![0.0f64; l * l];
-    let mut xz = vec![0.0f64; k * l];
-    let mut zy = vec![0.0f64; l];
-    for i in 0..n {
-        let wi = wv[i];
-        let xr = &x_mat[i * k..(i + 1) * k];
-        let zr = &z_mat[i * l..(i + 1) * l];
-        for a in 0..l {
-            let wa = wi * zr[a];
-            zy[a] += wa * y_vec[i];
-            for b in a..l {
-                zz[a * l + b] += wa * zr[b];
-            }
-        }
-        for a in 0..k {
-            let wa = wi * xr[a];
-            for b in 0..l {
-                xz[a * l + b] += wa * zr[b];
-            }
-        }
-    }
-    for a in 0..l {
-        for b in 0..a {
-            zz[a * l + b] = zz[b * l + a];
-        }
-    }
+    let (x, z) = (Table::rows(&x_mat, k), Table::rows(&z_mat, l));
+    let mut zz = products(z, &wv, z, Cells::Upper, threads);
+    mirror_upper(&mut zz, l);
+    let xz = products(x, &wv, z, Cells::All, threads);
+    let zy = products(z, &wv, Table::rows(&y_vec, 1), Cells::All, threads);
     let (zz_inv, zz_rank) = stata_invsym_scaled(&zz, l);
     if zz_rank == 0 {
         return None;
@@ -6367,16 +6345,11 @@ fn apply_cluster_psd_repair(
     let bmat = dense_mul(&xpzx_inv, k, k, &xz_zzinv, l); // k x l
     let beta = dense_mul(&bmat, k, l, &zy, 1);
     let mut resid = vec![0.0f64; n];
-    let mut rss = 0.0f64;
-    for i in 0..n {
-        let xr = &x_mat[i * k..(i + 1) * k];
-        let mut pred = 0.0;
-        for c in 0..k {
-            pred += xr[c] * beta[c];
-        }
-        let ei = y_vec[i] - pred;
-        resid[i] = ei;
-        rss += wv[i] * ei * ei;
+    fitted(&mut resid, &[(x, &beta)]);
+    let mut rss = 0.0;
+    for ((e, y), w) in resid.iter_mut().zip(&y_vec).zip(&wv) {
+        *e = y - *e;
+        rss += w * *e * *e;
     }
     let wmat: Vec<f64> = if rss > 0.0 && rss.is_finite() {
         let wscale = (big_n * big_n) / rss;
@@ -6391,62 +6364,12 @@ fn apply_cluster_psd_repair(
     if d_cnt > 4 {
         return None;
     }
-    let mut s_raw = vec![0.0f64; l * l];
-    if d_cnt == 0 {
-        for i in 0..n {
-            let coeff = rw[i] * resid[i] * resid[i];
-            let zr = &z_mat[i * l..(i + 1) * l];
-            for a in 0..l {
-                let ca = coeff * zr[a];
-                for b in a..l {
-                    s_raw[a * l + b] += ca * zr[b];
-                }
-            }
-        }
+    let s_raw = if d_cnt == 0 {
+        robust_moments(&rw, &resid, z, threads)
     } else {
-        for mask in 1usize..(1usize << d_cnt) {
-            let sign = if mask.count_ones() % 2 == 1 {
-                1.0
-            } else {
-                -1.0
-            };
-            let mut sums: BTreeMap<Vec<u32>, Vec<f64>> = BTreeMap::new();
-            for i in 0..n {
-                let ki = row_order[i] as usize;
-                let mut key = Vec::with_capacity(d_cnt);
-                for (b, dim) in dims.iter().enumerate() {
-                    if (mask & (1 << b)) != 0 {
-                        key.push(dim.codes[ki]);
-                    }
-                }
-                let entry = sums.entry(key).or_insert_with(|| vec![0.0; l]);
-                let we = wv[i] * resid[i];
-                let zr = &z_mat[i * l..(i + 1) * l];
-                for j in 0..l {
-                    entry[j] += we * zr[j];
-                }
-            }
-            let mut s_mask = vec![0.0f64; l * l];
-            for sc in sums.values() {
-                for a in 0..l {
-                    let sa = sc[a];
-                    for b in a..l {
-                        s_mask[a * l + b] += sa * sc[b];
-                    }
-                }
-            }
-            for a in 0..l {
-                for b in a..l {
-                    s_raw[a * l + b] += sign * s_mask[a * l + b];
-                }
-            }
-        }
-    }
-    for a in 0..l {
-        for b in 0..a {
-            s_raw[a * l + b] = s_raw[b * l + a];
-        }
-    }
+        let errors = [weighted(&wv, &resid)];
+        ClusterSets::new(dims, row_order).outer_products(&errors, z, threads)
+    };
     let mut omega: Vec<f64> = s_raw.iter().map(|&v| v / big_n).collect();
     if opt_psd != Psd::None {
         let (evals, evecs) = sym_eigen_desc(&omega, l);
@@ -6631,6 +6554,7 @@ fn compute_non_iid_rank_s(
     active_ex_cols: &[(usize, &[f64])],
     active_en_cols: &[(usize, &[f64])],
     active_in_cols: &[&[f64]],
+    threads: usize,
 ) -> Option<(usize, usize)> {
     let n = fr_session.n();
     let k2_no_cons = active_ex_cols.len();
@@ -6642,16 +6566,13 @@ fn compute_non_iid_rank_s(
     if n < 2 || k == 0 || l < k {
         return None;
     }
-    let r = 1 + k2_no_cons + k1 + l1;
-    let mut slices: Vec<&[f64]> = Vec::with_capacity(r);
-    slices.push(y_col);
-    for &(_, c) in active_ex_cols {
-        slices.push(c);
-    }
-    for &(_, c) in active_en_cols {
-        slices.push(c);
-    }
-    slices.extend_from_slice(active_in_cols);
+    let ones = vec![1.0; if add_cons { y_col.len() } else { 0 }];
+    let mut slices: Vec<&[f64]> = vec![y_col];
+    slices.extend(active_en_cols.iter().map(|(_, c)| *c));
+    slices.extend(active_in_cols);
+    slices.extend(active_ex_cols.iter().map(|(_, c)| *c));
+    slices.extend(add_cons.then_some(&ones[..]));
+    let r = slices.len();
     let mut rows = fr_session.gather(&slices, ctx).ok()?;
     if has_absorb {
         let opts = fixreg_core::absorber::SolveOpts {
@@ -6694,52 +6615,19 @@ fn compute_non_iid_rank_s(
     if big_n <= 1.0 {
         return None;
     }
-    let mut x_mat = vec![0.0f64; n * k];
-    let mut z_mat = vec![0.0f64; n * l];
-    let mut y_vec = vec![0.0f64; n];
-    for i in 0..n {
-        let row = &rows[i * r..(i + 1) * r];
-        y_vec[i] = row[0];
-        for c in 0..k1 {
-            x_mat[i * k + c] = row[1 + k2_no_cons + c];
-        }
-        for c in 0..k2_no_cons {
-            x_mat[i * k + k1 + c] = row[1 + c];
-            z_mat[i * l + l1 + c] = row[1 + c];
-        }
-        for c in 0..l1 {
-            z_mat[i * l + c] = row[1 + k2_no_cons + k1 + c];
-        }
-        if add_cons {
-            x_mat[i * k + k1 + k2_no_cons] = 1.0;
-            z_mat[i * l + l1 + k2_no_cons] = 1.0;
-        }
-    }
-    let mut zz = vec![0.0f64; l * l];
-    let mut xz = vec![0.0f64; k * l];
-    let mut zy = vec![0.0f64; l];
-    for i in 0..n {
-        let wi = wv[i];
-        let xr = &x_mat[i * k..(i + 1) * k];
-        let zr = &z_mat[i * l..(i + 1) * l];
-        for a in 0..l {
-            let wa = wi * zr[a];
-            zy[a] += wa * y_vec[i];
-            for b in a..l {
-                zz[a * l + b] += wa * zr[b];
-            }
-        }
-        for a in 0..k {
-            let wa = wi * xr[a];
-            for b in 0..l {
-                xz[a * l + b] += wa * zr[b];
-            }
-        }
-    }
-    for a in 0..l {
-        for b in 0..a {
-            zz[a * l + b] = zz[b * l + a];
-        }
+    let columns = |from: usize, cols: usize| Table::columns(&rows, r, from..from + cols);
+    let (endog, z) = (columns(1, k1), columns(1 + k1, l));
+    // `[exog..., _cons?]`, which `x` and `z` end with.
+    let shared = columns(1 + k1 + l1, l - l1);
+    let mut zz = products(z, &wv, z, Cells::Upper, threads);
+    mirror_upper(&mut zz, l);
+    let zy = products(z, &wv, columns(0, 1), Cells::All, threads);
+    let mut xz = products(endog, &wv, z, Cells::All, threads);
+    if fr_session.weights().is_none() {
+        xz.extend_from_slice(&zz[l1 * l..]);
+    } else {
+        // `(w x) z` and `(w z) x` round differently.
+        xz.extend(products(shared, &wv, z, Cells::All, threads));
     }
     let (zz_inv, zz_rank) = stata_invsym_scaled(&zz, l);
     if zz_rank == 0 {
@@ -6759,74 +6647,18 @@ fn compute_non_iid_rank_s(
     let bmat = dense_mul(&xpzx_inv, k, k, &xz_zzinv, l);
     let beta = dense_mul(&bmat, k, l, &zy, 1);
     let mut resid = vec![0.0f64; n];
-    for i in 0..n {
-        let xr = &x_mat[i * k..(i + 1) * k];
-        let mut pred = 0.0;
-        for c in 0..k {
-            pred += xr[c] * beta[c];
-        }
-        resid[i] = y_vec[i] - pred;
+    fitted(&mut resid, &[(endog, &beta[..k1]), (shared, &beta[k1..])]);
+    for (resid, row) in resid.iter_mut().zip(rows.chunks_exact(r)) {
+        *resid = row[0] - *resid;
     }
     let dims = fr_session.clusters();
-    let d_cnt = dims.len();
-    let mut s_raw = vec![0.0f64; l * l];
-    if d_cnt == 0 {
-        for i in 0..n {
-            let coeff = rw[i] * resid[i] * resid[i];
-            let zr = &z_mat[i * l..(i + 1) * l];
-            for a in 0..l {
-                let ca = coeff * zr[a];
-                for b in a..l {
-                    s_raw[a * l + b] += ca * zr[b];
-                }
-            }
+    let s_raw = match dims.len() {
+        0 => robust_moments(&rw, &resid, z, threads),
+        1..=4 => {
+            ClusterSets::new(dims, row_order).outer_products(&[weighted(&wv, &resid)], z, threads)
         }
-    } else if d_cnt <= 4 {
-        for mask in 1usize..(1usize << d_cnt) {
-            let sign = if mask.count_ones() % 2 == 1 {
-                1.0
-            } else {
-                -1.0
-            };
-            let mut sums: BTreeMap<Vec<u32>, Vec<f64>> = BTreeMap::new();
-            for i in 0..n {
-                let ki = row_order[i] as usize;
-                let mut key = Vec::with_capacity(d_cnt);
-                for (b, dim) in dims.iter().enumerate() {
-                    if (mask & (1 << b)) != 0 {
-                        key.push(dim.codes[ki]);
-                    }
-                }
-                let entry = sums.entry(key).or_insert_with(|| vec![0.0; l]);
-                let we = wv[i] * resid[i];
-                let zr = &z_mat[i * l..(i + 1) * l];
-                for j in 0..l {
-                    entry[j] += we * zr[j];
-                }
-            }
-            let mut s_mask = vec![0.0f64; l * l];
-            for sc in sums.values() {
-                for a in 0..l {
-                    let sa = sc[a];
-                    for b in a..l {
-                        s_mask[a * l + b] += sa * sc[b];
-                    }
-                }
-            }
-            for a in 0..l {
-                for b in a..l {
-                    s_raw[a * l + b] += sign * s_mask[a * l + b];
-                }
-            }
-        }
-    } else {
-        return None;
-    }
-    for a in 0..l {
-        for b in 0..a {
-            s_raw[a * l + b] = s_raw[b * l + a];
-        }
-    }
+        _ => return None,
+    };
     let omega: Vec<f64> = s_raw.iter().map(|&v| v / big_n).collect();
     let (_, rank_s) = stata_invsym(&omega, l);
     Some((rank_s, l))
@@ -6847,6 +6679,7 @@ fn recompute_joint_endog_2sls(
     active_in_cols: &[&[f64]],
     cons_combined_idx: Option<usize>,
     sdof: f64,
+    threads: usize,
 ) -> Option<(Vec<usize>, Vec<f64>, Vec<f64>)> {
     let n = fr_session.n();
     let k1 = all_en_cols.len();
@@ -6906,32 +6739,11 @@ fn recompute_joint_endog_2sls(
             z_mat[i * l + l1 + k2_no_cons] = 1.0;
         }
     }
-    let mut zz = vec![0.0f64; l * l];
-    let mut xz = vec![0.0f64; k * l];
-    let mut zy = vec![0.0f64; l];
-    for i in 0..n {
-        let wi = wv[i];
-        let xr = &x_mat[i * k..(i + 1) * k];
-        let zr = &z_mat[i * l..(i + 1) * l];
-        for a in 0..l {
-            let wa = wi * zr[a];
-            zy[a] += wa * y_vec[i];
-            for b in a..l {
-                zz[a * l + b] += wa * zr[b];
-            }
-        }
-        for a in 0..k {
-            let wa = wi * xr[a];
-            for b in 0..l {
-                xz[a * l + b] += wa * zr[b];
-            }
-        }
-    }
-    for a in 0..l {
-        for b in 0..a {
-            zz[a * l + b] = zz[b * l + a];
-        }
-    }
+    let (x, z) = (Table::rows(&x_mat, k), Table::rows(&z_mat, l));
+    let mut zz = products(z, &wv, z, Cells::Upper, threads);
+    mirror_upper(&mut zz, l);
+    let xz = products(x, &wv, z, Cells::All, threads);
+    let zy = products(z, &wv, Table::rows(&y_vec, 1), Cells::All, threads);
     let (zz_inv, zz_rank) = stata_invsym(&zz, l);
     if zz_rank == 0 {
         return None;
@@ -6953,16 +6765,11 @@ fn recompute_joint_endog_2sls(
     let bmat = dense_mul(&xpzx_inv, k, k, &xz_zzinv, l);
     let beta = dense_mul(&bmat, k, l, &zy, 1);
     let mut resid = vec![0.0f64; n];
+    fitted(&mut resid, &[(x, &beta)]);
     let mut rss = 0.0;
-    for i in 0..n {
-        let xr = &x_mat[i * k..(i + 1) * k];
-        let mut pred = 0.0;
-        for c in 0..k {
-            pred += xr[c] * beta[c];
-        }
-        let ei = y_vec[i] - pred;
-        resid[i] = ei;
-        rss += wv[i] * ei * ei;
+    for ((e, y), w) in resid.iter_mut().zip(&y_vec).zip(&wv) {
+        *e = y - *e;
+        rss += w * *e * *e;
     }
     let dims = fr_session.clusters();
     let d_cnt = dims.len();
@@ -6970,49 +6777,8 @@ fn recompute_joint_endog_2sls(
         if d_cnt > 4 {
             return None;
         }
-        let mut s_raw = vec![0.0f64; l * l];
-        for mask in 1usize..(1usize << d_cnt) {
-            let sign = if mask.count_ones() % 2 == 1 {
-                1.0
-            } else {
-                -1.0
-            };
-            let mut sums: BTreeMap<Vec<u32>, Vec<f64>> = BTreeMap::new();
-            for i in 0..n {
-                let ki = row_order[i] as usize;
-                let mut key = Vec::with_capacity(d_cnt);
-                for (b, dim) in dims.iter().enumerate() {
-                    if (mask & (1 << b)) != 0 {
-                        key.push(dim.codes[ki]);
-                    }
-                }
-                let entry = sums.entry(key).or_insert_with(|| vec![0.0; l]);
-                let we = wv[i] * resid[i];
-                let zr = &z_mat[i * l..(i + 1) * l];
-                for j in 0..l {
-                    entry[j] += we * zr[j];
-                }
-            }
-            let mut s_mask = vec![0.0f64; l * l];
-            for sc in sums.values() {
-                for a in 0..l {
-                    let sa = sc[a];
-                    for b in a..l {
-                        s_mask[a * l + b] += sa * sc[b];
-                    }
-                }
-            }
-            for a in 0..l {
-                for b in a..l {
-                    s_raw[a * l + b] += sign * s_mask[a * l + b];
-                }
-            }
-        }
-        for a in 0..l {
-            for b in 0..a {
-                s_raw[a * l + b] = s_raw[b * l + a];
-            }
-        }
+        let errors = [weighted(&wv, &resid)];
+        let s_raw = ClusterSets::new(dims, row_order).outer_products(&errors, z, threads);
         let bmat_t = dense_transpose(&bmat, k, l);
         let mut v = dense_mul(&dense_mul(&bmat, k, l, &s_raw, l), k, l, &bmat_t, k);
         if effective_small {
@@ -7028,22 +6794,7 @@ fn recompute_joint_endog_2sls(
         }
         v
     } else if opt_robust {
-        let mut s_raw = vec![0.0f64; l * l];
-        for i in 0..n {
-            let coeff = rw[i] * resid[i] * resid[i];
-            let zr = &z_mat[i * l..(i + 1) * l];
-            for a in 0..l {
-                let ca = coeff * zr[a];
-                for b in a..l {
-                    s_raw[a * l + b] += ca * zr[b];
-                }
-            }
-        }
-        for a in 0..l {
-            for b in 0..a {
-                s_raw[a * l + b] = s_raw[b * l + a];
-            }
-        }
+        let s_raw = robust_moments(&rw, &resid, z, threads);
         let bmat_t = dense_transpose(&bmat, k, l);
         let mut v = dense_mul(&dense_mul(&bmat, k, l, &s_raw, l), k, l, &bmat_t, k);
         if effective_small {
@@ -7111,6 +6862,7 @@ fn compute_cluster_kp_invsym(
     sdof: f64,
     use_robust: bool,
     force_recompute: bool,
+    threads: usize,
 ) -> (Option<f64>, Option<f64>) {
     let n = fr_session.n();
     let k2_no_cons = active_ex_cols.len();
@@ -7175,70 +6927,46 @@ fn compute_cluster_kp_invsym(
         return (None, None);
     }
 
-    // Build weighted residualized `py` (`n x k1`) and `pz` (`n x l1`) after partialling out `X2`.
-    let mut py = vec![0.0f64; n * k1];
-    let mut pz = vec![0.0f64; n * l1];
-    for i in 0..n {
-        let row = &rows[i * r..(i + 1) * r];
-        for c in 0..k1 {
-            py[i * k1 + c] = row[k2_no_cons + c];
-        }
-        for k in 0..l1 {
-            pz[i * l1 + k] = row[k2_no_cons + k1 + k];
-        }
-    }
+    // Residualized `py` (`n x k1`) and `pz` (`n x l1`) after partialling out `X2`.
+    let columns = |from: usize, cols: usize| Table::columns(&rows, r, from..from + cols);
+    let mut py = copied(n, columns(k2_no_cons, k1));
+    let mut pz = copied(n, columns(k2_no_cons + k1, l1));
+    let mut pred = vec![0.0f64; n];
     if k2 > 0 {
+        // `X2' W [X2, Y, Z]`, where `X2` is `[exog..., _cons?]`.
+        let (x2, all) = (columns(0, k2_no_cons), columns(0, r));
+        let mut moments = products(x2, &wv, all, Cells::Upper, threads);
+        if add_cons {
+            moments.extend(products(ONES, &wv, all, Cells::All, threads));
+        }
         let mut x2x2 = vec![0.0f64; k2 * k2];
         let mut x2y = vec![0.0f64; k2 * k1];
         let mut x2z = vec![0.0f64; k2 * l1];
-        let mut x2_row = vec![0.0f64; k2];
-        for i in 0..n {
-            let row = &rows[i * r..(i + 1) * r];
-            x2_row[..k2_no_cons].copy_from_slice(&row[..k2_no_cons]);
-            if add_cons {
-                x2_row[k2_no_cons] = 1.0;
-            }
-            let wi = wv[i];
-            for a in 0..k2 {
-                let wa = wi * x2_row[a];
-                for b in a..k2 {
-                    x2x2[a * k2 + b] += wa * x2_row[b];
-                }
-                for c in 0..k1 {
-                    x2y[a * k1 + c] += wa * py[i * k1 + c];
-                }
-                for k in 0..l1 {
-                    x2z[a * l1 + k] += wa * pz[i * l1 + k];
-                }
-            }
+        for (a, moments) in moments.chunks_exact(r).enumerate() {
+            let (with_x2, rest) = moments.split_at(k2_no_cons);
+            let (with_y, with_z) = rest.split_at(k1);
+            x2x2[a * k2..][..k2_no_cons].copy_from_slice(with_x2);
+            x2y[a * k1..][..k1].copy_from_slice(with_y);
+            x2z[a * l1..][..l1].copy_from_slice(with_z);
         }
-        for a in 0..k2 {
-            for b in 0..a {
-                x2x2[a * k2 + b] = x2x2[b * k2 + a];
+        if add_cons {
+            for a in 0..k2_no_cons {
+                x2x2[a * k2 + k2_no_cons] = x2x2[k2_no_cons * k2 + a];
             }
+            x2x2[k2 * k2 - 1] = wv.iter().fold(0.0, |sum, w| sum + w);
         }
+        mirror_upper(&mut x2x2, k2);
         let (x2_inv, _) = stata_invsym_scaled(&x2x2, k2);
-        let by = dense_mul(&x2_inv, k2, k2, &x2y, k1);
-        let bz = dense_mul(&x2_inv, k2, k2, &x2z, l1);
-        for i in 0..n {
-            let row = &rows[i * r..(i + 1) * r];
-            x2_row[..k2_no_cons].copy_from_slice(&row[..k2_no_cons]);
-            if add_cons {
-                x2_row[k2_no_cons] = 1.0;
-            }
-            for c in 0..k1 {
-                let mut pred = 0.0;
-                for a in 0..k2 {
-                    pred += x2_row[a] * by[a * k1 + c];
+        for (part, with_x2, cols) in [(&mut py, &x2y, k1), (&mut pz, &x2z, l1)] {
+            let b = dense_mul(&x2_inv, k2, k2, with_x2, cols);
+            let b = dense_transpose(&b, k2, cols);
+            for (c, b) in b.chunks_exact(k2).enumerate() {
+                let (b, b_cons) = b.split_at(k2_no_cons);
+                let cons = (ONES, b_cons);
+                fitted(&mut pred, &[&[(x2, b)], &[cons][..b_cons.len()]].concat());
+                for (v, pred) in part.iter_mut().skip(c).step_by(cols).zip(&pred) {
+                    *v -= pred;
                 }
-                py[i * k1 + c] -= pred;
-            }
-            for k in 0..l1 {
-                let mut pred = 0.0;
-                for a in 0..k2 {
-                    pred += x2_row[a] * bz[a * l1 + k];
-                }
-                pz[i * l1 + k] -= pred;
             }
         }
     }
@@ -7247,74 +6975,22 @@ fn compute_cluster_kp_invsym(
     // `Qyy`, `Qzz`, `Qzy`, `Shat`, and `vlab` are O(1) and invariant to rescaling `X`/`Z`/`Y`
     // (e.g. `1e-8`), while preserving Stata `ranktest`'s exact pivot selection on singular or
     // indefinite `Shat` under `[fw]`/`[aw]`/`[pw]` and unweighted fits.
-    let col_inv_sd = |mat: &[f64], cols: usize, j: usize| -> f64 {
-        let mean = (0..n).map(|i| mat[i * cols + j]).sum::<f64>() / (n as f64);
-        let var = (0..n)
-            .map(|i| {
-                let diff = mat[i * cols + j] - mean;
-                diff * diff
-            })
-            .sum::<f64>()
-            / (n as f64);
-        if var > 0.0 && var.is_finite() {
-            1.0 / var.sqrt()
-        } else {
-            let ms = (0..n)
-                .map(|i| mat[i * cols + j] * mat[i * cols + j])
-                .sum::<f64>()
-                / (n as f64);
-            if ms > 0.0 && ms.is_finite() {
-                1.0 / ms.sqrt()
-            } else {
-                1.0
-            }
-        }
-    };
-    let dy: Vec<f64> = (0..k1).map(|c| col_inv_sd(&py, k1, c)).collect();
-    let dz: Vec<f64> = (0..l1).map(|j| col_inv_sd(&pz, l1, j)).collect();
-    for i in 0..n {
-        for c in 0..k1 {
-            py[i * k1 + c] *= dy[c];
-        }
-        for j in 0..l1 {
-            pz[i * l1 + j] *= dz[j];
+    for (part, cols) in [(&mut py, k1), (&mut pz, l1)] {
+        let scale = inverse_deviations(part, cols);
+        for row in part.chunks_exact_mut(cols) {
+            row.iter_mut()
+                .zip(&scale)
+                .for_each(|(v, scale)| *v *= scale);
         }
     }
 
     // Moment matrices `Qyy` (`k1 x k1`), `Qzz` (`l1 x l1`), `Qzy` (`l1 x k1`).
-    let mut qyy = vec![0.0f64; k1 * k1];
-    let mut qzz = vec![0.0f64; l1 * l1];
-    let mut qzy = vec![0.0f64; l1 * k1];
-    for i in 0..n {
-        let wi = wv[i];
-        let yr = &py[i * k1..(i + 1) * k1];
-        let zr = &pz[i * l1..(i + 1) * l1];
-        for a in 0..k1 {
-            let wa = wi * yr[a];
-            for b in a..k1 {
-                qyy[a * k1 + b] += wa * yr[b];
-            }
-        }
-        for a in 0..l1 {
-            let wa = wi * zr[a];
-            for b in a..l1 {
-                qzz[a * l1 + b] += wa * zr[b];
-            }
-            for c in 0..k1 {
-                qzy[a * k1 + c] += wa * yr[c];
-            }
-        }
-    }
-    for a in 0..k1 {
-        for b in 0..a {
-            qyy[a * k1 + b] = qyy[b * k1 + a];
-        }
-    }
-    for a in 0..l1 {
-        for b in 0..a {
-            qzz[a * l1 + b] = qzz[b * l1 + a];
-        }
-    }
+    let (y, z) = (Table::rows(&py, k1), Table::rows(&pz, l1));
+    let mut qyy = products(y, &wv, y, Cells::Upper, threads);
+    let mut qzz = products(z, &wv, z, Cells::Upper, threads);
+    let mut qzy = products(z, &wv, y, Cells::All, threads);
+    mirror_upper(&mut qyy, k1);
+    mirror_upper(&mut qzz, l1);
     for v in &mut qyy {
         *v /= big_n;
     }
@@ -7331,14 +7007,10 @@ fn compute_cluster_kp_invsym(
     }
     let pihat = dense_mul(&qzz_inv, l1, l1, &qzy, k1);
     let mut vhat = py.clone();
-    for i in 0..n {
-        let zr = &pz[i * l1..(i + 1) * l1];
-        for c in 0..k1 {
-            let mut pred = 0.0;
-            for k in 0..l1 {
-                pred += zr[k] * pihat[k * k1 + c];
-            }
-            vhat[i * k1 + c] -= pred;
+    for (c, b) in dense_transpose(&pihat, l1, k1).chunks_exact(l1).enumerate() {
+        fitted(&mut pred, &[(z, b)]);
+        for (v, pred) in vhat.iter_mut().skip(c).step_by(k1).zip(&pred) {
+            *v -= pred;
         }
     }
 
@@ -7348,68 +7020,38 @@ fn compute_cluster_kp_invsym(
         return (None, None);
     }
     let mdim = k1 * l1;
+    let sets = (!use_robust).then(|| ClusterSets::new(dims, row_order));
     let build_shat = |err_mat: &[f64]| -> Vec<f64> {
         let mut shat = vec![0.0f64; mdim * mdim];
-        if use_robust {
-            let mut row_ez = vec![0.0f64; mdim];
-            for i in 0..n {
-                let rwi = rw[i];
-                let er = &err_mat[i * k1..(i + 1) * k1];
-                let zr = &pz[i * l1..(i + 1) * l1];
-                for c in 0..k1 {
-                    for k in 0..l1 {
-                        row_ez[c * l1 + k] = er[c] * zr[k];
-                    }
-                }
-                for a in 0..mdim {
-                    let ra = rwi * row_ez[a];
-                    for b in a..mdim {
-                        shat[a * mdim + b] += ra * row_ez[b];
-                    }
-                }
+        if let Some(sets) = &sets {
+            let errors: Vec<Vec<f64>> = (0..k1)
+                .map(|c| {
+                    let errors = err_mat.iter().skip(c).step_by(k1);
+                    errors.zip(&wv).map(|(e, w)| w * e).collect()
+                })
+                .collect();
+            for (sign, sums) in sets.scores(&errors, z) {
+                let of_cluster = Table::rows(&sums, mdim);
+                let signs = vec![sign; sums.len() / mdim];
+                let cells = Cells::Upper;
+                add_products(&mut shat, of_cluster, &signs, of_cluster, cells, threads);
             }
         } else {
-            for mask in 1usize..(1usize << d_cnt) {
-                let sign = if mask.count_ones() % 2 == 1 {
-                    1.0
-                } else {
-                    -1.0
-                };
-                let mut sums: HashMap<Vec<u32>, Vec<f64>> = HashMap::new();
-                for i in 0..n {
-                    let ki = row_order[i] as usize;
-                    let mut key = Vec::with_capacity(d_cnt);
-                    for (b, dim) in dims.iter().enumerate() {
-                        if (mask & (1 << b)) != 0 {
-                            key.push(dim.codes[ki]);
-                        }
-                    }
-                    let entry = sums.entry(key).or_insert_with(|| vec![0.0; mdim]);
-                    let wi = wv[i];
-                    let er = &err_mat[i * k1..(i + 1) * k1];
-                    let zr = &pz[i * l1..(i + 1) * l1];
-                    for c in 0..k1 {
-                        let wvc = wi * er[c];
-                        for k in 0..l1 {
-                            entry[c * l1 + k] += wvc * zr[k];
-                        }
+            // A block of rows at a time: all of them have `k1 * l1` products each.
+            const ROWS: usize = 1024;
+            let mut row_ez = Vec::with_capacity(ROWS.min(n) * mdim);
+            for (block, rw) in rw.chunks(ROWS).enumerate() {
+                row_ez.clear();
+                for i in (block * ROWS..).take(rw.len()) {
+                    for e in &err_mat[i * k1..][..k1] {
+                        row_ez.extend(z.row(i).iter().map(|z| e * z));
                     }
                 }
-                for sc in in_key_order(sums) {
-                    for a in 0..mdim {
-                        let sa = sign * sc[a];
-                        for b in a..mdim {
-                            shat[a * mdim + b] += sa * sc[b];
-                        }
-                    }
-                }
+                let ez = Table::rows(&row_ez, mdim);
+                add_products(&mut shat, ez, rw, ez, Cells::Upper, 1);
             }
         }
-        for a in 0..mdim {
-            for b in 0..a {
-                shat[a * mdim + b] = shat[b * mdim + a];
-            }
-        }
+        mirror_upper(&mut shat, mdim);
         for v in &mut shat {
             *v /= big_n;
         }
@@ -11485,6 +11127,23 @@ fn resolve_iv_expanded_lists(
     })
 }
 
+/// The numbers that occur in `levels`, ascending. None is negative.
+fn distinct_levels(levels: &[i64]) -> Vec<i64> {
+    let largest = levels.iter().max().map_or(0, |&level| level as usize);
+    if largest > 4 * levels.len() + 1000 {
+        let mut distinct = levels.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        return distinct;
+    }
+    let mut occurs = vec![false; largest + 1];
+    for &level in levels {
+        occurs[level as usize] = true;
+    }
+    let distinct = (0..).zip(occurs).filter(|(_, occurs)| *occurs);
+    distinct.map(|(level, _)| level).collect()
+}
+
 /// Materialize an [`ExpandedDesignMatrix`] directly from [`FvExpandedCol`] columns on `sample`.
 fn materialize_expanded_cols(
     dataset: &StataDataset,
@@ -11495,64 +11154,30 @@ fn materialize_expanded_cols(
     let n_rows = sample.n_kept();
     let kept_rows = sample.kept_rows();
 
-    let mut cont_cache: HashMap<String, Vec<f64>> = HashMap::new();
+    let mut cont_cache: HashMap<String, Cow<'_, [f64]>> = HashMap::new();
     let mut factor_int_cache: HashMap<String, Vec<i64>> = HashMap::new();
     let mut factor_levels: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    let values_of = |var: &str, kind: &str| {
+        extract_numeric_cow(dataset, var, kept_rows).map_err(|err| match err.rc() {
+            198 => SessionError::runtime(198, format!("missing value encountered in {kind} {var}")),
+            _ => err,
+        })
+    };
 
     for col in cols {
         for atom in &col.atoms {
             match atom {
                 FvExpandedAtom::Continuous { var, .. } => {
-                    if cont_cache.contains_key(var) {
-                        continue;
+                    if !cont_cache.contains_key(var) {
+                        cont_cache.insert(var.clone(), values_of(var, "variable")?);
                     }
-                    let v = dataset.variable(var).ok_or_else(|| {
-                        SessionError::runtime(111, format!("variable {var} not found"))
-                    })?;
-                    if !v.storage_type().is_numeric() {
-                        return Err(SessionError::type_mismatch(format!(
-                            "variable {var} is string; numeric variable required"
-                        )));
-                    }
-                    let mut vals = Vec::with_capacity(n_rows);
-                    for &orig_row in kept_rows {
-                        let raw = match v.data().get_num(orig_row) {
-                            Some(StataNum::Finite(x)) if x.is_finite() => x,
-                            _ => {
-                                return Err(SessionError::runtime(
-                                    198,
-                                    format!("missing value encountered in variable {var}"),
-                                ));
-                            }
-                        };
-                        vals.push(raw);
-                    }
-                    cont_cache.insert(var.clone(), vals);
                 }
                 FvExpandedAtom::FactorLevel { var, .. } => {
                     if factor_int_cache.contains_key(var) {
                         continue;
                     }
-                    let v = dataset.variable(var).ok_or_else(|| {
-                        SessionError::runtime(111, format!("variable {var} not found"))
-                    })?;
-                    if !v.storage_type().is_numeric() {
-                        return Err(SessionError::type_mismatch(format!(
-                            "variable {var} is string; numeric variable required"
-                        )));
-                    }
                     let mut ints = Vec::with_capacity(n_rows);
-                    let mut lvls = BTreeSet::new();
-                    for &orig_row in kept_rows {
-                        let raw = match v.data().get_num(orig_row) {
-                            Some(StataNum::Finite(x)) if x.is_finite() => x,
-                            _ => {
-                                return Err(SessionError::runtime(
-                                    198,
-                                    format!("missing value encountered in factor variable {var}"),
-                                ));
-                            }
-                        };
+                    for &raw in values_of(var, "factor variable")?.iter() {
                         if raw < 0.0 || raw > (i64::MAX as f64) || raw.fract() != 0.0 {
                             return Err(SessionError::runtime(
                                 452,
@@ -11561,11 +11186,9 @@ fn materialize_expanded_cols(
                                 ),
                             ));
                         }
-                        let iv = raw as i64;
-                        ints.push(iv);
-                        lvls.insert(iv);
+                        ints.push(raw as i64);
                     }
-                    factor_levels.insert(var.clone(), lvls.into_iter().collect());
+                    factor_levels.insert(var.clone(), distinct_levels(&ints));
                     factor_int_cache.insert(var.clone(), ints);
                 }
             }
@@ -11581,35 +11204,23 @@ fn materialize_expanded_cols(
         } else if col.atoms.len() == 1
             && let FvExpandedAtom::Continuous { var, .. } = &col.atoms[0]
         {
-            cont_cache[var].clone()
+            // Never `-0.0`.
+            cont_cache[var].iter().map(|v| v + 0.0).collect()
         } else {
-            let mut cont_slices: Vec<&[f64]> = Vec::new();
-            let mut factor_slices: Vec<(&[i64], i64)> = Vec::new();
+            // The product of the continuous variables in the rows of the cell.
+            let mut vals = vec![1.0f64; n_rows];
             for atom in &col.atoms {
-                match atom {
-                    FvExpandedAtom::Continuous { var, .. } => {
-                        cont_slices.push(cont_cache[var].as_slice());
-                    }
-                    FvExpandedAtom::FactorLevel { var, level, .. } => {
-                        factor_slices.push((factor_int_cache[var].as_slice(), *level));
-                    }
+                if let FvExpandedAtom::Continuous { var, .. } = atom {
+                    let factor = cont_cache[var].iter();
+                    vals.iter_mut().zip(factor).for_each(|(v, x)| *v *= x + 0.0);
                 }
             }
-            let mut vals = vec![0.0f64; n_rows];
-            for (r_idx, dst) in vals.iter_mut().enumerate() {
-                let mut ok = true;
-                for &(fslice, target) in &factor_slices {
-                    if fslice[r_idx] != target {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    let mut prod = 1.0f64;
-                    for cslice in &cont_slices {
-                        prod *= cslice[r_idx];
-                    }
-                    *dst = prod;
+            for atom in &col.atoms {
+                if let FvExpandedAtom::FactorLevel { var, level, .. } = atom {
+                    let levels = factor_int_cache[var].iter();
+                    vals.iter_mut().zip(levels).for_each(|(v, here)| {
+                        *v = if here == level { *v } else { 0.0 };
+                    });
                 }
             }
             vals
@@ -12035,25 +11646,12 @@ fn f64_cell(v: f64) -> MatrixCell {
 
 /// `A' W B` (row-major `a.len() x b.len()`).
 fn civ_gram(a: &[&[f64]], b: &[&[f64]], w: &[f64]) -> Vec<f64> {
-    let mut out = vec![0.0; a.len() * b.len()];
-    for (i, ai) in a.iter().enumerate() {
-        for (j, bj) in b.iter().enumerate() {
-            out[i * b.len() + j] = ai
-                .iter()
-                .zip(bj.iter())
-                .zip(w)
-                .map(|((x, y), w)| w * x * y)
-                .sum();
-        }
-    }
-    out
+    column_products(a, w, b)
 }
 
 /// `A' W v`.
 fn civ_xty(a: &[&[f64]], v: &[f64], w: &[f64]) -> Vec<f64> {
-    a.iter()
-        .map(|ai| ai.iter().zip(v).zip(w).map(|((x, y), w)| w * x * y).sum())
-        .collect()
+    column_products(a, w, &[v])
 }
 
 /// Scale-invariant symmetric inverse of a row-major `n x n` matrix `m` (`None` if rank < `n`).
@@ -12128,11 +11726,11 @@ fn civ_gmm_resid(ctx: &CivCtx<'_>, x: &[&[f64]], z: &[&[f64]], winv: &[f64]) -> 
     let beta: Vec<f64> = (0..k)
         .map(|i| (0..k).map(|j| ainv[i * k + j] * rhs[j]).sum())
         .collect();
-    Some(
-        (0..ctx.y.len())
-            .map(|r| ctx.y[r] - (0..k).map(|c| beta[c] * x[c][r]).sum::<f64>())
-            .collect(),
-    )
+    let mut resid = fitted_columns(ctx.y.len(), x, &beta);
+    for (fit, y) in resid.iter_mut().zip(ctx.y) {
+        *fit = y - *fit;
+    }
+    Some(resid)
 }
 
 /// The `S` matrix (`l x l`) of the moment conditions at residuals `e`.
@@ -12152,19 +11750,13 @@ fn civ_s(ctx: &CivCtx<'_>, z: &[&[f64]], e: &[f64]) -> Vec<f64> {
             let mut scores = vec![0.0; g * l];
             for (r, &id) in ids.iter().enumerate() {
                 let we = ctx.w[r] * e[r];
-                for (a, za) in z.iter().enumerate() {
-                    scores[id * l + a] += za[r] * we;
+                for (sum, z) in scores[id * l..][..l].iter_mut().zip(z) {
+                    *sum += z[r] * we;
                 }
             }
-            let mut s = vec![0.0; l * l];
-            for gi in 0..*g {
-                let sg = &scores[gi * l..(gi + 1) * l];
-                for a in 0..l {
-                    for b in 0..l {
-                        s[a * l + b] += sg[a] * sg[b];
-                    }
-                }
-            }
+            let scores = Table::rows(&scores, l);
+            let mut s = products(scores, &vec![1.0; *g], scores, Cells::Upper, 1);
+            mirror_upper(&mut s, l);
             s
         }
     }
@@ -12423,6 +12015,7 @@ fn compute_first_stage_s_and_v(
     joint_resids: &[&[f64]],
     target_eq: usize,
     z_cols: &[&[f64]],
+    threads: usize,
 ) -> Option<(Vec<f64>, Option<Vec<f64>>)> {
     let n = fr_session.n();
     let l = z_cols.len();
@@ -12487,62 +12080,23 @@ fn compute_first_stage_s_and_v(
         }
         let m_eq = joint_resids.len();
         let dim = m_eq * la;
-        let mut r_ord: Vec<Vec<f64>> = Vec::with_capacity(m_eq);
+        let mut errors: Vec<Vec<f64>> = Vec::with_capacity(m_eq);
         for res in joint_resids {
             if res.len() != n {
                 return None;
             }
-            r_ord.push((0..n).map(|i| res[row_order[i] as usize]).collect());
+            let res = row_order.iter().map(|&row| res[row as usize]);
+            errors.push(res.zip(&wv).map(|(e, w)| w * e).collect());
         }
-        let mut s_joint = vec![0.0f64; dim * dim];
-        for mask in 1usize..(1usize << d_cnt) {
-            let sign = if mask.count_ones() % 2 == 1 {
-                1.0
-            } else {
-                -1.0
-            };
-            let mut sums: BTreeMap<Vec<u32>, Vec<f64>> = BTreeMap::new();
-            for i in 0..n {
-                let ki = row_order[i] as usize;
-                let mut key = Vec::with_capacity(d_cnt);
-                for (b, dim_c) in dims.iter().enumerate() {
-                    if (mask & (1 << b)) != 0 {
-                        key.push(dim_c.codes[ki]);
-                    }
-                }
-                let entry = sums.entry(key).or_insert_with(|| vec![0.0; dim]);
-                let zr = &z_ord[i * l..(i + 1) * l];
-                let wi = wv[i];
-                for (eq, r_eq) in r_ord.iter().enumerate() {
-                    let we = wi * r_eq[i];
-                    let base = eq * la;
-                    for (r, &ra) in active_idx.iter().enumerate() {
-                        entry[base + r] += we * zr[ra];
-                    }
-                }
-            }
-            let mut s_mask = vec![0.0f64; dim * dim];
-            for sc in sums.values() {
-                for a in 0..dim {
-                    let sa = sc[a];
-                    for b in a..dim {
-                        s_mask[a * dim + b] += sa * sc[b];
-                    }
-                }
-            }
-            for a in 0..dim {
-                for b in a..dim {
-                    s_joint[a * dim + b] += sign * s_mask[a * dim + b];
-                }
-            }
-        }
-        for a in 0..dim {
-            for b in a..dim {
-                let v = s_joint[a * dim + b] / big_n;
-                s_joint[a * dim + b] = v;
-                s_joint[b * dim + a] = v;
-            }
-        }
+        // The instruments that vary, side by side.
+        let active: Vec<f64> = (0..n)
+            .flat_map(|i| active_idx.iter().map(move |&a| (i, a)))
+            .map(|(i, a)| z_ord[i * l + a])
+            .collect();
+        let active = Table::rows(&active, la);
+        let mut s_joint =
+            ClusterSets::new(dims, row_order).outer_products(&errors, active, threads);
+        s_joint.iter_mut().for_each(|v| *v /= big_n);
         let (evals, evecs) = sym_eigen_desc(&s_joint, dim);
         let base_t = target_eq * la;
         let mut om_psd = vec![0.0f64; la * la];
@@ -12573,22 +12127,8 @@ fn compute_first_stage_s_and_v(
                 omega[ra * l + ca] = om_psd[r * la + c];
             }
         }
-        let mut zz_sub = vec![0.0f64; la * la];
-        for i in 0..n {
-            let wi = wv[i];
-            let zr = &z_ord[i * l..(i + 1) * l];
-            for (r, &ra) in active_idx.iter().enumerate() {
-                let wr = wi * zr[ra];
-                for (c, &ca) in active_idx.iter().enumerate().skip(r) {
-                    zz_sub[r * la + c] += wr * zr[ca];
-                }
-            }
-        }
-        for r in 0..la {
-            for c in 0..r {
-                zz_sub[r * la + c] = zz_sub[c * la + r];
-            }
-        }
+        let mut zz_sub = products(active, &wv, active, Cells::Upper, threads);
+        mirror_upper(&mut zz_sub, la);
         let (zz_inv, _) = stata_invsym_scaled(&zz_sub, la);
         let s_psd_sub: Vec<f64> = om_psd.iter().map(|&v| v * big_n).collect();
         let mut v_sub = dense_mul(
@@ -12619,92 +12159,25 @@ fn compute_first_stage_s_and_v(
         return Some((omega, Some(v_out)));
     }
 
-    let mut omega = vec![0.0f64; l * l];
-    if d_cnt > 0 {
-        let mut s_raw = vec![0.0f64; l * l];
-        for mask in 1usize..(1usize << d_cnt) {
-            let sign = if mask.count_ones() % 2 == 1 {
-                1.0
-            } else {
-                -1.0
-            };
-            let mut sums: BTreeMap<Vec<u32>, Vec<f64>> = BTreeMap::new();
-            for i in 0..n {
-                let ki = row_order[i] as usize;
-                let mut key = Vec::with_capacity(d_cnt);
-                for (b, dim) in dims.iter().enumerate() {
-                    if (mask & (1 << b)) != 0 {
-                        key.push(dim.codes[ki]);
-                    }
-                }
-                let entry = sums.entry(key).or_insert_with(|| vec![0.0; l]);
-                let we = wv[i] * v_ord[i];
-                let zr = &z_ord[i * l..(i + 1) * l];
-                for j in 0..l {
-                    entry[j] += we * zr[j];
-                }
-            }
-            let mut s_mask = vec![0.0f64; l * l];
-            for sc in sums.values() {
-                for a in 0..l {
-                    let sa = sc[a];
-                    for b in a..l {
-                        s_mask[a * l + b] += sa * sc[b];
-                    }
-                }
-            }
-            for a in 0..l {
-                for b in a..l {
-                    s_raw[a * l + b] += sign * s_mask[a * l + b];
-                }
-            }
-        }
-        for a in 0..l {
-            for b in a..l {
-                let v = s_raw[a * l + b] / big_n;
-                omega[a * l + b] = v;
-                omega[b * l + a] = v;
-            }
-        }
-    } else if opt_robust {
-        for i in 0..n {
-            let coeff = rw[i] * v_ord[i] * v_ord[i] / big_n;
-            let zr = &z_ord[i * l..(i + 1) * l];
-            for a in 0..l {
-                let ca = coeff * zr[a];
-                for b in a..l {
-                    omega[a * l + b] += ca * zr[b];
-                }
-            }
-        }
-        for a in 0..l {
-            for b in 0..a {
-                omega[a * l + b] = omega[b * l + a];
-            }
-        }
+    let z = Table::rows(&z_ord, l);
+    let omega = if d_cnt > 0 {
+        let errors = [weighted(&wv, &v_ord)];
+        let mut s = ClusterSets::new(dims, row_order).outer_products(&errors, z, threads);
+        s.iter_mut().for_each(|v| *v /= big_n);
+        s
     } else {
-        let mut rss_f = 0.0f64;
-        for i in 0..n {
-            rss_f += wv[i] * v_ord[i] * v_ord[i];
-        }
-        let scale = rss_f / (big_n * big_n);
-        for i in 0..n {
-            let wi = wv[i] * scale;
-            let zr = &z_ord[i * l..(i + 1) * l];
-            for a in 0..l {
-                let wa = wi * zr[a];
-                for b in a..l {
-                    omega[a * l + b] += wa * zr[b];
-                }
-            }
-        }
-        for a in 0..l {
-            for b in 0..a {
-                omega[a * l + b] = omega[b * l + a];
-            }
-        }
-    }
-
+        let factors: Vec<f64> = if opt_robust {
+            let factors = rw.iter().zip(&v_ord);
+            factors.map(|(w, v)| w * v * v / big_n).collect()
+        } else {
+            let squares = wv.iter().zip(&v_ord).map(|(w, v)| w * v * v);
+            let scale = squares.fold(0.0, |sum, v| sum + v) / (big_n * big_n);
+            wv.iter().map(|w| w * scale).collect()
+        };
+        let mut s = products(z, &factors, z, Cells::Upper, threads);
+        mirror_upper(&mut s, l);
+        s
+    };
     Some((omega, None))
 }
 

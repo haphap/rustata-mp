@@ -13,16 +13,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-use rustata_mata::choice_sets::{Choices, DpOrder};
-use rustata_mata::triangles::{add_outer_product, unpack_upper};
+use rustata_mata::choice_sets::{Choices, DpOrder, Evaluation, LANES, Member, Work, part_width};
+use rustata_mata::triangles::{
+    CrossCells, SIDE, add_cross_products, add_outer_product, add_weighted_rows, unpack_upper,
+};
+use rustata_mata::vmath;
 
 use crate::commands::{extract_if_in, is_valid_stata_varname, parse_options, split_options};
 use crate::dataset::ts_ops::{materialize_ts_columns, with_ts_columns};
 use crate::dataset::{ColumnData, StataNum, StataStorageType, StataValue, StataVariable};
 use crate::estimation::VceOptionBuilder;
+use crate::estimation::bivariate_rows::{BiprobitAt, BivariateTerms, TERMS, bivariate_terms};
 use crate::estimation::count_censored::{resolve_ml_vce, validate_ml_vce, wald_model_test};
-use crate::estimation::design_rows::{DesignRows, row_dots_from};
+use crate::estimation::design_rows::{DesignRows, likelihood_threads, row_dots_from};
 use crate::estimation::factor::{
     ExpandedDesignMatrix, FittedColumnSpec, FittedComponent, expand_design_matrix,
     expand_plain_wildcards, parse_factor_varlist,
@@ -33,10 +38,11 @@ use crate::estimation::gradient_steps::{
     Block, Equation, MOVED, POINTS, StepModel, gradients_at_steps,
 };
 use crate::estimation::gram::screen_collinear_sequential;
+use crate::estimation::group_numbers::places_by_key;
 use crate::estimation::heavy_math::{
-    BvnAtRho, aux_column_spec, bvn_cdf, bvn_cdf_derivs, bvn_cdf_derivs12, combine_designs,
-    continuous_column_spec, extract_paren_groups, extract_system_eq_chunks, gauss_hermite_normal,
-    inv_mills, inv_mills_deriv, inv_mills_each, ln_norm_cdf, ln_norm_cdf_and_inv_mills,
+    BvnAtRho, aux_column_spec, bvn_cdf, bvn_cdf_derivs, combine_designs, continuous_column_spec,
+    extract_paren_groups, extract_system_eq_chunks, gauss_hermite_normal, inv_mills,
+    inv_mills_deriv, inv_mills_each, ln_norm_cdf, ln_norm_cdf_and_inv_mills,
     ln_norm_cdf_inv_mills_and_deriv, maximize_damped, maximize_damped_spd, neg_hessian_from_grad,
     norm_cdf, norm_pdf, parse_paren_eqs, parse_single_paren_eq, resolve_single_var,
     single_level_column_spec, split_leading_tokens, weighted_ols,
@@ -45,19 +51,26 @@ use crate::estimation::ml_common::{
     COLLINEAR_TOL, MlDerivs, MlFit, MlProblem, ModelDataSpec, Technique, VceSpec, abbrev,
     build_model_data, chi2_tail, cluster_groups, cross, cross_vec, effective_n, embed, f_tail,
     fmt_value, gather_x, invert_sym, is_ignorable_ml_option, kept_values, mat_vec, matmul,
-    parse_iterate, parse_vce, put, put_macros, put_weight_macros, sandwich, screen_collinear,
-    sym_invsym_pivoted, symmetrize, wald,
+    mirror_upper, parse_iterate, parse_vce, put, put_macros, put_weight_macros, sandwich,
+    screen_collinear, screen_collinear_with_threads, sym_invsym_pivoted, symmetrize, wald,
 };
+use crate::estimation::normal_rows::mills;
 use crate::estimation::panel_columns::{PanelColumns, small};
 use crate::estimation::probit::{build_omitted_screen_cols, probit_as_is, screen_column_float32};
+use crate::estimation::product_factor::reject_blocks;
 use crate::estimation::result::{
-    DEFAULT_CONFIDENCE_LEVEL, DisplayOptions, EstimationResult, FeKeyAtom, PredictionLink,
+    DEFAULT_CONFIDENCE_LEVEL, DisplayOptions, EstimationResult, PredictionLink,
     abbreviated_display_option, is_level_option, parse_level_option,
+};
+use crate::estimation::row_blocks::{
+    self, ROWS, add_index, add_up, in_row_order, index_of, multiply, multiply_all, needs_scores,
+    no_derivs, rows_before, sum_in_order,
 };
 use crate::estimation::sample::{
     SampleIndexMap, SampleRoleSpec, WeightKind, build_estimation_sample,
     extract_weight_clause_with_default,
 };
+use crate::parallel::for_each_task;
 use crate::runtime::ado_loader::{OptionToken, split_option_tokens};
 use crate::session::{MatrixCell, SessionError, StataMatrix, StataMissing, StataSession};
 
@@ -75,40 +88,60 @@ struct QuickProbitMl<'a> {
     p: usize,
 }
 
+impl QuickProbitMl<'_> {
+    /// The log likelihood of the `rows`, and in a block of three columns its derivative by the index
+    /// and the second one, times -1.
+    fn rows<const K: usize>(
+        &self,
+        b: &[f64],
+        rows: Range<usize>,
+        terms: &mut row_blocks::Block<K>,
+    ) {
+        let y = &self.y[rows.clone()];
+        let mut z = index_of(&self.x, b, self.off, &rows);
+        for (z, y) in z.iter_mut().zip(y) {
+            *z = if *y { *z } else { -*z };
+        }
+        mills(&z[..y.len()], terms);
+        if let [_, slope, curvature] = &mut terms[..] {
+            for (slope, y) in slope.iter_mut().zip(y) {
+                *slope = if *y { *slope } else { -*slope };
+            }
+            curvature.iter_mut().for_each(|v| *v = -*v);
+        }
+    }
+}
+
 impl MlProblem for QuickProbitMl<'_> {
     fn dim(&self) -> usize {
         self.p
     }
 
     fn loglik(&self, b: &[f64]) -> f64 {
-        let mut ll = 0.0;
-        let eta = self.x.all_dots_from(self.off, b);
-        for ((eta, y), w) in eta.into_iter().zip(self.y).zip(self.w) {
-            let q = if *y { 1.0 } else { -1.0 };
-            let li = ln_norm_cdf(q * eta);
-            if !li.is_finite() {
-                return f64::NEG_INFINITY;
-            }
-            ll += w * li;
-        }
-        ll
+        sum_in_order(self.y.len(), self.x.threads(), |rows, terms| {
+            self.rows(b, rows.clone(), terms);
+            let good = rows_before(rows.len(), |k| terms[0][k].is_finite());
+            multiply(&mut terms[0], &self.w[rows]);
+            good
+        })
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
+        let n = self.y.len();
         let mut ll = 0.0;
         let mut grad = vec![0.0; self.p];
-        let mut h = Vec::with_capacity(self.y.len());
-        for (i, eta) in self.x.all_dots_from(self.off, b).into_iter().enumerate() {
-            let q = if self.y[i] { 1.0 } else { -1.0 };
-            let z = q * eta;
-            let li = ln_norm_cdf(z);
-            let lam = inv_mills(z);
-            let d = -inv_mills_deriv(z);
-            let wi = self.w[i];
-            ll += wi * li;
-            self.x.add_row(i, wi * q * lam, 1.0, &mut grad);
-            h.push(wi * d);
-        }
+        let mut h = Vec::with_capacity(n);
+        let compute = |rows: Range<usize>, terms: &mut row_blocks::Block<3>| {
+            self.rows(b, rows.clone(), terms);
+            multiply_all(terms, &self.w[rows.clone()]);
+            rows.len()
+        };
+        in_row_order(n, self.x.threads(), compute, |rows, terms| {
+            let [li, slope, curvature] = terms.each_ref().map(|v| &v[..rows.len()]);
+            add_up(&mut ll, li);
+            add_index(&self.x, self.p, &rows, slope, &mut grad);
+            h.extend_from_slice(curvature);
+        });
         let neg_h = self.x.xtx_by_rows(&h);
         MlDerivs { ll, grad, neg_h }
     }
@@ -119,15 +152,17 @@ fn fit_quick_probit(
     y: &[bool],
     w: &[f64],
     off: &[f64],
-    n: usize,
     p: usize,
+    threads: usize,
     cancel: &crate::session::CancelToken,
 ) -> Result<(Vec<f64>, Vec<f64>, f64), SessionError> {
+    let n = y.len();
     let x = if DesignRows::mostly_zeros(&[x], p) {
         DesignRows::nonzero_of(x, n, p)
     } else {
         DesignRows::all(x, n, p)
-    };
+    }
+    .with_threads(threads);
     let prob = QuickProbitMl { x, y, w, off, p };
     let fit = maximize_damped(&prob, vec![0.0; p], 150, cancel)?;
     let v = match invert_sym(&fit.derivs.neg_h, p) {
@@ -512,6 +547,8 @@ impl StepModel for HeckmanMl<'_> {
 }
 
 impl HeckmanMl<'_> {
+    /// The log likelihood and the scores of row `i`, one formula after the other.
+    #[cfg(test)]
     fn obs_ll_and_grad(&self, i: usize, b: &[f64]) -> (f64, Vec<f64>) {
         let p = self.px + self.pz + 2;
         let mut g = vec![0.0; p];
@@ -680,11 +717,23 @@ impl HeckmanMl<'_> {
     }
 
     fn scores(&self, b: &[f64]) -> Vec<f64> {
-        let p = self.px + self.pz + 2;
+        let (px, pz, p) = (self.px, self.pz, b.len());
         let mut sc = vec![0.0; self.n * p];
-        for i in 0..self.n {
-            let (_, gi) = self.obs_ll_and_grad(i, b);
-            sc[i * p..(i + 1) * p].copy_from_slice(&gi);
+        if !Self::inside(b[p - 2].tanh(), b[p - 1]) {
+            return sc;
+        }
+        let at = HeckmanPoints::new(|_| [b[p - 2], b[p - 1]]);
+        let [xb, zg] = self.indexes(b);
+        for (i, sc) in sc.chunks_exact_mut(p).enumerate() {
+            let d = self.row_derivs(i, &[xb[i]], &[zg[i]], &at);
+            let [[d_xb], [d_zg], [d_athrho], [d_lnsig]] = d;
+            let z = &self.z[i * pz..(i + 1) * pz];
+            (sc[px..].iter_mut().zip(z)).for_each(|(sc, z)| *sc = d_zg * z);
+            if self.sel[i] {
+                let x = &self.x[i * px..(i + 1) * px];
+                sc.iter_mut().zip(x).for_each(|(sc, x)| *sc = d_xb * x);
+                (sc[p - 2], sc[p - 1]) = (d_athrho, d_lnsig);
+            }
         }
         sc
     }
@@ -708,21 +757,33 @@ impl MlProblem for HeckmanMl<'_> {
         }
         let s_rho = omr2.sqrt();
         let sigma = lnsig.exp();
-        let mut ll = 0.0;
         let [xb, zg] = self.indexes(b);
-        for i in 0..self.n {
-            let li = if !self.sel[i] {
-                ln_norm_cdf(-zg[i])
-            } else {
+        let threads = if self.n < 32_768 { 1 } else { self.threads };
+        sum_in_order(self.n, threads, |rows, [ll]| {
+            let n = rows.len();
+            // Where the outcome is known, its density comes on top.
+            let [mut z, mut density] = [[0.0; ROWS]; 2];
+            for (k, i) in rows.clone().enumerate() {
                 let u = (self.y[i] - xb[i]) / sigma;
-                -LN_SQRT_2PI - lnsig - 0.5 * u * u + ln_norm_cdf((zg[i] + rho * u) / s_rho)
-            };
-            if !li.is_finite() {
-                return f64::NEG_INFINITY;
+                density[k] = -LN_SQRT_2PI - lnsig - 0.5 * u * u;
+                z[k] = if self.sel[i] {
+                    (zg[i] + rho * u) / s_rho
+                } else {
+                    -zg[i]
+                };
             }
-            ll += self.w[i] * li;
-        }
-        ll
+            mills(&z[..n], std::slice::from_mut(ll));
+            for (k, i) in rows.clone().enumerate() {
+                ll[k] = if self.sel[i] {
+                    density[k] + ll[k]
+                } else {
+                    ll[k]
+                };
+            }
+            let good = rows_before(n, |k| ll[k].is_finite());
+            multiply(ll, &self.w[rows]);
+            good
+        })
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
@@ -991,9 +1052,10 @@ fn exec_heckman_inner(session: &mut StataSession, rest: &str) -> Result<(), Sess
     }
 
     let cancel = session.cancel_token().clone();
+    let threads = likelihood_threads(n, session);
     // Step 1: Probit for selection equation
     let (gamma_hat, v_gamma, ll_probit) =
-        fit_quick_probit(&z_mat, &selected, &w, &off_z, n, pz, &cancel)?;
+        fit_quick_probit(&z_mat, &selected, &w, &off_z, pz, threads, &cancel)?;
 
     let mut zg_all = vec![0.0; n];
     let mut lambda_all = vec![0.0; n];
@@ -1327,7 +1389,11 @@ fn exec_heckman_inner(session: &mut StataSession, rest: &str) -> Result<(), Sess
         VceSpec::Cluster(cv) => Some(cluster_groups(session, cv, &sample, &all_rows)?),
         _ => None,
     };
-    let scores = prob.scores(&fit.b);
+    let scores = if needs_scores(&vce) {
+        prob.scores(&fit.b)
+    } else {
+        Vec::new()
+    };
     let (v_std, rank_act) = compute_vce_generic(
         &fit.derivs.neg_h,
         &scores,
@@ -1560,51 +1626,6 @@ fn exec_heckman_inner(session: &mut StataSession, rest: &str) -> Result<(), Sess
 // 2. heckprobit — Probit model with sample selection
 // ---------------------------------------------------------------------------------------------
 
-/// What a row adds to the sums of a bivariate probit likelihood: `h11` times the products of the
-/// first equation's regressors with each other, and so on. The third elements are for `athrho`.
-struct BivariateTerms {
-    ll: f64,
-    g: [f64; 3],
-    h11: f64,
-    h12: f64,
-    h22: f64,
-    h_th: [f64; 3],
-}
-
-fn bivariate_terms(w: f64, q: [f64; 2], e: [f64; 2], rho: f64, prob: f64) -> BivariateTerms {
-    let [q1, q2] = q;
-    let q12 = q1 * q2;
-    let r = q12 * rho;
-    let d = bvn_cdf_derivs12(q1 * e[0], q2 * e[1], r);
-    let inv_p = 1.0 / prob;
-    let la = d.da * inv_p;
-    let lb = d.db * inv_p;
-    let lr = d.dr * inv_p;
-    let laa = d.daa * inv_p - la * la;
-    let lbb = d.dbb * inv_p - lb * lb;
-    let lab = d.dab * inv_p - la * lb;
-    let lar = d.dar * inv_p - la * lr;
-    let lbr = d.dbr * inv_p - lb * lr;
-    let lrr = d.drr * inv_p - lr * lr;
-
-    // The derivatives of `r` in `athrho`.
-    let omr2 = 1.0 - rho * rho;
-    let dr_dt = q12 * omr2;
-    let d2r_dt2 = -2.0 * r * omr2;
-    BivariateTerms {
-        ll: w * prob.ln(),
-        g: [w * q1 * la, w * q2 * lb, w * lr * dr_dt],
-        h11: -w * laa,
-        h12: -w * q12 * lab,
-        h22: -w * lbb,
-        h_th: [
-            -w * q1 * lar * dr_dt,
-            -w * q2 * lbr * dr_dt,
-            -w * (lrr * dr_dt * dr_dt + lr * d2r_dt2),
-        ],
-    }
-}
-
 /// Adds the terms of a row with weight `w` to the log likelihood of two probit equations with
 /// correlated errors, to its gradient, and to the upper triangle of its negative Hessian.
 ///
@@ -1619,7 +1640,11 @@ fn add_bivariate_row(
     rho: f64,
     prob: f64,
 ) {
-    let t = bivariate_terms(w, q, e, rho, prob);
+    add_bivariate_terms(sums, rows, &bivariate_terms(w, q, e, rho, prob));
+}
+
+/// [`add_bivariate_row`] with the terms of the row.
+fn add_bivariate_terms(sums: &mut MlDerivs, rows: [&[f64]; 2], t: &BivariateTerms) {
     let [row1, row2] = rows;
     let (p1, th) = (row1.len(), row1.len() + row2.len());
     let p = th + 1;
@@ -1678,15 +1703,6 @@ fn add_bivariate_nonzeros(
     }
     sums.grad[th] += t.g[2];
     sums.neg_h[th * (th + 1) + th] += t.h_th[2];
-}
-
-/// Copies the upper triangle of a `p x p` matrix to the lower one.
-fn mirror_upper(m: &mut [f64], p: usize) {
-    for i in 0..p {
-        for j in i + 1..p {
-            m[j * p + i] = m[i * p + j];
-        }
-    }
 }
 
 struct HeckprobitMl<'a> {
@@ -2103,16 +2119,18 @@ fn exec_heckprobit_inner(session: &mut StataSession, rest: &str) -> Result<(), S
     let y_sel_bool: Vec<bool> = sel_rows.iter().map(|&i| y_bool[i]).collect();
     let cancel = session.cancel_token().clone();
 
+    let threads = likelihood_threads(n, session);
     let (beta_init, _, ll_out) = fit_quick_probit(
         &x_sel_mat,
         &y_sel_bool,
         &sel_w,
         &off_x_sel,
-        sel_rows.len(),
         px,
+        threads,
         &cancel,
     )?;
-    let (gamma_init, _, ll_sel) = fit_quick_probit(&z_mat, &selected, &w, &off_z, n, pz, &cancel)?;
+    let (gamma_init, _, ll_sel) =
+        fit_quick_probit(&z_mat, &selected, &w, &off_z, pz, threads, &cancel)?;
     let ll_c = ll_out + ll_sel;
 
     let mut b0 = Vec::with_capacity(px + pz + 1);
@@ -2147,7 +2165,11 @@ fn exec_heckprobit_inner(session: &mut StataSession, rest: &str) -> Result<(), S
         VceSpec::Cluster(cv) => Some(cluster_groups(session, cv, &sample, &all_rows)?),
         _ => None,
     };
-    let scores = prob.scores(&fit.b);
+    let scores = if needs_scores(&vce) {
+        prob.scores(&fit.b)
+    } else {
+        Vec::new()
+    };
     let (v_act, rank_act) = compute_vce_generic(
         &fit.derivs.neg_h,
         &scores,
@@ -3125,9 +3147,10 @@ fn exec_etregress_inner(session: &mut StataSession, rest: &str) -> Result<(), Se
     let off_x = vec![0.0; n];
     let cancel = session.cancel_token().clone();
 
+    let threads = likelihood_threads(n, session);
     // Step 1: Probit of treatment on Z
     let (gamma_hat, v_gamma, ll_probit) =
-        fit_quick_probit(&z_mat, &t_bool, &w, &off_z, n, pz, &cancel)?;
+        fit_quick_probit(&z_mat, &t_bool, &w, &off_z, pz, threads, &cancel)?;
 
     let mut zg_all = vec![0.0; n];
     let mut haz_all = vec![0.0; n];
@@ -3396,7 +3419,11 @@ fn exec_etregress_inner(session: &mut StataSession, rest: &str) -> Result<(), Se
     } else {
         w_kind
     };
-    let scores = prob.scores(&fit.b);
+    let scores = if needs_scores(&vce) {
+        prob.scores(&fit.b)
+    } else {
+        Vec::new()
+    };
     let (v_act, rank_act) = compute_vce_generic(
         &fit.derivs.neg_h,
         &scores,
@@ -3630,39 +3657,8 @@ struct BiprobitMl<'a> {
     p2: usize,
     /// `x1` and `x2` without their zeros, if most entries are zero.
     nonzero: Option<[DesignRows<'static>; 2]>,
-}
-
-/// The bivariate probit likelihood at one `athrho`.
-struct BiprobitAt {
-    rho: f64,
-    /// `Phi_2` at `rho` and at `-rho`.
-    cdf: [BvnAtRho; 2],
-}
-
-impl BiprobitAt {
-    fn new(athrho: f64) -> Self {
-        let rho = athrho.tanh();
-        Self {
-            rho,
-            cdf: [BvnAtRho::new(rho), BvnAtRho::new(-rho)],
-        }
-    }
-
-    /// Probability of a row's two outcomes, with signs `q = 2y - 1` and linear indexes `e`.
-    fn prob(&self, q: [f64; 2], e: [f64; 2]) -> Option<f64> {
-        let prob = self.cdf[usize::from(q[0] != q[1])].cdf(q[0] * e[0], q[1] * e[1]);
-        (prob > 1e-300 && prob.is_finite()).then_some(prob)
-    }
-
-    /// The derivatives of the logarithm of [`Self::prob`] in the two indexes and `athrho`.
-    fn derivs(&self, q: [f64; 2], e: [f64; 2]) -> Option<[f64; 3]> {
-        let omr2 = 1.0 - self.rho * self.rho;
-        let prob = self.prob(q, e)?;
-        let [q1, q2] = q;
-        let (da, dc, dr) = bvn_cdf_derivs(q1 * e[0], q2 * e[1], q1 * q2 * self.rho);
-        let d_athrho = q1 * q2 * omr2 * dr / prob;
-        Some([q1 * da / prob, q2 * dc / prob, d_athrho])
-    }
+    /// For the numbers of the rows.
+    threads: usize,
 }
 
 impl BiprobitMl<'_> {
@@ -3692,35 +3688,60 @@ impl BiprobitMl<'_> {
         ]
     }
 
-    /// [`Self::indexes`] of all rows, for each equation.
-    fn all_indexes(&self, b: &[f64]) -> [Vec<f64>; 2] {
-        let (b1, b2) = b[..self.p1 + self.p2].split_at(self.p1);
-        match &self.nonzero {
-            Some([x1, x2]) => [
-                x1.all_dots_from(self.off1, b1),
-                x2.all_dots_from(self.off2, b2),
-            ],
-            None => [
-                row_dots_from(self.off1.to_vec(), self.x1, b1),
-                row_dots_from(self.off2.to_vec(), self.x2, b2),
-            ],
-        }
-    }
-
     fn scores(&self, b: &[f64]) -> Vec<f64> {
         let p = self.dim();
         let at = BiprobitAt::new(b[p - 1]);
+        // Rows without a probability have no scores.
+        let compute = |rows: Range<usize>, terms: &mut row_blocks::Block<4>| {
+            for (k, i) in rows.clone().enumerate() {
+                let row = at.derivs(self.signs(i), self.indexes(i, b));
+                let [d1, d2, d3] = row.unwrap_or_default();
+                let known = f64::from(row.is_some());
+                let row = [d1, d2, d3, known];
+                terms.iter_mut().zip(row).for_each(|(term, v)| term[k] = v);
+            }
+            rows.len()
+        };
         let mut sc = vec![0.0; self.n * p];
-        for (i, g) in sc.chunks_exact_mut(p).enumerate() {
-            let Some(d) = at.derivs(self.signs(i), self.indexes(i, b)) else {
-                continue;
-            };
-            let [r1, r2] = self.regressors(i);
-            let terms = r1.iter().map(|x| d[0] * x);
-            let terms = terms.chain(r2.iter().map(|x| d[1] * x)).chain([d[2]]);
-            g.iter_mut().zip(terms).for_each(|(g, term)| *g = term);
-        }
+        in_row_order(self.n, self.threads, compute, |rows, terms| {
+            for (k, i) in rows.enumerate() {
+                let d = terms.each_ref().map(|term| term[k]);
+                if d[3] == 0.0 {
+                    continue;
+                }
+                let [r1, r2] = self.regressors(i);
+                let own = r1.iter().map(|x| d[0] * x);
+                let own = own.chain(r2.iter().map(|x| d[1] * x)).chain([d[2]]);
+                let g = &mut sc[i * p..(i + 1) * p];
+                g.iter_mut().zip(own).for_each(|(g, term)| *g = term);
+            }
+        });
         sc
+    }
+
+    /// The numbers of [`BiprobitAt::rows`] for the `rows`.
+    fn rows<const K: usize>(
+        &self,
+        at: &BiprobitAt,
+        b: &[f64],
+        rows: Range<usize>,
+        terms: &mut row_blocks::Block<K>,
+    ) -> usize {
+        let n = rows.len();
+        let all = [
+            DesignRows::all(self.x1, self.n, self.p1),
+            DesignRows::all(self.x2, self.n, self.p2),
+        ];
+        let [x1, x2] = self.nonzero.as_ref().unwrap_or(&all);
+        let e1 = index_of(x1, b, self.off1, &rows);
+        let e2 = index_of(x2, &b[self.p1..], self.off2, &rows);
+        let [mut q1, mut q2] = [[0.0; ROWS]; 2];
+        for (q, y) in [(&mut q1, self.y1), (&mut q2, self.y2)] {
+            for (q, y) in q.iter_mut().zip(&y[rows.clone()]) {
+                *q = if *y { 1.0 } else { -1.0 };
+            }
+        }
+        at.rows(&self.w[rows], [&q1[..n], &q2[..n]], [&e1, &e2], terms)
     }
 }
 
@@ -3735,45 +3756,38 @@ impl MlProblem for BiprobitMl<'_> {
             return f64::NEG_INFINITY;
         }
         let at = BiprobitAt::new(athrho);
-        let mut ll = 0.0;
-        let [e1, e2] = self.all_indexes(b);
-        for i in 0..self.n {
-            let Some(prob) = at.prob(self.signs(i), [e1[i], e2[i]]) else {
-                return f64::NEG_INFINITY;
-            };
-            ll += self.w[i] * prob.ln();
-        }
-        ll
+        sum_in_order(self.n, self.threads, |rows, terms| {
+            self.rows(&at, b, rows, terms)
+        })
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
         let p = self.dim();
-        let zeros = |ll: f64| MlDerivs {
-            ll,
-            grad: vec![0.0; p],
-            neg_h: vec![0.0; p * p],
-        };
         let athrho = b[p - 1];
         if !athrho.is_finite() {
-            return zeros(f64::NEG_INFINITY);
+            return no_derivs(p);
         }
         let at = BiprobitAt::new(athrho);
-        let mut sums = zeros(0.0);
-        let [e1, e2] = self.all_indexes(b);
-        for i in 0..self.n {
-            let (q, e) = (self.signs(i), [e1[i], e2[i]]);
-            let Some(prob) = at.prob(q, e) else {
-                return zeros(f64::NEG_INFINITY);
-            };
-            if let Some([x1, x2]) = &self.nonzero {
-                let t = bivariate_terms(self.w[i], q, e, at.rho, prob);
-                let f = t.h11.abs() + t.h12.abs() + t.h22.abs();
-                if let (Some(r1), Some(r2)) = (x1.nonzero_row(i, f), x2.nonzero_row(i, f)) {
-                    add_bivariate_nonzeros(&mut sums, [r1, r2], self.p1, &t);
-                    continue;
+        let mut sums = MlDerivs {
+            ll: 0.0,
+            ..no_derivs(p)
+        };
+        let compute = |rows: Range<usize>, terms: &mut _| self.rows(&at, b, rows, terms);
+        let all = in_row_order::<TERMS>(self.n, self.threads, compute, |rows, terms| {
+            for (k, i) in rows.enumerate() {
+                let t = BivariateTerms::of(terms, k);
+                if let Some([x1, x2]) = &self.nonzero {
+                    let f = t.h11.abs() + t.h12.abs() + t.h22.abs();
+                    if let (Some(r1), Some(r2)) = (x1.nonzero_row(i, f), x2.nonzero_row(i, f)) {
+                        add_bivariate_nonzeros(&mut sums, [r1, r2], self.p1, &t);
+                        continue;
+                    }
                 }
+                add_bivariate_terms(&mut sums, self.regressors(i), &t);
             }
-            add_bivariate_row(&mut sums, self.regressors(i), self.w[i], q, e, at.rho, prob);
+        });
+        if !all {
+            return no_derivs(p);
         }
         mirror_upper(&mut sums.neg_h, p);
         sums
@@ -4019,6 +4033,7 @@ fn exec_biprobit_inner(session: &mut StataSession, rest: &str) -> Result<(), Ses
     };
     let (b1_init, ll1) = start(&exp1, &kept1, !nocons1, &y1, &off1)?;
     let (b2_init, ll2) = start(&exp2, &kept2, !nocons2, &y2, &off2)?;
+    let threads = likelihood_threads(n, session);
     let ll_c = ll1 + ll2;
 
     let mut b0 = Vec::with_capacity(p1 + p2 + 1);
@@ -4043,6 +4058,7 @@ fn exec_biprobit_inner(session: &mut StataSession, rest: &str) -> Result<(), Ses
                 DesignRows::nonzero_of(&x2, n, p2),
             ]
         }),
+        threads,
     };
     let fit = maximize_along_ml(&prob, b0, max_iter, &tolerances, false, &cancel)?;
     let failed = !fit.converged && !explicit_iterate;
@@ -4053,7 +4069,11 @@ fn exec_biprobit_inner(session: &mut StataSession, rest: &str) -> Result<(), Ses
         VceSpec::Cluster(cv) => Some(cluster_groups(session, cv, &sample, &all_rows)?),
         _ => None,
     };
-    let scores = prob.scores(&fit.b);
+    let scores = if needs_scores(&vce) {
+        prob.scores(&fit.b)
+    } else {
+        Vec::new()
+    };
     let (v_act, rank_act) = compute_vce_generic(
         &fit.derivs.neg_h,
         &scores,
@@ -4639,7 +4659,11 @@ fn exec_mprobit_inner(session: &mut StataSession, rest: &str) -> Result<(), Sess
         VceSpec::Cluster(cv) => Some(cluster_groups(session, cv, &data.sample, &all_rows)?),
         _ => None,
     };
-    let scores = prob.scores(&fit.b);
+    let scores = if needs_scores(&vce) {
+        prob.scores(&fit.b)
+    } else {
+        Vec::new()
+    };
     let (mut v_act, rank_act) = compute_vce_generic(
         &fit.derivs.neg_h,
         &scores,
@@ -4866,9 +4890,9 @@ fn pooled_logit(
     y: &[bool],
     w: &[f64],
     off: &[f64],
+    threads: usize,
     cancel: &crate::session::CancelToken,
 ) -> Result<Vec<f64>, SessionError> {
-    const LIMIT: f64 = 18.0;
     let mut start = vec![0.0; fitted.len()];
     let mut alive: Vec<bool> = w.iter().map(|w| *w != 0.0).collect();
     let mut screened: Vec<usize> = (0..columns.len()).collect();
@@ -4906,55 +4930,41 @@ fn pooled_logit(
         let (n, tol) = (rows.len(), COLLINEAR_TOL);
         let (rows, w) = (Some(&rows[..]), Some(w));
         let independent =
-            screen_collinear_sequential(&left, n, rows, w, true, false, tol, 1, cancel)?;
+            screen_collinear_sequential(&left, n, rows, w, true, false, tol, threads, cancel)?;
         slots = independent.kept_slots.iter().map(|&j| slots[j]).collect();
     }
-    let used: Vec<usize> = slots.iter().map(|&slot| fitted[slot]).collect();
     let (mut total, mut ones, mut offsets) = (0.0, 0.0, 0.0);
     for &i in &rows {
         total += w[i];
         ones += if y[i] { w[i] } else { 0.0 };
         offsets += w[i] * off[i];
     }
-    let q = used.len() + 1;
+    let q = slots.len() + 1;
     let mut b = vec![0.0; q];
+    // The constant is the last coefficient.
     b[q - 1] = f64::ln(ones / (total - ones)) - offsets / total;
     if !b[q - 1].is_finite() {
         return Ok(start);
     }
-    // The constant is the last coefficient.
-    let evaluate = |b: &[f64]| -> (Vec<f64>, f64) {
-        let mut ll = 0.0;
-        let index = |&i: &usize| {
-            let terms = used.iter().zip(b).map(|(&j, b)| columns[j][i] * b);
-            let eta = terms.fold(off[i] + b[q - 1], |sum, term| sum + term);
-            let eta = eta.clamp(-LIMIT, LIMIT);
-            ll += w[i] * (if y[i] { eta } else { 0.0 } - eta.exp().ln_1p());
-            eta
-        };
-        (rows.iter().map(index).collect(), ll)
+    let data = PooledRows {
+        columns: slots.iter().map(|&slot| columns[fitted[slot]]).collect(),
+        rows: &rows,
+        y,
+        w,
+        off,
+        threads,
     };
-    let (mut etas, mut ll) = evaluate(&b);
-    let mut z = vec![1.0; q];
+    let dense = data.is_dense();
+    let mut parts = vec![0.0; rows.len()];
+    let (mut etas, mut next_etas) = (parts.clone(), parts.clone());
+    let mut ll = data.evaluate(&b, &mut etas, &mut parts);
     for _ in 0..20 {
         cancel.check()?;
-        let mut score = vec![0.0; q];
-        let mut information = vec![0.0; q * (q + 1) / 2];
-        for (&i, &eta) in rows.iter().zip(&etas) {
-            if eta == if y[i] { LIMIT } else { -LIMIT } {
-                continue;
-            }
-            let mu = 1.0 / (1.0 + (-eta).exp());
-            let residual = w[i] * (f64::from(y[i]) - mu);
-            z.iter_mut()
-                .zip(&used)
-                .for_each(|(z, &j)| *z = columns[j][i]);
-            score
-                .iter_mut()
-                .zip(&z)
-                .for_each(|(s, z)| *s += residual * z);
-            add_outer_product(&mut information, &z, w[i] * mu * (1.0 - mu));
-        }
+        let (score, information) = if dense {
+            data.derivatives(&etas, &mut parts)
+        } else {
+            data.plain_derivatives(&etas)
+        };
         let information = unpack_upper(&information, q);
         let inverse =
             invert_sym(&information, q).unwrap_or_else(|| sym_invsym_pivoted(&information, q).0);
@@ -4968,16 +4978,225 @@ fn pooled_logit(
         }
         let gains = (0..60).find_map(|halvings| {
             let next = along(0.5f64.powi(halvings));
-            let (next_etas, next_ll) = evaluate(&next);
-            (next_ll >= ll).then_some((next, next_etas, next_ll))
+            let next_ll = data.evaluate(&next, &mut next_etas, &mut parts);
+            (next_ll >= ll).then_some((next, next_ll))
         });
         match gains {
-            Some(next) => (b, etas, ll) = next,
+            Some(next) => (b, ll) = next,
             None => break,
         }
+        std::mem::swap(&mut etas, &mut next_etas);
     }
     slots.iter().zip(b).for_each(|(&slot, v)| start[slot] = v);
     Ok(start)
+}
+
+/// The indexes of [`pooled_logit`] are held within this distance of zero.
+const POOLED_LIMIT: f64 = 18.0;
+
+/// Rows that one task of [`PooledRows`] takes.
+const POOLED_TASK: usize = 4_096;
+
+/// The data of [`pooled_logit`], and the threads that may work on it. The numbers of each row are
+/// computed in any order. Every sum adds them in the order of the rows.
+struct PooledRows<'a> {
+    columns: Vec<&'a [f64]>,
+    rows: &'a [usize],
+    y: &'a [bool],
+    w: &'a [f64],
+    off: &'a [f64],
+    threads: usize,
+}
+
+impl PooledRows<'_> {
+    /// Few rows are not worth the start of the threads.
+    fn threads(&self) -> usize {
+        if self.rows.len() < 4 * POOLED_TASK {
+            1
+        } else {
+            self.threads
+        }
+    }
+
+    /// Whether [`Self::derivatives`] is faster than [`Self::plain_derivatives`], which leaves out
+    /// the products of zeros. With many dummies, that is nearly all of them.
+    fn is_dense(&self) -> bool {
+        const SAMPLE: usize = 4_096;
+        let q = self.columns.len() + 1;
+        let step = self.rows.len().div_ceil(SAMPLE).max(1);
+        let sample = || self.rows.iter().step_by(step);
+        let (mut all, mut filled) = (0, 0);
+        for (a, column) in self.columns.iter().enumerate() {
+            // Row `a` of the triangle has so many cells.
+            let cells = (q - a) as u64;
+            all += cells * sample().len() as u64;
+            filled += cells * sample().filter(|&&i| column[i] != 0.0).count() as u64;
+        }
+        2 * filled >= all || filled * self.threads() as u64 >= 2 * all
+    }
+
+    /// The log likelihood at `b`. Writes the index of each row, and its part of the sum.
+    fn evaluate(&self, b: &[f64], etas: &mut [f64], parts: &mut [f64]) -> f64 {
+        const BLOCK: usize = 256;
+        let (b, constant) = b.split_at(self.columns.len());
+        let tasks = self.rows.chunks(POOLED_TASK);
+        let tasks = tasks.zip(
+            etas.chunks_mut(POOLED_TASK)
+                .zip(parts.chunks_mut(POOLED_TASK)),
+        );
+        for_each_task(self.threads(), tasks.collect(), |(rows, (etas, parts))| {
+            let blocks = etas.chunks_mut(BLOCK).zip(parts.chunks_mut(BLOCK));
+            for (rows, (etas, parts)) in rows.chunks(BLOCK).zip(blocks) {
+                for (eta, &i) in etas.iter_mut().zip(rows) {
+                    *eta = self.off[i] + constant[0];
+                }
+                for (x, b) in self.columns.iter().zip(b) {
+                    for (eta, &i) in etas.iter_mut().zip(rows) {
+                        *eta += x[i] * b;
+                    }
+                }
+                for eta in &mut *etas {
+                    *eta = eta.clamp(-POOLED_LIMIT, POOLED_LIMIT);
+                }
+                parts.copy_from_slice(etas);
+                vmath::exp(parts);
+                vmath::ln_1p(parts);
+                for ((part, eta), &i) in parts.iter_mut().zip(&*etas).zip(rows) {
+                    let chosen = if self.y[i] { *eta } else { 0.0 };
+                    *part = self.w[i] * (chosen - *part);
+                }
+            }
+        });
+        parts.iter().fold(0.0, |ll, part| ll + part)
+    }
+
+    /// The score and the upper triangle of the information by rows, where the rows have the indexes
+    /// `etas`. `residuals` is room for a number per row.
+    fn derivatives(&self, etas: &[f64], residuals: &mut [f64]) -> (Vec<f64>, Vec<f64>) {
+        const BLOCK: usize = 64;
+        let n = self.rows.len();
+        let mut weights = vec![0.0; n];
+        let tasks = residuals.chunks_mut(POOLED_TASK);
+        let tasks = tasks.zip(weights.chunks_mut(POOLED_TASK)).enumerate();
+        for_each_task(
+            self.threads(),
+            tasks.collect(),
+            |(at, (residuals, weights))| {
+                let first = at * POOLED_TASK;
+                let etas = &etas[first..][..weights.len()];
+                // A row whose outcome is certain counts nothing.
+                let certain = |i: usize, eta: f64| {
+                    eta == if self.y[i] {
+                        POOLED_LIMIT
+                    } else {
+                        -POOLED_LIMIT
+                    }
+                };
+                weights.iter_mut().zip(etas).for_each(|(e, eta)| *e = -eta);
+                vmath::exp(weights);
+                let cells = residuals.iter_mut().zip(weights).zip(etas);
+                for (((residual, weight), &eta), &i) in cells.zip(&self.rows[first..]) {
+                    let mu = 1.0 / (1.0 + *weight);
+                    (*residual, *weight) = if certain(i, eta) {
+                        (0.0, 0.0)
+                    } else {
+                        let w = self.w[i];
+                        (w * (f64::from(self.y[i]) - mu), w * mu * (1.0 - mu))
+                    };
+                }
+            },
+        );
+
+        // The last column is the constant. It makes the score a row of cells like the others.
+        let q = self.columns.len() + 1;
+        let width = q.div_ceil(SIDE);
+        let mut cells = Vec::new();
+        for tile in 0..width {
+            let rows = (0..q.min(SIDE * (tile + 1))).map(|a| (1, a));
+            cells.extend(rows.chain([(0, q - 1)]).map(|(f, a)| CrossCells {
+                f,
+                a,
+                tile,
+                sums: [0.0; SIDE],
+            }));
+        }
+        let per_task = cells.len().div_ceil(self.threads()).next_multiple_of(4);
+        for_each_task(
+            self.threads(),
+            cells.chunks_mut(per_task).collect(),
+            |cells| {
+                let needed = |tile: usize| {
+                    let own = |cell: &CrossCells| cell.tile == tile || cell.a / SIDE == tile;
+                    cells.iter().any(own)
+                };
+                let needed: Vec<usize> = (0..width).filter(|&tile| needed(tile)).collect();
+                let mut x = vec![[0.0; SIDE]; BLOCK * width];
+                for (at, rows) in self.rows.chunks(BLOCK).enumerate() {
+                    for &tile in &needed {
+                        for c in SIDE * tile..q.min(SIDE * (tile + 1)) {
+                            let to = x[tile..]
+                                .iter_mut()
+                                .step_by(width)
+                                .map(|x| &mut x[c % SIDE]);
+                            match self.columns.get(c) {
+                                Some(column) => to.zip(rows).for_each(|(to, &i)| *to = column[i]),
+                                None => to.for_each(|to| *to = 1.0),
+                            }
+                        }
+                    }
+                    let here = at * BLOCK..at * BLOCK + rows.len();
+                    let f = [&residuals[here.clone()], &weights[here]];
+                    add_cross_products(cells, &x[..rows.len() * width], width, &f);
+                }
+            },
+        );
+        if cells
+            .iter()
+            .any(|cell| cell.sums.iter().any(|v| !v.is_finite()))
+        {
+            return self.plain_derivatives(etas);
+        }
+        let mut score = vec![0.0; q];
+        let mut information = vec![0.0; q * (q + 1) / 2];
+        for CrossCells { f, a, tile, sums } in cells {
+            for (c, sum) in (SIDE * tile..q).zip(sums) {
+                if f == 0 {
+                    score[c] = sum;
+                } else if c >= a {
+                    information[a * (2 * q - a + 1) / 2 + c - a] = sum;
+                }
+            }
+        }
+        (score, information)
+    }
+
+    /// [`Self::derivatives`], one row after the other. Zeros are left out here, which is faster if
+    /// there are many, and matters if a product of regressors is not finite.
+    fn plain_derivatives(&self, etas: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let q = self.columns.len() + 1;
+        let mut z = vec![1.0; q];
+        let mut score = vec![0.0; q];
+        let mut information = vec![0.0; q * (q + 1) / 2];
+        for (&i, &eta) in self.rows.iter().zip(etas) {
+            if eta
+                == if self.y[i] {
+                    POOLED_LIMIT
+                } else {
+                    -POOLED_LIMIT
+                }
+            {
+                continue;
+            }
+            let mu = 1.0 / (1.0 + (-eta).exp());
+            let residual = self.w[i] * (f64::from(self.y[i]) - mu);
+            let values = self.columns.iter().map(|column| column[i]);
+            z.iter_mut().zip(values).for_each(|(z, x)| *z = x);
+            let cells = score.iter_mut().zip(&z);
+            cells.for_each(|(s, z)| *s += residual * z);
+            add_outer_product(&mut information, &z, self.w[i] * mu * (1.0 - mu));
+        }
+        (score, information)
+    }
 }
 
 /// What `ml` returns for a fit that `failed` without `iterate()`. Its results stay behind.
@@ -5005,6 +5224,22 @@ impl MlTolerances {
 
     pub(crate) fn from_command(rest: &str) -> Result<Self, SessionError> {
         Self::from_options(split_options(rest).1)
+    }
+
+    /// With tolerances close to rounding the last digits of a fit decide on its number of steps, so
+    /// these have to be the ones of all cells.
+    pub(crate) fn reject_blocks_if_tight(&self) {
+        let of_default = [
+            (self.coefficients, Self::DEFAULT.coefficients),
+            (self.likelihood, Self::DEFAULT.likelihood),
+            (self.scaled_gradient, Self::DEFAULT.scaled_gradient),
+        ];
+        if of_default
+            .iter()
+            .any(|(own, default)| *own < 1e-2 * default)
+        {
+            reject_blocks();
+        }
     }
 
     /// `tolerance()`, `ltolerance()`, and `nrtolerance()`. `-1` asks for the default, and no other
@@ -5218,11 +5453,111 @@ pub(crate) struct ClogitMl<'a> {
     pub p: usize,
     /// The columns of `x` that matter in each group, if they are few
     pub columns: Option<PanelColumns>,
+    weights: Vec<f64>,
+    threads: usize,
+    /// All groups, in blocks, and how those of a block are computed side by side
+    blocks: Vec<ClogitBlock>,
+    batches: Vec<ClogitBatch>,
+    /// The most numbers that the parts of a block have
+    numbers: usize,
+    /// About how long the rows, the values, and the derivatives of all groups take: a unit is one
+    /// step of the recursion for one number
+    cost: [u64; 3],
 }
 
-/// The log likelihood of a group without its weight, or an infinite one, the derivatives of
-/// [`ClogitMl::group_dp`], and the columns that they belong to, unless these are all columns
-type GroupParts<'a> = (f64, Vec<f64>, Vec<f64>, Option<&'a [u32]>);
+/// About as many numbers as a block has at most, half a megabyte.
+const BLOCK_NUMBERS: usize = 1 << 16;
+
+/// Consecutive groups that one thread computes.
+struct ClogitBlock {
+    groups: Range<usize>,
+    batches: Range<usize>,
+}
+
+/// The first `len` of these groups run side by side.
+struct ClogitBatch {
+    groups: [u32; LANES],
+    len: usize,
+    /// How many more times they run one after the other, because most of them had to be computed
+    /// again on their own. The results are the same.
+    apart: AtomicU8,
+}
+
+/// The parts of consecutive groups as [`Evaluation::write_parts`] writes them, and where each starts.
+#[derive(Default)]
+struct ClogitParts {
+    groups: Range<usize>,
+    at: Vec<usize>,
+    values: Vec<f64>,
+    work: Work,
+}
+
+impl ClogitParts {
+    /// How many groups there are before the first one without a likelihood.
+    fn feasible(&self) -> usize {
+        let mut parts = self.at.iter().map(|&at| self.values[at]);
+        let infeasible = parts.position(|part| part == f64::NEG_INFINITY);
+        infeasible.unwrap_or(self.at.len())
+    }
+}
+
+/// The shape of a group, or the one that all groups of a batch fit into.
+#[derive(Clone, Copy, Default)]
+struct BatchShape {
+    p: usize,
+    d: usize,
+    others: usize,
+    /// About how many columns of a row are not zero after the likeliest row is taken off, for one
+    /// group with one choice. Only then, a group on its own leaves out the products of zeros.
+    filled: usize,
+}
+
+impl BatchShape {
+    fn with(self, group: &Member<'_>, p: usize) -> Self {
+        Self {
+            p: self.p.max(p),
+            d: self.d.max(group.d),
+            others: self.others.max(group.rows.len() - group.d),
+            filled: self.filled,
+        }
+    }
+
+    /// How many times the recursion goes from one sum over sets to the next.
+    fn steps(self) -> u64 {
+        let sizes = if self.d == 1 { 1 } else { self.d + 1 };
+        sizes as u64 * (self.others + 1) as u64
+    }
+
+    fn width(self) -> u64 {
+        part_width(self.p, DpOrder::Hessian) as u64
+    }
+
+    fn cost(self) -> u64 {
+        self.steps() * self.width()
+    }
+
+    /// About how long one group takes on its own. This and the time of a batch have the same unit,
+    /// and come from the test `times` of `choice_sets`: a batch takes as long as one group with few
+    /// columns, and more than two with many, where one group fills the vectors as well.
+    fn alone(self) -> u64 {
+        let width = match self.d {
+            1 => (1 + self.p + self.filled.min(self.p) * (self.p + 1) / 2) as u64,
+            _ => self.width(),
+        };
+        self.steps() * (225 + 5 * width)
+    }
+
+    fn side_by_side(self) -> u64 {
+        self.steps() * (200 + 12 * self.width())
+    }
+
+    /// Whether the sums of a batch stay in the cache of a processor. From about a megabyte on, a
+    /// batch is much slower than its groups one after the other.
+    fn fits(self) -> bool {
+        const MOST_BYTES: u64 = 1 << 19;
+        (self.d as u64 + 2) * self.width() * (LANES * size_of::<f64>()) as u64 <= MOST_BYTES
+    }
+}
 
 impl<'a> ClogitMl<'a> {
     pub(crate) fn new(
@@ -5231,6 +5566,7 @@ impl<'a> ClogitMl<'a> {
         off: &'a [f64],
         groups: &'a [ClogitGroup],
         p: usize,
+        threads: usize,
     ) -> Self {
         // Without such an offset no index is -0.0, whatever zeros are added to it. The order of
         // the indices tells the two zeros apart.
@@ -5238,16 +5574,283 @@ impl<'a> ClogitMl<'a> {
             None
         } else {
             let rows = groups.iter().map(|group| &group.rows[..]);
-            PanelColumns::of(&DesignRows::of(x, y.len(), p, 1), p, rows)
+            PanelColumns::of(&DesignRows::of(x, y.len(), p, threads), p, rows)
         };
-        Self {
+        let mut model = Self {
             x,
             y,
             off,
             groups,
             p,
             columns,
+            weights: groups.iter().map(|group| group.weight).collect(),
+            threads,
+            blocks: Vec::new(),
+            batches: Vec::new(),
+            numbers: 0,
+            cost: [0; 3],
+        };
+        model.plan();
+        model
+    }
+
+    fn member<'b>(&'b self, g: usize, columns: Option<&'b PanelColumns>) -> Member<'b> {
+        let ClogitGroup { rows, d, .. } = &self.groups[g];
+        let own = columns.map(|columns| columns.panel(g));
+        Member {
+            rows,
+            d: *d,
+            cols: own.map(|(cols, _)| cols),
+            x: own.map_or(self.x, |(_, x)| x),
         }
+    }
+
+    /// About how many of the `p` columns of a row of the group `g` are not zero after another row is
+    /// taken off: twice as many as before, because the values that are not zero are in other places.
+    fn filled_columns(&self, g: usize, columns: Option<&PanelColumns>, p: usize) -> usize {
+        let Member { rows, cols, x, .. } = self.member(g, columns);
+        let row = |at: usize| match cols {
+            Some(_) => &x[at * p..][..p],
+            None => &x[rows[at] * p..][..p],
+        };
+        let filled = |at: usize| row(at).iter().filter(|x| **x != 0.0).count();
+        // Some of the rows are enough.
+        let sample = || (0..rows.len()).step_by(rows.len().div_ceil(8));
+        2 * sample().map(filled).sum::<usize>().div_ceil(sample().len())
+    }
+
+    /// Shares out the groups to blocks and batches. No result depends on how.
+    fn plan(&mut self) {
+        /// A task should take longer than the start of the threads, and a block should not hold up
+        /// an interruption.
+        const COSTS: (u64, u64) = (100_000, 8_000_000);
+        let columns = self.columns.as_ref();
+        let own = |g: usize| columns.map_or(self.p, |columns| columns.panel(g).0.len());
+        let shape = |g: usize| BatchShape::default().with(&self.member(g, columns), own(g));
+        // With few columns, it is not worth it to count.
+        let filled = |g: usize| match own(g) {
+            p if p >= 8 && self.groups[g].d == 1 => self.filled_columns(g, columns, p),
+            p => p,
+        };
+        let row_cost = |g: usize| self.groups[g].rows.len() as u64 * (50 + 2 * own(g) as u64);
+        let mut cost = [0; 3];
+        for g in 0..self.groups.len() {
+            cost[0] += row_cost(g);
+            cost[1] += self.member(g, None).steps();
+            cost[2] += shape(g).cost();
+        }
+
+        let target = (cost[0] + cost[2]) / (8 * self.threads.max(1) as u64);
+        let target = target.clamp(COSTS.0, COSTS.1);
+        let (mut blocks, mut batches) = (Vec::new(), Vec::new());
+        let (mut start, mut block_cost, mut numbers) = (0, 0, 0);
+        let mut order: Vec<u32> = Vec::new();
+        let mut most_numbers = 0;
+        for g in 0..self.groups.len() {
+            block_cost += row_cost(g) + shape(g).cost();
+            numbers += part_width(own(g), DpOrder::Hessian);
+            let next = g + 1;
+            let last = next == self.groups.len();
+            // Whether the next group finds a place in a batch that is not full
+            let beside = !last
+                && !(next - start).is_multiple_of(LANES)
+                && self.member(g, None).joins(&self.member(next, None));
+            if !last && (beside || block_cost < target && numbers < BLOCK_NUMBERS) {
+                continue;
+            }
+            let first_batch = batches.len();
+            order.clear();
+            order.extend(start as u32..next as u32);
+            let key = |g: u32| {
+                let group = &self.groups[g as usize];
+                (own(g as usize), group.d, group.rows.len())
+            };
+            if !order.iter().all(|&g| key(g) == key(start as u32)) {
+                order.sort_by_key(|&g| key(g));
+            }
+            let mut left = &order[..];
+            while let Some((&first, _)) = left.split_first() {
+                // As many groups as save the most time
+                let (mut len, mut most_saved) = (1, 0);
+                let mut together = shape(first as usize);
+                let alone_with = |shape: BatchShape, g: usize| {
+                    let filled = filled(g);
+                    BatchShape { filled, ..shape }.alone()
+                };
+                let mut alone = alone_with(together, first as usize);
+                for (at, &other) in left.iter().enumerate().take(LANES).skip(1) {
+                    let other = other as usize;
+                    let member = self.member(other, None);
+                    if !self.member(first as usize, None).joins(&member) {
+                        break;
+                    }
+                    together = together.with(&member, own(other));
+                    alone += alone_with(shape(other), other);
+                    let saved = alone.saturating_sub(together.side_by_side());
+                    if saved > most_saved && together.fits() {
+                        (len, most_saved) = (at + 1, saved);
+                    }
+                }
+                batches.push(ClogitBatch {
+                    groups: std::array::from_fn(|l| left[l.min(len - 1)]),
+                    len,
+                    apart: AtomicU8::new(0),
+                });
+                left = &left[len..];
+            }
+            blocks.push(ClogitBlock {
+                groups: start..next,
+                batches: first_batch..batches.len(),
+            });
+            most_numbers = most_numbers.max(numbers);
+            (start, block_cost, numbers) = (next, 0, 0);
+        }
+        (self.blocks, self.batches, self.cost) = (blocks, batches, cost);
+        self.numbers = most_numbers;
+    }
+
+    /// Calls `add` with the parts of all groups at `b`, in the order of the groups, until it returns
+    /// `false`. It also gets the number of threads that are worth it.
+    fn for_each_parts(
+        &self,
+        b: &[f64],
+        order: DpOrder,
+        mut add: impl FnMut(&[ClogitParts], Option<&PanelColumns>, usize) -> bool,
+    ) {
+        /// The least cost of all groups for several threads, and of a task.
+        const WORTH: (u64, u64) = (1_000_000, 100_000);
+        let columns = self.columns.as_ref().filter(|_| small(b));
+        let cost = self.cost[0]
+            + match order {
+                DpOrder::Value => self.cost[1],
+                DpOrder::Gradient => self.cost[1] * (1 + self.p as u64),
+                DpOrder::Hessian => self.cost[2],
+            };
+        let threads = if cost < WORTH.0 { 1 } else { self.threads };
+        // The threads fill so many parts before the next ones wait for the sums: all of them, unless
+        // that takes more memory than four large blocks per thread.
+        let (per_task, at_once) = if threads == 1 {
+            (1, 1)
+        } else {
+            // Not more than there are blocks
+            let per_task = (self.blocks.len() as u64 * WORTH.1).div_ceil(cost).max(1) as usize;
+            let fit = 4 * threads * BLOCK_NUMBERS / (per_task * self.numbers).max(1);
+            (per_task, fit.max(4 * threads))
+        };
+        let all = Evaluation {
+            y: self.y,
+            off: self.off,
+            b,
+            order,
+        };
+        let tasks = self.blocks.len().div_ceil(per_task).min(at_once);
+        let mut parts: Vec<ClogitParts> = (0..tasks).map(|_| ClogitParts::default()).collect();
+        for window in self.blocks.chunks(per_task * at_once) {
+            let tasks: Vec<_> = window.chunks(per_task).zip(&mut parts).collect();
+            let used = tasks.len();
+            for_each_task(threads, tasks, |(blocks, parts)| {
+                self.fill_parts(&all, blocks, columns, parts);
+            });
+            if !add(&parts[..used], columns, threads) {
+                return;
+            }
+        }
+    }
+
+    fn fill_parts(
+        &self,
+        all: &Evaluation<'_>,
+        blocks: &[ClogitBlock],
+        columns: Option<&PanelColumns>,
+        parts: &mut ClogitParts,
+    ) {
+        /// So many times, a batch that does not work side by side is not tried again.
+        const PAUSE: u8 = 8;
+        let (first, last) = (&blocks[0], &blocks[blocks.len() - 1]);
+        parts.groups = first.groups.start..last.groups.end;
+        parts.at.clear();
+        let mut end = 0;
+        parts.at.extend(parts.groups.clone().map(|g| {
+            let p = columns.map_or(self.p, |columns| columns.panel(g).0.len());
+            let start = end;
+            end += part_width(p, all.order);
+            start
+        }));
+        parts.values.resize(end, 0.0);
+        for batch in &self.batches[first.batches.start..last.batches.end] {
+            let ClogitBatch { groups, len, apart } = batch;
+            let mut members = [self.member(groups[0] as usize, columns); LANES];
+            let mut at = [0; LANES];
+            for ((member, at), &g) in members.iter_mut().zip(&mut at).zip(&groups[..*len]) {
+                *member = self.member(g as usize, columns);
+                *at = parts.at[g as usize - parts.groups.start];
+            }
+            let (work, values) = (&mut parts.work, &mut parts.values);
+            let (members, at) = (&members[..*len], &at[..*len]);
+            let pause = apart.load(Relaxed);
+            if pause > 0 {
+                for (member, at) in members.chunks(1).zip(at.chunks(1)) {
+                    all.write_parts(member, work, values, at);
+                }
+                apart.store(pause - 1, Relaxed);
+            } else if 2 * all.write_parts(members, work, values, at) > *len {
+                apart.store(PAUSE, Relaxed);
+            }
+        }
+    }
+
+    /// Adds the weighted parts, with all derivatives, to `sums`, up to the first group without a
+    /// likelihood. Returns whether there is none.
+    fn add_parts(
+        &self,
+        parts: &[ClogitParts],
+        columns: Option<&PanelColumns>,
+        threads: usize,
+        sums: &mut [f64],
+    ) -> bool {
+        let counts: Vec<usize> = parts.iter().map(ClogitParts::feasible).collect();
+        let whole = |(parts, count): (&ClogitParts, &usize)| *count == parts.at.len();
+        let feasible = parts.iter().zip(&counts).all(whole);
+        let used = parts.iter().zip(&counts).position(|at| !whole(at));
+        let used = used.map_or(parts.len(), |last| last + 1);
+        let parts = || parts[..used].iter().zip(&counts);
+        let Some(columns) = columns else {
+            // All groups for some of the sums, before the next of these
+            let width = sums.len();
+            let numbers = width * counts[..used].iter().sum::<usize>();
+            let threads = if numbers < 1_000_000 { 1 } else { threads };
+            let per_task = width.div_ceil(threads).next_multiple_of(8);
+            let tasks = sums.chunks_mut(per_task).enumerate().collect();
+            for_each_task(threads, tasks, |(task, sums): (usize, &mut [f64])| {
+                for (parts, &count) in parts() {
+                    let weights = &self.weights[parts.groups.start..][..count];
+                    add_weighted_rows(sums, (&parts.values, width), task * per_task, weights);
+                }
+            });
+            return feasible;
+        };
+        let (own, triangle) = sums.split_at_mut(1 + self.p);
+        for (parts, &count) in parts() {
+            for (g, &at) in parts.groups.clone().zip(&parts.at[..count]) {
+                let (w, cols) = (self.weights[g], columns.panel(g).0);
+                own[0] += w * parts.values[at];
+                let (score, mut cov) = parts.values[at + 1..].split_at(cols.len());
+                for (&c, score) in cols.iter().zip(score) {
+                    own[1 + c as usize] += w * score;
+                }
+                for (k, &a) in cols.iter().enumerate() {
+                    // Row `a` starts with its diagonal.
+                    let a = a as usize;
+                    let row = &mut triangle[a * (2 * self.p - a + 1) / 2..][..self.p - a];
+                    let (values, rest) = cov.split_at(cols.len() - k);
+                    for (&c, cov) in cols[k..].iter().zip(values) {
+                        row[c as usize - a] += w * cov;
+                    }
+                    cov = rest;
+                }
+            }
+        }
+        feasible
     }
 
     /// [`Choices::sums`] of the `rows` of a group with `d` choices.
@@ -5270,42 +5873,26 @@ impl<'a> ClogitMl<'a> {
         }
     }
 
-    /// The parts of all groups at `b`, one after the other.
-    fn parts(&self, b: &[f64], order: DpOrder) -> impl Iterator<Item = GroupParts<'_>> {
-        let columns = self.columns.as_ref().filter(|_| small(b));
-        self.groups.iter().enumerate().map(move |(g, group)| {
-            let choices = self.choices(&group.rows, group.d);
-            let compact = columns.map(|columns| columns.panel(g));
-            let (chosen, (ln_b, score, cov)) = match compact {
-                Some((cols, x)) => {
-                    let b: Vec<f64> = cols.iter().map(|&c| b[c as usize]).collect();
-                    choices.sums_of_panel(x, &b, order)
-                }
-                None => choices.sums(self.x, b, order),
-            };
-            let part = if ln_b.is_finite() {
-                chosen - ln_b
-            } else {
-                f64::NEG_INFINITY
-            };
-            (part, score, cov, compact.map(|(cols, _)| cols))
-        })
-    }
-
     /// Per-group score vectors `s_g = sum_{i in g} y_i x_i - mu_g` (`G x p`).
     pub(crate) fn group_scores(&self, b: &[f64]) -> Vec<f64> {
         let mut scores = Vec::with_capacity(self.groups.len() * self.p);
-        for (_, score, _, cols) in self.parts(b, DpOrder::Gradient) {
-            let Some(cols) = cols else {
-                scores.extend(score);
-                continue;
-            };
-            let start = scores.len();
-            scores.resize(start + self.p, 0.0);
-            for (&c, score) in cols.iter().zip(score) {
-                scores[start + c as usize] = score;
+        self.for_each_parts(b, DpOrder::Gradient, |parts, columns, _| {
+            for parts in parts {
+                for (g, at) in parts.groups.clone().zip(&parts.at) {
+                    let score = &parts.values[at + 1..];
+                    let Some(columns) = columns else {
+                        scores.extend_from_slice(&score[..self.p]);
+                        continue;
+                    };
+                    let start = scores.len();
+                    scores.resize(start + self.p, 0.0);
+                    for (&c, score) in columns.panel(g).0.iter().zip(score) {
+                        scores[start + c as usize] = *score;
+                    }
+                }
             }
-        }
+            true
+        });
         scores
     }
 
@@ -5355,50 +5942,42 @@ impl MlProblem for ClogitMl<'_> {
 
     fn loglik(&self, b: &[f64]) -> f64 {
         let mut ll = 0.0;
-        for (group, (part, ..)) in self.groups.iter().zip(self.parts(b, DpOrder::Value)) {
-            if part == f64::NEG_INFINITY {
-                return part;
+        self.for_each_parts(b, DpOrder::Value, |parts, _, _| {
+            for parts in parts {
+                for (w, part) in self.weights[parts.groups.clone()].iter().zip(&parts.values) {
+                    if *part == f64::NEG_INFINITY {
+                        ll = *part;
+                        return false;
+                    }
+                    ll += w * part;
+                }
             }
-            ll += group.weight * part;
-        }
+            true
+        });
         ll
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
         let p = self.p;
-        let mut ll = 0.0;
-        let mut grad = vec![0.0; p];
-        let mut neg_h = vec![0.0; p * p];
-        let parts = self.parts(b, DpOrder::Hessian);
-        for (group, (part, score, cov, cols)) in self.groups.iter().zip(parts) {
-            if part == f64::NEG_INFINITY {
-                return MlDerivs {
-                    ll: part,
-                    grad,
-                    neg_h,
-                };
-            }
-            let wg = group.weight;
-            ll += wg * part;
-            let Some(cols) = cols else {
-                let add = |(cell, v): (&mut f64, &f64)| *cell += wg * v;
-                grad.iter_mut().zip(&score).for_each(add);
-                neg_h.iter_mut().zip(&cov).for_each(add);
-                continue;
-            };
-            for (&a, (score, cov)) in cols
-                .iter()
-                .zip(score.iter().zip(cov.chunks(cols.len().max(1))))
-            {
-                grad[a as usize] += wg * score;
-                let row = &mut neg_h[a as usize * p..][..p];
-                for (&c, cov) in cols.iter().zip(cov) {
-                    row[c as usize] += wg * cov;
-                }
-            }
+        // The log likelihood, the gradient, and the upper triangle of the information by rows
+        let mut sums = vec![0.0; part_width(p, DpOrder::Hessian)];
+        let mut feasible = true;
+        self.for_each_parts(b, DpOrder::Hessian, |parts, columns, threads| {
+            feasible = self.add_parts(parts, columns, threads, &mut sums);
+            feasible
+        });
+        let grad = sums[1..=p].to_vec();
+        let mut neg_h = unpack_upper(&sums[1 + p..], p);
+        if !feasible {
+            let ll = f64::NEG_INFINITY;
+            return MlDerivs { ll, grad, neg_h };
         }
-        symmetrize(&mut neg_h, self.p);
-        MlDerivs { ll, grad, neg_h }
+        symmetrize(&mut neg_h, p);
+        MlDerivs {
+            ll: sums[0],
+            grad,
+            neg_h,
+        }
     }
 }
 
@@ -5487,17 +6066,13 @@ pub(crate) fn run_clogit_engine(
         return Err(SessionError::runtime(102, "too few variables specified"));
     }
 
+    let threads = session.processors();
     let n_orig_kept = data.sample.n_kept();
     let y_bool: Vec<bool> = data.y.iter().map(|&v| v != 0.0).collect();
 
     // Partition kept rows by group_var
     let g_col = session.dataset().variable(group_var).unwrap().data();
-    let mut g_map: BTreeMap<FeKeyAtom, Vec<usize>> = BTreeMap::new();
-    for (ki, &orig_row) in data.sample.kept_rows().iter().enumerate() {
-        let cell = g_col.get(orig_row).unwrap();
-        let key = FeKeyAtom::from_stata_value(&cell).unwrap_or(FeKeyAtom::Str(String::new()));
-        g_map.entry(key).or_default().push(ki);
-    }
+    let groups = places_by_key(g_col, data.sample.kept_rows());
 
     // Drop groups with all-0 or all-1 outcomes (or size 1)
     let mut dropped_rows = Vec::new();
@@ -5506,7 +6081,7 @@ pub(crate) fn run_clogit_engine(
     let mut kept_groups_raw: Vec<(Vec<usize>, usize, f64)> = Vec::new();
     let is_fw = w_kind == Some(WeightKind::Frequency);
 
-    for (_key, rows) in g_map {
+    for (_key, rows) in groups {
         // Validate weights are constant within every group (Stata r(407)).
         if w_kind.is_some() {
             let w0 = data.w[rows[0]];
@@ -5556,48 +6131,63 @@ pub(crate) fn run_clogit_engine(
 
     // Demean covariates within groups before screening collinearity so time-invariant regressors
     // (collinear with group fixed effects) are dropped cleanly just like Stata!
-    let mut demeaned_exp = data.expanded.clone();
-    let k_cols = demeaned_exp.spec.n_cols();
-    let mut full_cols_solver = vec![vec![0.0; n]; k_cols];
-    for (c, dst_col) in full_cols_solver.iter_mut().enumerate() {
-        let src_col = &data.expanded.full_columns[c];
-        for (si, &ki) in kept_sample_rows.iter().enumerate() {
-            dst_col[si] = src_col[ki];
-        }
-    }
-    let mut dm_cols = full_cols_solver.clone();
-    for c in 0..k_cols {
-        if demeaned_exp.spec.columns[c].is_omitted {
-            continue;
-        }
-        let max_abs = full_cols_solver[c]
-            .iter()
-            .map(|v| v.abs())
-            .fold(0.0_f64, f64::max)
-            .max(1.0);
-        let tol = 1e-12 * max_abs;
-        let mut max_dev = 0.0_f64;
-        for grp in &groups {
-            let inv_ng = 1.0 / (grp.rows.len() as f64);
-            let mean: f64 = grp.rows.iter().map(|&r| dm_cols[c][r]).sum::<f64>() * inv_ng;
-            for &r in &grp.rows {
-                let d = dm_cols[c][r] - mean;
-                dm_cols[c][r] = d;
-                if d.abs() > max_dev {
-                    max_dev = d.abs();
+    let mut spec = data.expanded.spec.clone();
+    let k_cols = spec.n_cols();
+    // Of each column the values, the deviations, and whether these are no more than rounding errors
+    let mut prepared = vec![(Vec::new(), Vec::new(), false); k_cols];
+    let column_threads = likelihood_threads(n, session);
+    let tasks = prepared.iter_mut().enumerate().collect();
+    for_each_task(
+        column_threads,
+        tasks,
+        |(c, (values, deviations, constant))| {
+            let source = &data.expanded.full_columns[c];
+            *values = kept_sample_rows.iter().map(|&ki| source[ki]).collect();
+            deviations.clone_from(values);
+            if spec.columns[c].is_omitted {
+                return;
+            }
+            let max_abs = values
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0_f64, f64::max)
+                .max(1.0);
+            let tol = 1e-12 * max_abs;
+            let mut max_dev = 0.0_f64;
+            for grp in &groups {
+                let inv_ng = 1.0 / (grp.rows.len() as f64);
+                let mean: f64 = grp.rows.iter().map(|&r| deviations[r]).sum::<f64>() * inv_ng;
+                for &r in &grp.rows {
+                    let d = deviations[r] - mean;
+                    deviations[r] = d;
+                    if d.abs() > max_dev {
+                        max_dev = d.abs();
+                    }
                 }
             }
-        }
-        if max_dev <= tol {
-            dm_cols[c].fill(0.0);
-            demeaned_exp.spec.mark_collinear_omitted(c);
+            if max_dev <= tol {
+                deviations.fill(0.0);
+                *constant = true;
+            }
+        },
+    );
+    let (mut full_cols_solver, mut dm_cols) = (Vec::new(), Vec::new());
+    for (c, (values, deviations, constant)) in prepared.into_iter().enumerate() {
+        full_cols_solver.push(values);
+        dm_cols.push(deviations);
+        if constant {
+            spec.mark_collinear_omitted(c);
         }
     }
-    demeaned_exp.n_rows = n;
-    demeaned_exp.full_columns = dm_cols;
+    let mut demeaned_exp = ExpandedDesignMatrix {
+        spec,
+        n_rows: n,
+        full_columns: dm_cols,
+    };
     let solver_w: Vec<f64> = kept_sample_rows.iter().map(|&ki| data.w[ki]).collect();
     let solver_idx: Vec<usize> = (0..n).collect();
-    let kept_cols = screen_collinear(&mut demeaned_exp, &solver_idx, &solver_w, false);
+    let kept_cols =
+        screen_collinear_with_threads(&mut demeaned_exp, &solver_idx, &solver_w, false, threads);
 
     // Sync omitted flags back onto data.expanded.spec
     for c in 0..k_cols {
@@ -5607,13 +6197,16 @@ pub(crate) fn run_clogit_engine(
     }
 
     let px = kept_cols.len();
-    let mut x_solver = Vec::with_capacity(n * px);
-    #[allow(clippy::needless_range_loop)]
-    for si in 0..n {
-        for &c in &kept_cols {
-            x_solver.push(full_cols_solver[c][si]);
+    drop(demeaned_exp);
+    let mut x_solver = vec![0.0; n * px];
+    let tasks = x_solver.chunks_mut((POOLED_TASK * px).max(1)).enumerate();
+    for_each_task(column_threads, tasks.collect(), |(at, x)| {
+        for (k, &c) in kept_cols.iter().enumerate() {
+            let values = &full_cols_solver[c][at * POOLED_TASK..];
+            let cells = x[k..].iter_mut().step_by(px);
+            cells.zip(values).for_each(|(x, v)| *x = *v);
         }
-    }
+    });
     let y_solver: Vec<bool> = kept_sample_rows.iter().map(|&ki| y_bool[ki]).collect();
     let off_all = match offset {
         Some(v) => kept_values(session, v, &data.sample)?,
@@ -5652,7 +6245,7 @@ pub(crate) fn run_clogit_engine(
         };
 
     session.clear_estimation();
-    let prob = ClogitMl::new(&x_solver, &y_solver, &off_solver, &groups, px);
+    let prob = ClogitMl::new(&x_solver, &y_solver, &off_solver, &groups, px, threads);
     let ll_0 = prob.loglik(&vec![0.0; px]);
     // Like Stata, start at the coefficients of a logistic regression that ignores the groups. From
     // zero, one step along heavy-tailed regressors can pass the maximum by so much that most
@@ -5677,6 +6270,7 @@ pub(crate) fn run_clogit_engine(
         &y_solver,
         &solver_w,
         &off_solver,
+        threads,
         &cancel,
     )?;
     let rounds_flat = prob.groups.iter().any(|group| group.d > 1);
@@ -5688,7 +6282,7 @@ pub(crate) fn run_clogit_engine(
     let n_eff = effective_n(&solver_w, &solver_idx, w_kind);
     let g_cnt = groups.len();
     let group_w: Vec<f64> = groups.iter().map(|g| g.weight).collect();
-    let group_scores = prob.group_scores(&fit.b);
+    let group_scores = || prob.group_scores(&fit.b);
 
     let (bread, rank_h) = sym_invsym_pivoted(&fit.derivs.neg_h, px);
     let legacy_v10 = session.version_num() < 11.0;
@@ -5708,7 +6302,7 @@ pub(crate) fn run_clogit_engine(
             if g_cnt <= 1 {
                 (vec![0.0; px * px], 0)
             } else {
-                opg_variance_pivoted_multi(px, &group_scores, &group_w, None)
+                opg_variance_pivoted_multi(px, &group_scores(), &group_w, None)
             }
         }
         VceSpec::Robust => {
@@ -5727,7 +6321,7 @@ pub(crate) fn run_clogit_engine(
             let v = if g_cnt <= 1 {
                 vec![0.0; px * px]
             } else {
-                sandwich(&bread, px, &group_scores, &group_w, w_kind, None, g_eff)
+                sandwich(&bread, px, &group_scores(), &group_w, w_kind, None, g_eff)
             };
             let (_, rk) = sym_invsym_pivoted(&v, px);
             (v, rk)
@@ -5742,7 +6336,7 @@ pub(crate) fn run_clogit_engine(
                 sandwich(
                     &bread,
                     px,
-                    &group_scores,
+                    &group_scores(),
                     &group_w,
                     w_kind,
                     Some((&c_ids, n_cl)),
@@ -7900,6 +8494,7 @@ mod aie279_biprobit_clogit_tests {
                     p1,
                     p2,
                     nonzero: None,
+                    threads: 1,
                 };
                 let what = format!("p1={p1} p2={p2} athrho={athrho}");
                 let mut b: Vec<f64> = (0..p1 + p2).map(|j| wave(j + 1, 1.1) * 0.6).collect();
@@ -7965,6 +8560,7 @@ mod aie279_biprobit_clogit_tests {
                     p1,
                     p2,
                     nonzero,
+                    threads: 1,
                 };
                 let MlDerivs { ll, grad, neg_h } = prob.derivs(&b);
                 assert!(ll.is_finite());
@@ -7990,6 +8586,7 @@ mod aie279_biprobit_clogit_tests {
                 p1: 1,
                 p2: 1,
                 nonzero: None,
+                threads: 1,
             };
             let derivs = prob.derivs(&[0.0, 0.3, athrho]);
             assert_eq!(derivs.ll, f64::NEG_INFINITY);
@@ -8068,7 +8665,7 @@ mod aie279_biprobit_clogit_tests {
             let off: Vec<f64> = (0..n).map(|i| wave(i, 0.4) * 0.2).collect();
             let rows: Vec<usize> = (0..n).filter(|i| ![0, 2, ng].contains(i)).collect();
             let y: Vec<bool> = (0..n).map(|i| rows[..d].contains(&i)).collect();
-            let prob = ClogitMl::new(&x, &y, &off, &[], p);
+            let prob = ClogitMl::new(&x, &y, &off, &[], p, 1);
             for scale in [0.0, 0.6, -1.5] {
                 let b: Vec<f64> = (0..p).map(|j| wave(j + 1, 1.1) * scale).collect();
                 let what = format!("ng={ng} d={d} p={p} scale={scale}");
@@ -8128,7 +8725,7 @@ mod aie279_biprobit_clogit_tests {
             // The rows by their first regressor
             let chosen = &[0, 2, 1, 4, 3, 5][..d];
             let y: Vec<bool> = (0..6).map(|i| chosen.contains(&i)).collect();
-            let prob = ClogitMl::new(&x, &y, &[0.0; 6], &[], 2);
+            let prob = ClogitMl::new(&x, &y, &[0.0; 6], &[], 2, 1);
             let b = [steep, 0.3];
             let (_, score, cov) = prob.group_dp(&[0, 1, 2, 3, 4, 5], d, &b, DpOrder::Hessian);
 
@@ -8203,6 +8800,7 @@ mod aie279_biprobit_clogit_tests {
             &[0.0; 4],
             &groups,
             1,
+            1,
         );
         let ll = prob.loglik(&[4.0]);
         assert_same_bits(&[ll], &[prob.loglik(&[-4.0])], "mirror");
@@ -8219,7 +8817,7 @@ mod aie279_biprobit_clogit_tests {
     fn one_choice_between_equal_indices() {
         let x = [-1.0, 2.0, 10.0];
         for zeros in [[-0.0, 0.0, 0.0], [0.0, -0.0, 0.0], [0.0; 3]] {
-            let prob = ClogitMl::new(&x, &[false, true, false], &zeros, &[], 1);
+            let prob = ClogitMl::new(&x, &[false, true, false], &zeros, &[], 1, 1);
             let (ln_b, score, cov) = prob.group_dp(&[0, 1, 2], 1, &[0.0], DpOrder::Hessian);
             // Three rows with the same probability: mean 11 / 3, variance 35 - (11 / 3)^2
             for (new, expected) in [
@@ -8260,11 +8858,11 @@ mod aie279_biprobit_clogit_tests {
         let zero = vec![0.0; n];
         let waves: Vec<f64> = (0..n).map(|i| wave(i, 0.4)).collect();
         for off in [&zero, &waves] {
-            let few = ClogitMl::new(&x, &y, off, &groups, p);
+            let few = ClogitMl::new(&x, &y, off, &groups, p, 1);
             assert!(few.columns.is_some());
             let all = ClogitMl {
                 columns: None,
-                ..ClogitMl::new(&x, &y, off, &groups, p)
+                ..ClogitMl::new(&x, &y, off, &groups, p, 1)
             };
             for scale in [0.0, -0.0, 0.8, -30.0, 1e70] {
                 let b: Vec<f64> = (0..p).map(|j| wave(j + 1, 1.1) * scale).collect();
@@ -8283,10 +8881,138 @@ mod aie279_biprobit_clogit_tests {
         }
         // Another zero can turn such an index into 0.0, which comes before -0.0.
         assert!(
-            ClogitMl::new(&x, &y, &[-0.0; 260], &groups, p)
+            ClogitMl::new(&x, &y, &[-0.0; 260], &groups, p, 1)
                 .columns
                 .is_none()
         );
+    }
+
+    /// The sums over groups as they were before several groups ran side by side.
+    fn one_group_after_the_other(prob: &ClogitMl<'_>, b: &[f64]) -> (MlDerivs, Vec<f64>) {
+        let p = prob.p;
+        let (mut ll, mut grad, mut neg_h) = (0.0, vec![0.0; p], vec![0.0; p * p]);
+        let mut scores = Vec::new();
+        for group in prob.groups {
+            let choices = prob.choices(&group.rows, group.d);
+            let (chosen, (ln_b, score, cov)) = choices.sums(prob.x, b, DpOrder::Hessian);
+            if !ln_b.is_finite() {
+                ll = f64::NEG_INFINITY;
+                break;
+            }
+            ll += group.weight * (chosen - ln_b);
+            let add = |(cell, v): (&mut f64, &f64)| *cell += group.weight * v;
+            grad.iter_mut().zip(&score).for_each(add);
+            neg_h.iter_mut().zip(&cov).for_each(add);
+            scores.extend(score);
+        }
+        if ll.is_finite() {
+            symmetrize(&mut neg_h, p);
+        }
+        (MlDerivs { ll, grad, neg_h }, scores)
+    }
+
+    /// Whatever the blocks, the batches and the threads, all sums are those over one group after
+    /// the other: few and many groups, equal and different ones, and one without a likelihood.
+    #[test]
+    fn clogit_sums_do_not_depend_on_blocks_or_threads() {
+        /// The number of rows and of choices of a group
+        type Sizes = fn(usize) -> (usize, usize);
+        let sizes: [(&str, usize, Sizes); 6] = [
+            ("one of three", 9_000, |_| (3, 1)),
+            ("few", 5, |g| (4 + g, 2)),
+            ("half of ten", 2_000, |g| (10, 1 + g * 7 % 9)),
+            ("unbalanced", 1_500, |g| {
+                (2 + g * 31 % 45, 1 + g * 17 % (1 + g * 31 % 45))
+            }),
+            ("large", 9, |g| (310 + g % 2, 100 + g % 3)),
+            ("none", 0, |_| (2, 1)),
+        ];
+        for (name, count, shape) in sizes {
+            for p in [0, 1, 4, 11] {
+                let shapes: Vec<_> = (0..count).map(shape).collect();
+                let n: usize = shapes.iter().map(|(ng, _)| ng).sum();
+                let x: Vec<f64> = (0..n * p).map(|i| wave(i, 1.7) * 1.4).collect();
+                let off: Vec<f64> = (0..n).map(|i| wave(i, 0.4) * 0.2).collect();
+                let (mut y, mut groups, mut start) = (vec![false; n], Vec::new(), 0);
+                for (g, (ng, d)) in shapes.into_iter().enumerate() {
+                    (0..d).for_each(|i| y[start + (i * 7 + g) % ng] = true);
+                    let rows: Vec<usize> = (start..start + ng).collect();
+                    // Seven may share a factor with the number of rows.
+                    let d = rows.iter().filter(|&&i| y[i]).count();
+                    let weight = [1.0, 0.3, 2.0][g % 3];
+                    groups.push(ClogitGroup { rows, d, weight });
+                    start += ng;
+                }
+                let groups: Vec<_> = groups.into_iter().filter(|g| g.d < g.rows.len()).collect();
+                for scale in [0.5, 300.0] {
+                    let b: Vec<f64> = (0..p).map(|j| wave(j + 1, 1.1) * scale).collect();
+                    for threads in [1, 3, 16] {
+                        let what = format!("{name} p={p} scale={scale} threads={threads}");
+                        let prob = ClogitMl::new(&x, &y, &off, &groups, p, threads);
+                        let covered: usize = prob.batches.iter().map(|batch| batch.len).sum();
+                        assert_eq!(covered, groups.len(), "{what}");
+                        let (old, scores) = one_group_after_the_other(&prob, &b);
+                        let new = prob.derivs(&b);
+                        assert_same_bits(&[old.ll; 2], &[new.ll, prob.loglik(&b)], &what);
+                        assert_same_bits(&old.grad, &new.grad, &what);
+                        assert_same_bits(&old.neg_h, &new.neg_h, &what);
+                        if old.ll.is_finite() {
+                            assert_same_bits(&scores, &prob.group_scores(&b), &what);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The sums of the logistic regression without groups, for all rows and for some of them.
+    #[test]
+    fn pooled_sums_are_those_of_one_row_after_the_other() {
+        let n = 20_000;
+        let y: Vec<bool> = (0..n).map(|i| wave(i, 2.1) > 0.1).collect();
+        let w: Vec<f64> = (0..n).map(|i| [1.0, 0.7, 3.0][i % 3]).collect();
+        let off: Vec<f64> = (0..n).map(|i| wave(i, 0.4) * 0.2).collect();
+        for (p, scale) in [(0, 1.0), (1, 1.0), (3, 9.0), (4, 1.0), (10, 2.0), (12, 0.0)] {
+            // Without a scale, dummies
+            let value = |i: usize, j: usize| match scale {
+                0.0 => f64::from(u8::from(i * 7 % p == j)),
+                _ => wave(i, 1.3 + j as f64) * scale,
+            };
+            let columns: Vec<Vec<f64>> = (0..p)
+                .map(|j| (0..n).map(|i| value(i, j)).collect())
+                .collect();
+            let b: Vec<f64> = (0..=p).map(|j| wave(j + 1, 1.1) * 2.0).collect();
+            for step in [1, 3, 900] {
+                let rows: Vec<usize> = (0..n).step_by(step).collect();
+                for threads in [1, 5] {
+                    let what = format!("p={p} scale={scale} step={step} threads={threads}");
+                    let data = PooledRows {
+                        columns: columns.iter().map(|column| &column[..]).collect(),
+                        rows: &rows,
+                        y: &y,
+                        w: &w,
+                        off: &off,
+                        threads,
+                    };
+                    let (mut etas, mut parts) = (vec![0.0; rows.len()], vec![0.0; rows.len()]);
+                    let new = data.evaluate(&b, &mut etas, &mut parts);
+                    let mut ll = 0.0;
+                    for (&i, new) in rows.iter().zip(&etas) {
+                        let start = off[i] + b[p];
+                        let eta = (0..p).fold(start, |sum, j| sum + columns[j][i] * b[j]);
+                        let eta = eta.clamp(-POOLED_LIMIT, POOLED_LIMIT);
+                        assert_eq!(eta.to_bits(), new.to_bits(), "{what}");
+                        ll += w[i] * (if y[i] { eta } else { 0.0 } - eta.exp().ln_1p());
+                    }
+                    assert_same_bits(&[ll], &[new], &what);
+                    assert!(p == 0 || data.is_dense() == (scale != 0.0), "{what}");
+                    let (score, information) = data.derivatives(&etas, &mut parts);
+                    let (old_score, old_information) = data.plain_derivatives(&etas);
+                    assert_same_bits(&old_score, &score, &what);
+                    assert_same_bits(&old_information, &information, &what);
+                }
+            }
+        }
     }
 
     #[test]
@@ -8315,7 +9041,7 @@ mod aie279_biprobit_clogit_tests {
     fn clogit_likelihood_underflows_like_the_unscaled_recursion() {
         let feasible = |below: f64, d: usize| {
             let off = [0.0, -below, -below, -below, -below];
-            let prob = ClogitMl::new(&[], &[true, true, true, false, false], &off, &[], 0);
+            let prob = ClogitMl::new(&[], &[true, true, true, false, false], &off, &[], 0, 1);
             prob.group_dp(&[0, 1, 2, 3, 4], d, &[], DpOrder::Value)
                 .0
                 .is_finite()
@@ -8356,7 +9082,7 @@ mod aie279_biprobit_clogit_tests {
             let column = |j: usize| (0..y.len()).map(|i| x[i * p + j]).collect::<Vec<f64>>();
             let columns: Vec<Vec<f64>> = (0..p).map(column).collect();
             let columns: Vec<&[f64]> = columns.iter().map(Vec::as_slice).collect();
-            pooled_logit(&columns, fitted, y, w, &vec![0.0; y.len()], &cancel).unwrap()
+            pooled_logit(&columns, fitted, y, w, &vec![0.0; y.len()], 1, &cancel).unwrap()
         };
         let fit = |x: &[f64], y: &[bool], w: &[f64], p: usize| {
             fit_some(x, y, w, p, &(0..p).collect::<Vec<_>>())

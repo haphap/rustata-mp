@@ -23,6 +23,10 @@ pub(super) fn cells(columns: &[&[f64]], n: usize) -> (Vec<usize>, Vec<usize>) {
             let next = places.len();
             *cell = *places.entry((*cell, value.to_bits())).or_insert(next);
         }
+        if places.len() == n {
+            // Every row is a cell of its own, whatever comes.
+            break;
+        }
     }
     let mut first_rows = Vec::new();
     for (row, &cell) in cell_of_row.iter().enumerate() {
@@ -31,6 +35,21 @@ pub(super) fn cells(columns: &[&[f64]], n: usize) -> (Vec<usize>, Vec<usize>) {
         }
     }
     (first_rows, cell_of_row)
+}
+
+/// Whether at least `many` cells are left when the rows of each cell also have to agree in `columns`.
+pub(super) fn has_many_cells(mut cell_of_row: Vec<usize>, columns: &[&[f64]], many: usize) -> bool {
+    columns.iter().any(|column| {
+        let mut places: HashMap<(usize, u64), usize> = HashMap::new();
+        for (cell, value) in cell_of_row.iter_mut().zip(*column) {
+            let next = places.len();
+            *cell = *places.entry((*cell, value.to_bits())).or_insert(next);
+            if places.len() >= many {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 /// A dot product in eight sums, for the processor's wide registers.
@@ -229,6 +248,7 @@ mod tests {
                 is_base_combo: false,
                 components: Vec::new(),
                 values,
+                rounded_off: Vec::new(),
             })
             .collect();
         let y: Vec<f64> = (0..n)

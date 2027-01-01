@@ -3,8 +3,9 @@ name = "private-gemm-x86"
 # Changes to version 0.1.22 on crates.io (upstream commit 71872b9a98e6a64ef3c0c3b46da02cc2b19d2937):
 # - `src/cache.rs`: on Linux, the cache sizes come from one processor if the others cannot change them,
 #   instead of all files of all processors. Same numbers, so the same block sizes and results.
+# - `src/lib.rs`: `gemm` empties the upper halves of the vector registers of its threads at the end.
 # - The examples and the dev-dependencies are left out.
-# Drop this copy when upstream no longer reads every file.
+# Drop this copy when upstream does both.
 version = "0.1.22"
 edition = "2021"
 authors = ["sarah quiñones <sarah@veganb.tw>"]

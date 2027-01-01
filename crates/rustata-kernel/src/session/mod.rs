@@ -7,16 +7,20 @@ pub(crate) mod json_form;
 pub(crate) mod kept_files;
 mod log_file;
 pub mod memory_fs;
+mod scalar_map;
 mod smcl;
 pub mod transcript;
 pub mod types;
 pub(crate) mod watch;
 pub mod workspace;
+pub(crate) mod write_file;
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -38,7 +42,7 @@ use crate::runtime::expr::ByGroupContext;
 use held::{Fixed, Kept};
 
 pub use cancel::{CancelToken, INTERRUPTED_MESSAGE, INTERRUPTED_RC, OutputSink};
-pub use checkpoint::DatasetCheckpoint;
+pub use checkpoint::{DatasetCheckpoint, LargeValues};
 pub use column_summary::{
     ColumnHistogram, ColumnSummary, HISTOGRAM_BINS, MissingTagCount, ValueCount,
 };
@@ -47,6 +51,8 @@ pub use memory_fs::{
     MemoryDirEntry, MemoryFs, VIRTUAL_ADO_ROOT, VIRTUAL_TEMP_ROOT, VIRTUAL_WORKSPACE_ROOT,
     WorkspaceDelta, WorkspaceDeltaMeta, WorkspaceFileMeta,
 };
+pub use scalar_map::ScalarMap;
+pub(crate) use scalar_map::{LaterNumber, LaterWork};
 pub use transcript::{
     CURRENT_TRANSCRIPT_SCHEMA_VERSION, PersistedTranscript, TranscriptEntry, TranscriptOrigin,
     append_transcript_entries, load_transcript, reserve_session_sequence, save_transcript,
@@ -61,6 +67,7 @@ pub use workspace::{
     ConfinedDir, ConfinedFile, ConfinedOpenError, PathAccess, PathDenied, WORKSPACE_DENIED_PREFIX,
     WORKSPACE_DENIED_RC, WorkspaceRootPolicy, WriteMode,
 };
+use write_file::WriteFile;
 
 static NEXT_INCARNATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_PRIVATE_TEMP_DIR: AtomicU64 = AtomicU64::new(1);
@@ -127,6 +134,11 @@ impl Drop for PrivateTempDir {
 /// adds at every `/` itself.
 fn verbatim_with_backslashes(path: &str) -> Option<String> {
     (path.starts_with(r"\\?\") && path.contains('/')).then(|| path.replace('/', "\\"))
+}
+
+/// `r(691)`, with the text of black-box Stata 19.5, for text of `file write` that cannot be written.
+pub(crate) fn write_failed(_: io::Error) -> SessionError {
+    SessionError::runtime(691, "I/O error")
 }
 
 /// The [`SessionError`] for a failed confined open of `path` (`r(601)` missing, `r(602)`
@@ -665,7 +677,17 @@ fn new_incarnation_id(session_id: &str) -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{session_id}-inc-{seq}-{nanos}")
+    incarnation_id(session_id, seq, nanos)
+}
+
+/// With random bits: the counter starts again in every worker of a browser, whose clock may stand
+/// still for 0.1 s, and the names of the parts of a checkpoint begin with this.
+fn incarnation_id(session_id: &str, seq: u64, nanos: u128) -> String {
+    #[cfg(target_arch = "wasm32")]
+    let random = getrandom::u64().unwrap_or_default();
+    #[cfg(not(target_arch = "wasm32"))]
+    let random = RandomState::new().build_hasher().finish();
+    format!("{session_id}-inc-{seq}-{nanos}-{random:016x}")
 }
 
 /// `true` for positive-integer positional local macro names (`"1"`, `"2"`, ...).
@@ -819,8 +841,8 @@ pub enum PreservedCheckpoint {
 /// Serializable snapshot of committed session state (top-level locals, working directory, globals,
 /// scalars, matrices, `r()`/`e()`/`s()`, active estimation, stored estimates, plots, and
 /// revisions) used by single-threaded Browser WASM workers to recover committed state across
-/// live Cancel restarts. The datasets (current, other frames, top-level `preserve`) are only named
-/// here; [`StataSession::export_checkpoint_part`] returns their contents.
+/// live Cancel restarts. The datasets (current, other frames, top-level `preserve`) and large
+/// results are only named here; [`StataSession::export_checkpoint_part`] returns their contents.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionCheckpoint {
     pub working_directory: String,
@@ -871,6 +893,26 @@ pub struct SessionCheckpoint {
     pub plot_counter: u64,
     #[serde(default)]
     pub community_dispatch_policy: CommunityDispatchPolicy,
+    /// What the fields above go without.
+    #[serde(default, skip_serializing_if = "LargeValues::is_empty")]
+    pub large: LargeValues,
+}
+
+impl SessionCheckpoint {
+    /// Names of the parts it refers to, each once: the datasets and large results. A name always
+    /// stands for the same contents.
+    #[must_use]
+    pub fn parts(&self) -> BTreeSet<String> {
+        let preserved = match &self.top_preserved {
+            Some(PreservedCheckpoint::Data(dataset)) => Some(dataset),
+            Some(PreservedCheckpoint::FlagOnly) | None => None,
+        };
+        let datasets = std::iter::once(&self.dataset)
+            .chain(self.other_frames.values())
+            .chain(preserved);
+        let parts = datasets.flat_map(DatasetCheckpoint::parts);
+        parts.chain(self.large.parts()).cloned().collect()
+    }
 }
 
 /// The three kinds of names that `: all` lists.
@@ -945,6 +987,8 @@ pub struct StataSession {
     saved_dta_filedates: Fixed<BTreeMap<PathBuf, String>>,
     /// The columns of `.dta` files that need not be decoded again.
     kept_files: kept_files::KeptFiles,
+    /// The fixed effects of the last `reghdfe`, for the next one.
+    pub(crate) known_design: crate::estimation::reghdfe::known::KnownDesign,
     /// Named Stata 17+ `collect` / `table` rendered grids keyed by case-sensitive collection name.
     collected_tables: Fixed<BTreeMap<String, CollectedTable>>,
     /// Active collection name for `collect style` / `collect export`.
@@ -965,6 +1009,10 @@ pub struct StataSession {
     active_estimation: Option<EstimationResult>,
     /// Whether the command that runs is one that its `vce(bootstrap)` repeats.
     pub(crate) in_vce_bootstrap: bool,
+    /// The running `regress` or `areg` command: its table is shown before `e(cmdline)` is stored.
+    pub(crate) typed_fit: String,
+    /// Whether an estimation command runs for a group of `by`.
+    pub(crate) in_by_group: bool,
     /// Whether a built-in command runs for a group of `by` after the first.
     pub(crate) in_later_by_group: bool,
     stored_estimates: Fixed<BTreeMap<String, StoredEstimateSlot>>,
@@ -1031,9 +1079,8 @@ pub struct StataSession {
     tempfile_counter: u64,
     /// Open `file` handles keyed by handle name.
     file_handles: Fixed<BTreeMap<String, FileHandle>>,
-    /// The descriptor each open WRITE `file` handle writes through (keyed like
-    /// `file_handles`): `file write` never reopens the handle's path.
-    file_descriptors: Kept<BTreeMap<String, Arc<File>>>,
+    /// The file that each `file` handle open for writing writes to (keyed like `file_handles`).
+    written_files: Kept<BTreeMap<String, Arc<WriteFile>>>,
     /// A confined session's private `tempfile` directory (created on first use).
     private_temp_dir: Fixed<Option<Arc<PrivateTempDir>>>,
     /// Set after the most recently evaluated `if` took its true branch: the next `else` is
@@ -1183,7 +1230,7 @@ impl RowRestriction {
 /// Saved active-estimation state (see [`StataSession::estimation_snapshot`]).
 #[derive(Debug, Clone)]
 pub struct EstimationSnapshot {
-    e_returns: ReturnStore,
+    pub(crate) e_returns: ReturnStore,
     active_estimation: Option<EstimationResult>,
     e_sample: Option<Vec<bool>>,
     deferred_esample_rows: Option<Vec<usize>>,
@@ -1242,6 +1289,7 @@ impl StataSession {
             other_frames: BTreeMap::new().into(),
             saved_dta_filedates: BTreeMap::new().into(),
             kept_files: kept_files::KeptFiles::default(),
+            known_design: Default::default(),
             collected_tables: BTreeMap::new().into(),
             current_collection: None.into(),
             local_frames: vec![LocalFrame::default()],
@@ -1258,6 +1306,8 @@ impl StataSession {
             s_returns: ReturnStore::default(),
             active_estimation: None,
             in_vce_bootstrap: false,
+            typed_fit: String::new(),
+            in_by_group: false,
             in_later_by_group: false,
             stored_estimates: BTreeMap::new().into(),
             stored_estimate_order: Vec::new().into(),
@@ -1291,7 +1341,7 @@ impl StataSession {
             temp_counter: 0,
             tempfile_counter: 0,
             file_handles: BTreeMap::new().into(),
-            file_descriptors: BTreeMap::new().into(),
+            written_files: BTreeMap::new().into(),
             private_temp_dir: None.into(),
             else_skip: false,
             pending_r_returns: Vec::new(),
@@ -1390,6 +1440,13 @@ impl StataSession {
         let refused = |error: SessionError| io::Error::other(error.to_string());
         self.refuse_watched().map_err(refused)?;
         crate::outside::may_change()
+    }
+
+    /// [`Self::fs_may_change`] for a run of Mata, whose functions call it as well.
+    pub(crate) fn mata_may_change(&self) -> io::Result<()> {
+        let refused = |error: SessionError| io::Error::other(error.to_string());
+        self.refuse_watched().map_err(refused)?;
+        crate::outside::may_change_later()
     }
 
     /// [`Self::fs_may_change`] for one file that is no folder.
@@ -1725,31 +1782,22 @@ impl StataSession {
     }
 
     fn checkpoint_dataset(&self, dataset: &StataDataset) -> DatasetCheckpoint {
-        DatasetCheckpoint {
-            part: format!("{}/{}", self.incarnation_id, dataset.epochs().data()),
-            dirty: dataset.is_dirty(),
-        }
+        DatasetCheckpoint::new(&self.incarnation_id, dataset)
     }
 
-    /// Names of the dataset parts a checkpoint exported now refers to, each once.
-    #[must_use]
-    pub fn checkpoint_parts(&self) -> BTreeSet<String> {
-        self.checkpoint_datasets()
-            .map(|ds| self.checkpoint_dataset(ds).part)
-            .collect()
-    }
-
-    /// The contents of one of [`Self::checkpoint_parts`].
+    /// The contents of one of the [`SessionCheckpoint::parts`] of a checkpoint exported now.
     pub fn export_checkpoint_part(&self, part: &str) -> Result<Vec<u8>, SessionError> {
-        let dataset = self
-            .checkpoint_datasets()
-            .find(|ds| self.checkpoint_dataset(ds).part == part)
-            .ok_or_else(|| SessionError::runtime(111, format!("no checkpoint part {part}")))?;
-        checkpoint::encode_part(dataset)
+        self.checkpoint_datasets()
+            .find_map(|dataset| checkpoint::export_part(&self.incarnation_id, dataset, part))
+            .or_else(|| LargeValues::export_part(self, part))
+            .unwrap_or_else(|| {
+                let message = format!("no checkpoint part {part}");
+                Err(SessionError::runtime(111, message))
+            })
     }
 
     /// Export a serializable checkpoint of all committed session state. Whoever stores it also
-    /// needs the [`Self::checkpoint_parts`] it does not hold yet, before anything else runs.
+    /// needs the [`SessionCheckpoint::parts`] it does not hold yet, before anything else runs.
     #[must_use]
     pub fn export_checkpoint(&self) -> SessionCheckpoint {
         let top_frame = self.frame_resources.first();
@@ -1777,6 +1825,16 @@ impl StataSession {
         let top_tempfile_counter_base = top_frame.map(|f| f.tempfile_counter_base).unwrap_or(0);
         let top_locals = self.local_frames.first().cloned();
         let top_locals = top_locals.map(LocalFrame::into_macros).unwrap_or_default();
+        let large = LargeValues::of(self);
+        let returns = |returns: &ReturnStore, parts| {
+            returns.with_matrices(checkpoint::small_matrices(&returns.matrices, parts))
+        };
+        let small_plot =
+            |place| (!large.plots.contains_key(&place)).then(|| self.plots[place].clone());
+        let small_slot = |(name, slot): (&String, &StoredEstimateSlot)| {
+            let small = !large.stored_estimates.contains_key(name);
+            small.then(|| (name.clone(), slot.clone()))
+        };
         SessionCheckpoint {
             working_directory: self.working_directory.to_string_lossy().into_owned(),
             dataset: self.checkpoint_dataset(&self.dataset),
@@ -1803,47 +1861,43 @@ impl StataSession {
             varabbrev: self.varabbrev,
             globals: self.globals.clone(),
             scalars: self.scalars.clone(),
-            matrices: self.matrices.clone(),
-            r_returns: self.r_returns.clone(),
-            e_returns: self.e_returns.clone(),
+            matrices: checkpoint::small_matrices(&self.matrices, &large.matrices),
+            r_returns: returns(&self.r_returns, &large.r_matrices),
+            e_returns: returns(&self.e_returns, &large.e_matrices),
             s_returns: self.s_returns.clone(),
-            active_estimation: self.active_estimation.clone(),
-            stored_estimates: (*self.stored_estimates).clone(),
+            active_estimation: match large.active_estimation {
+                Some(_) => None,
+                None => self.active_estimation.clone(),
+            },
+            stored_estimates: self
+                .stored_estimates
+                .iter()
+                .filter_map(small_slot)
+                .collect(),
             stored_estimate_order: (*self.stored_estimate_order).clone(),
             stored_estimate_slots: (*self.stored_estimate_slots).clone(),
-            plots: (*self.plots).clone(),
-            displayed_plot: (*self.displayed_plot).clone(),
+            plots: (0..self.plots.len()).filter_map(small_plot).collect(),
+            displayed_plot: match large.displayed_plot {
+                Some(_) => None,
+                None => (*self.displayed_plot).clone(),
+            },
             current_plot_name: (*self.current_plot_name).clone(),
             plot_counter: *self.plot_counter,
             community_dispatch_policy: *self.community_dispatch_policy,
+            large,
         }
     }
 
     /// Restore a previously exported [`SessionCheckpoint`] into this session. `load_part` returns
-    /// the bytes of a dataset part and is asked once for each. On an error nothing has changed.
+    /// the bytes of a part and is asked once for each. On an error nothing has changed.
     pub fn restore_checkpoint(
         &mut self,
-        checkpoint: SessionCheckpoint,
+        mut checkpoint: SessionCheckpoint,
         mut load_part: impl FnMut(&str) -> Result<Vec<u8>, SessionError>,
     ) -> Result<(), SessionError> {
-        let mut decoded: BTreeMap<String, StataDataset> = BTreeMap::new();
-        let mut load = |saved: DatasetCheckpoint| -> Result<StataDataset, SessionError> {
-            // After `preserve`, the current and the preserved data are one part until a change.
-            let mut dataset = match decoded.get(&saved.part) {
-                Some(dataset) => dataset.clone(),
-                None => {
-                    let dataset = checkpoint::decode_part(&load_part(&saved.part)?)?;
-                    decoded.insert(saved.part, dataset.clone());
-                    dataset
-                }
-            };
-            if saved.dirty {
-                dataset.mark_dirty();
-            } else {
-                dataset.mark_clean();
-            }
-            Ok(dataset)
-        };
+        checkpoint.load_large_values(&mut load_part)?;
+        let mut datasets = checkpoint::Datasets::default();
+        let mut load = |saved| datasets.load(saved, &mut load_part);
         let dataset = load(checkpoint.dataset)?;
         let other_frames = checkpoint
             .other_frames
@@ -1861,6 +1915,7 @@ impl StataSession {
         self.dataset = dataset;
         // The revision goes back below, so the cached one could come up again for other cells.
         self.column_summary_cache = None;
+        self.known_design.forget();
         let epochs = self.dataset.epochs();
         self.revisions.dataset.set(checkpoint.dataset_revision);
         self.revisions
@@ -2019,9 +2074,18 @@ impl StataSession {
         &mut self.dataset
     }
 
+    /// Gives back the room that `append` has kept free in the columns: for a session that waits
+    /// for its user, and for `compress`. This changes no data.
+    pub fn release_spare_room(&mut self) {
+        self.dataset.release_spare_room();
+        let others = self.other_frames.values_mut();
+        others.for_each(StataDataset::release_spare_room);
+    }
+
     /// Replace the dataset (`use`, `clear`, `merge`, `append`, `collapse`, `reshape`, ...).
     /// Always a structural change.
     pub fn set_dataset(&mut self, dataset: StataDataset) {
+        self.known_design.forget();
         self.replace_dataset(dataset);
     }
 
@@ -2190,6 +2254,7 @@ impl StataSession {
                 format!("frame {name} not found"),
             ));
         }
+        self.known_design.forget();
         Ok(())
     }
 
@@ -2372,6 +2437,8 @@ impl StataSession {
         }
         if access == PathAccess::Write {
             self.kept_files.forget(path);
+            // A command that adds to a file may read it first.
+            write_file::write_waiting(Some(path));
         }
         if let Some(fs) = &self.memory_fs {
             return fs
@@ -2980,6 +3047,7 @@ impl StataSession {
         self.user_version = version.into();
         let version = self.user_version_num();
         self.rng.get_mut().set_user_version(version);
+        crate::estimation::factor::set_thread_user_version(version);
     }
 
     /// The value of `_caller()`.
@@ -3233,6 +3301,7 @@ impl StataSession {
                         self.current_frame = "default".to_string();
                         self.dataset = StataDataset::new();
                         self.column_summary_cache = None;
+                        self.known_design.forget();
                         self.revisions.observed.set(self.dataset.epochs());
                         self.revisions.bump_structural();
                     }
@@ -3240,6 +3309,7 @@ impl StataSession {
             }
             if self.other_frames.contains_key(*name) {
                 self.other_frames.remove(*name);
+                self.known_design.forget();
             }
         }
         let temp_stored: Vec<String> = self
@@ -3268,8 +3338,8 @@ impl StataSession {
         forget_temporary(&mut self.matrices, of_matrices, &allocated);
         for name in &resources.tempnames {
             if self.file_handles.contains_key(name) {
-                self.file_handles.remove(name);
-                self.file_descriptors.remove(name);
+                // Black-box Stata 19.5: the program does not fail if the rest cannot be written.
+                let _ = self.close_file_handle(name);
             }
         }
         for path in resources.tempfiles.iter() {
@@ -3395,6 +3465,7 @@ impl StataSession {
             return Err(SessionError::runtime(621, "already preserved"));
         }
         let snapshot = Box::new(self.dataset().clone());
+        snapshot.share_searches_of(&self.dataset);
         let frame = self.current_frame_resources();
         frame.preserved_tempvars = frame
             .tempvars
@@ -3459,6 +3530,7 @@ impl StataSession {
     /// `A; preserve; B; ereturn clear; restore`), Stata 19.5 reports `e(sample)` as all `0`: the
     /// snapshot's marker is dropped rather than resurrected next to empty `e()`.
     fn restore_preserved_snapshot(&mut self, snapshot: StataDataset) {
+        snapshot.share_searches_of(&self.dataset);
         self.replace_dataset(snapshot);
         if !self.has_estimation_results() {
             if self.dataset.active_sample().is_some() {
@@ -3615,23 +3687,35 @@ impl StataSession {
         self.file_handles.get_mut(name)
     }
 
-    /// The descriptor an open write `file` handle writes through.
-    #[must_use]
-    pub fn file_handle_descriptor(&self, name: &str) -> Option<Arc<File>> {
-        self.file_descriptors.get(name).cloned()
+    /// The file that a handle open for writing writes to.
+    pub(crate) fn written_file(&self, name: &str) -> Option<&Arc<WriteFile>> {
+        self.written_files.get(name)
     }
 
-    /// Register an open `file` handle together with the descriptor it reads or writes through
-    /// (`r(110)` if the handle name is already open).
-    pub fn open_file_handle_with_descriptor(
+    /// Register a `file` handle open for writing together with its file (`r(110)` if the handle
+    /// name is already open).
+    pub(crate) fn open_written_file(
         &mut self,
         name: impl Into<String>,
-        handle: FileHandle,
-        file: File,
+        path: PathBuf,
+        place: write_file::Place,
     ) -> Result<(), SessionError> {
         let name = name.into();
+        let handle = FileHandle {
+            path: path.clone(),
+            mode: FileHandleMode::Write,
+            contents: Vec::new(),
+            position: 0,
+        };
         self.open_file_handle(name.clone(), handle)?;
-        self.file_descriptors.insert(name, Arc::new(file));
+        let file = Arc::new(WriteFile::new(path, place));
+        for other in self.written_files.values() {
+            file.share_with(other);
+        }
+        for log in self.log_files.iter() {
+            file.share_with_log(&log.path);
+        }
+        self.written_files.insert(name, file);
         Ok(())
     }
 
@@ -3652,19 +3736,39 @@ impl StataSession {
         Ok(())
     }
 
-    /// Close one `file` handle (`r(111)` if it is not open).
+    /// Close one `file` handle: `r(111)` if it is not open, `r(691)` if the rest of its text cannot
+    /// be written. It is closed then, too.
     pub fn close_file_handle(&mut self, name: &str) -> Result<(), SessionError> {
-        self.file_descriptors.remove(name);
-        self.file_handles
-            .remove(name)
-            .map(|_| ())
-            .ok_or_else(|| SessionError::runtime(111, format!("file handle {name} not found")))
+        if self.file_handles.remove(name).is_none() {
+            return Err(SessionError::runtime(
+                111,
+                format!("file handle {name} not found"),
+            ));
+        }
+        let written = self.written_files.remove(name);
+        written.map_or(Ok(()), |file| file.finish().map_err(write_failed))
     }
 
-    /// `file close _all`.
+    /// `file close _all`. Black-box Stata 19.5: it does not fail if a rest cannot be written.
     pub fn close_all_file_handles(&mut self) {
-        self.file_descriptors.clear();
+        let _ = self.end_run_files();
+        self.written_files.clear();
         self.file_handles.clear();
+    }
+
+    /// Write what `file write` has collected for the files that are open: another program may read
+    /// them.
+    pub(crate) fn sync_written_files(&self) {
+        for file in self.written_files.values() {
+            // The next statement with its handle, or the end of the run, tells an error.
+            let _ = file.flush();
+        }
+    }
+
+    /// [`Self::sync_written_files`] at the end of a run: `r(691)`, once, for what cannot be written.
+    pub(crate) fn end_run_files(&self) -> Result<(), SessionError> {
+        let results = self.written_files.values().map(|file| file.end_run());
+        results.fold(Ok(()), Result::and).map_err(write_failed)
     }
 
     pub fn remove_matrix(&mut self, name: &str) -> Option<StataMatrix> {
@@ -5110,6 +5214,11 @@ impl StataSession {
         self.searches_left.replace(left)
     }
 
+    /// How many more searches of `ml` count, see [`Self::limit_searches`].
+    pub(crate) fn searches_left(&self) -> Option<usize> {
+        self.searches_left.get()
+    }
+
     /// The sort of 50 numbers in each search of `ml`.
     pub(crate) fn skip_search(&self) {
         let left = self.searches_left.get();
@@ -5148,13 +5257,14 @@ impl StataSession {
         stable: bool,
     ) -> Option<Vec<usize>> {
         let threads = self.processors();
-        let mut order = data.sort_order_for_keys_with_threads(key_indices, first, end, threads)?;
         let mut stream = self.sort_stream.get();
-        if stable {
+        let order = if stable {
+            let order = data.sort_order_for_keys_with_threads(key_indices, first, end, threads)?;
             stream.skip_rows(end - first);
+            order
         } else {
-            data.place_ties(&mut order, key_indices, first..end, &mut stream, threads);
-        }
+            data.sort_order_with_ties(key_indices, first..end, &mut stream, threads)?
+        };
         self.sort_stream.set(stream);
         Some(order)
     }
@@ -5219,6 +5329,17 @@ impl StataSession {
         self.rng.borrow_mut().uniform()
     }
 
+    /// Fills `out` with the next `runiform()` variates.
+    pub(crate) fn rng_fill_uniform(&self, out: &mut [f64]) {
+        self.rng.borrow_mut().fill_uniform(out);
+    }
+
+    /// The next number of [`rustata_mata::stdlib::random::fill`] (`None` from a generator state
+    /// Rustata cannot reproduce).
+    pub(crate) fn rng_variate(&self, name: &str, parameters: &[f64]) -> Option<f64> {
+        self.rng.borrow_mut().variate(name, parameters)
+    }
+
     /// Next raw 64-bit `mt64` output (`None` from a generator state Rustata cannot reproduce).
     pub fn rng_raw_u64(&self) -> Option<u64> {
         self.rng.borrow_mut().raw_u64()
@@ -5227,6 +5348,11 @@ impl StataSession {
     /// Next `rnormal()` (standard normal) variate.
     pub fn rng_normal(&self) -> f64 {
         self.rng.borrow_mut().normal()
+    }
+
+    /// Fills `out` with the next `rnormal()` variates.
+    pub(crate) fn rng_fill_normal(&self, out: &mut [f64]) {
+        self.rng.borrow_mut().fill_normal(out);
     }
 
     /// Active `by`-group row restriction (masked per-group execution), if any.
@@ -5271,6 +5397,9 @@ impl StataSession {
 
     /// Start logging output to a new log (`log using`).
     pub fn open_log(&mut self, log: OpenLog) {
+        for file in self.written_files.values() {
+            file.share_with_log(&log.path);
+        }
         self.log_files.push(log);
     }
 

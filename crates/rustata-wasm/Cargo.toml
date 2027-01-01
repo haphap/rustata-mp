@@ -1,6 +1,6 @@
 [package]
 name = "rustata-wasm"
-version = "0.2.0-beta.10"
+version = "0.2.0-beta.11"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Browser WebAssembly (wasm32-unknown-unknown +simd128) workbench engine for Rustata"
@@ -30,23 +30,16 @@ fixreg-core = { path = "vendor/fixreg-core" }
 [patch.crates-io]
 private-gemm-x86 = { path = "vendor/private-gemm-x86" }
 
+# Built for speed: with "z" the download is a fifth smaller, but statements take about 1.5 times as long.
+# `scripts/build-wasm.sh` adds limits for inlining, without which the first calls become slower.
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = "debuginfo"
 
-# Matrix algebra, Mata and the numeric loops that the estimators share are compiled for speed: they run
-# 1.5 to 14 times as fast, for a download that is 5% larger. `faer` is generic: its loops are compiled
-# by the crate that calls them, so the kernel goes through `rustata_mata::dense`.
-[profile.release.package.rustata-mata]
-opt-level = 3
-[profile.release.package.faer]
-opt-level = 3
-[profile.release.package.gemm-common]
-opt-level = 3
-[profile.release.package.gemm-f64]
-opt-level = 3
-[profile.release.package.nano-gemm-f64]
-opt-level = 3
+# This library has a copy of its largest loops for each number of columns. Built for speed they are so
+# large that a browser spends a quarter of the first `areg` on small data on compiling them.
+[profile.release.package.fixreg-core]
+opt-level = "s"

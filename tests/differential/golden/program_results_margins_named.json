@@ -1,0 +1,472 @@
+{
+  "schema_version": 1,
+  "case_id": "program_results_margins_named",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {
+      "VALUES": {
+        "rows": 16,
+        "cols": 4,
+        "row_stripes": [
+          [
+            "",
+            "r1"
+          ],
+          [
+            "",
+            "r2"
+          ],
+          [
+            "",
+            "r3"
+          ],
+          [
+            "",
+            "r4"
+          ],
+          [
+            "",
+            "r5"
+          ],
+          [
+            "",
+            "r6"
+          ],
+          [
+            "",
+            "r7"
+          ],
+          [
+            "",
+            "r8"
+          ],
+          [
+            "",
+            "r9"
+          ],
+          [
+            "",
+            "r10"
+          ],
+          [
+            "",
+            "r11"
+          ],
+          [
+            "",
+            "r12"
+          ],
+          [
+            "",
+            "r13"
+          ],
+          [
+            "",
+            "r14"
+          ],
+          [
+            "",
+            "r15"
+          ],
+          [
+            "",
+            "r16"
+          ]
+        ],
+        "col_stripes": [
+          [
+            "",
+            "c1"
+          ],
+          [
+            "",
+            "c2"
+          ],
+          [
+            "",
+            "c3"
+          ],
+          [
+            "",
+            "c4"
+          ]
+        ],
+        "values": [
+          {
+            "kind": "finite",
+            "value": 57.0
+          },
+          {
+            "kind": "finite",
+            "value": -1.0
+          },
+          {
+            "kind": "finite",
+            "value": 0.8036185897591538
+          },
+          {
+            "kind": "finite",
+            "value": 0.010558994765180801
+          },
+          {
+            "kind": "finite",
+            "value": 57.0
+          },
+          {
+            "kind": "finite",
+            "value": -1.0
+          },
+          {
+            "kind": "finite",
+            "value": -0.026434822031551113
+          },
+          {
+            "kind": "finite",
+            "value": 0.000011425505088318678
+          },
+          {
+            "kind": "finite",
+            "value": 57.0
+          },
+          {
+            "kind": "finite",
+            "value": -1.0
+          },
+          {
+            "kind": "finite",
+            "value": 0.2444482190773474
+          },
+          {
+            "kind": "finite",
+            "value": 0.007729902861294897
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "finite",
+            "value": 57.0
+          },
+          {
+            "kind": "finite",
+            "value": -1.0
+          },
+          {
+            "kind": "finite",
+            "value": 0.4018092948795769
+          },
+          {
+            "kind": "finite",
+            "value": 0.0026397486912952003
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "finite",
+            "value": 57.0
+          },
+          {
+            "kind": "finite",
+            "value": -1.0
+          },
+          {
+            "kind": "finite",
+            "value": 1.7531578947368418
+          },
+          {
+            "kind": "finite",
+            "value": 0.0015817552901970634
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "finite",
+            "value": 57.0
+          },
+          {
+            "kind": "finite",
+            "value": -1.0
+          },
+          {
+            "kind": "finite",
+            "value": 1.7531578947368418
+          },
+          {
+            "kind": "finite",
+            "value": 0.0015817552901970634
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "missing",
+            "value": "."
+          },
+          {
+            "kind": "finite",
+            "value": 57.0
+          },
+          {
+            "kind": "finite",
+            "value": -1.0
+          },
+          {
+            "kind": "finite",
+            "value": 1.7531578947368418
+          },
+          {
+            "kind": "finite",
+            "value": 0.0003509802524295941
+          }
+        ]
+      }
+    },
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 17,
+      "variables": [
+        {
+          "name": "text",
+          "storage_type": {
+            "kind": "str",
+            "width": 200
+          },
+          "label": null,
+          "display_format": "%200s",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "str",
+              "value": "1: _cons|Predictive margins||[eq1]_b[x] * 2|named|margins , expression([eq1]_b[x] * 2)"
+            },
+            {
+              "kind": "str",
+              "value": "2: _cons|Predictive margins||[eq1]x * z|named|margins , expression([eq1]x * z)"
+            },
+            {
+              "kind": "str",
+              "value": "3: _cons|Predictive margins||_b[eq1:x] + _b[z]|named|margins , expression(_b[eq1:x] + _b[z])"
+            },
+            {
+              "kind": "str",
+              "value": "4: 303"
+            },
+            {
+              "kind": "str",
+              "value": "5: 111"
+            },
+            {
+              "kind": "str",
+              "value": "6: x|Average marginal effects|Linear prediction|predict()|named|margins , dydx(x)"
+            },
+            {
+              "kind": "str",
+              "value": "7: 322"
+            },
+            {
+              "kind": "str",
+              "value": "8: 322"
+            },
+            {
+              "kind": "str",
+              "value": "9: 322"
+            },
+            {
+              "kind": "str",
+              "value": "10: 322"
+            },
+            {
+              "kind": "str",
+              "value": "11: _cons|Predictive margins|Linear prediction|predict()|lin|margins "
+            },
+            {
+              "kind": "str",
+              "value": "12: 322"
+            },
+            {
+              "kind": "str",
+              "value": "14: _cons|Predictive margins|Linear prediction|predict()|fit|margins "
+            },
+            {
+              "kind": "str",
+              "value": "15: 0"
+            },
+            {
+              "kind": "str",
+              "value": "16: _cons|Predictive margins|Linear prediction|predict()|boot|margins "
+            },
+            {
+              "kind": "str",
+              "value": "322 322 0 322 0 322 322 0 322 0 322 322 322 322 322"
+            },
+            {
+              "kind": "str",
+              "value": "after: double %10.0g Linear prediction"
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [
+        {
+          "target": "_dta",
+          "name": "_TSdelta",
+          "value": "+1.0000000000000X+000"
+        },
+        {
+          "target": "_dta",
+          "name": "_TSitrvl",
+          "value": "1"
+        },
+        {
+          "target": "_dta",
+          "name": "_TStvar",
+          "value": "t"
+        },
+        {
+          "target": "_dta",
+          "name": "tis",
+          "value": "t"
+        }
+      ],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": ". program define lin, eclass\n  1.     syntax anything [if] [aweight] [, PRED(string) OFF(string) SETS(string) NOSAMPLE NOCMD *]\n  2.     quietly regress `anything' `if' [`weight'`exp'], vce(robust)\n  3.     tempname b V\n  4.     tempvar sample\n  5.     matrix `b' = e(b)\n  6.     matrix `V' = e(V)\n  7.     local n = e(N)\n  8.     quietly generate byte `sample' = e(sample)\n  9.     if \"`nosample'\" == \"\" ereturn post `b' `V', esample(`sample') obs(`n') `options'\n 10.     else ereturn post `b' `V', obs(`n') `options'\n 11.     if \"`pred'\" != \"\" ereturn local predict `pred'\n 12.     if \"`off'\" != \"\" ereturn local offset `off'\n 13.     if \"`weight'\" != \"\" {\n 14.         ereturn local wtype `weight'\n 15.         ereturn local wexp \"`exp'\"\n 16.     }\n 17.     if \"`sets'\" != \"\" ereturn local `sets'\n 18.     ereturn local cmdline \"lin `0'\"\n 19.     if \"`nocmd'\" == \"\" ereturn local cmd lin\n 20. end\n. program define lin_p\n  1.     syntax newvarname [if] [in] [, XB STDP Residuals noOFFset]\n  2.     if \"`residuals'\" == \"\" {\n  3.         _predict `typlist' `varlist' `if' `in', `xb' `stdp' `offset'\n  4.         exit\n  5.     }\n  6.     tempvar fit\n  7.     quietly _predict double `fit' `if' `in', xb\n  8.     generate `typlist' `varlist' = y - `fit' `if' `in'\n  9.     label variable `varlist' \"What is left\"\n 10. end\n. program define twice_p\n  1.     syntax newvarname [if] [in] [, XB]\n  2.     tempvar fit\n  3.     quietly _predict double `fit' `if' `in', xb\n  4.     if \"`xb'\" != \"\" generate `typlist' `varlist' = `fit' `if' `in'\n  5.     else generate `typlist' `varlist' = 2 * `fit' `if' `in'\n  6.     label variable `varlist' \"My label\"\n  7. end\n. program define note\n  1.     gettoken row 0 : 0\n  2.     capture `0'\n  3.     quietly replace text = \"`row': `=_rc'\" in `row'\n  4. end\n. program define mrow\n  1.     gettoken row 0 : 0\n  2.     capture margins`0'\n  3.     local rc = _rc\n  4.     quietly replace text = \"`row': `rc'\" in `row'\n  5.     if `rc' exit\n  6.     tempname b V\n  7.     matrix `b' = r(b)\n  8.     matrix `V' = r(V)\n  9.     local names : colfullnames `b'\n 10.     quietly replace text = \"`row': `names'|`r(title)'|`r(predict_label)'|`r(expression)'|`r(est_cmd)'|`r(cmdline)'\" in `row'\n 11.     matrix VALUES[`row', 1] = r(N), cond(missing(r(df_r)), -1, r(df_r)), 0, 0\n 12.     forvalues i = 1/`=colsof(`b')' {\n 13.         matrix VALUES[`row', 3] = VALUES[`row', 3] + `i' * `b'[1, `i'], VALUES[`row', 4] + `i' * `V'[`i', `i']\n 14.     }\n 15. end\n. program define finish\n  1.     foreach name of varlist * {\n  2.         if !inlist(\"`name'\", \"t\", \"x\", \"z\", \"g\", \"h\", \"w\", \"y\", \"text\") local new `new' `name'\n  3.     }\n  4.     if \"`new'\" != \"\" {\n  5.         local k : word count `new'\n  6.         quietly set obs `=60 + `k''\n  7.         matrix STATS = J(`k', 2, 0)\n  8.         forvalues i = 1/`k' {\n  9.             local name : word `i' of `new'\n 10.             quietly replace text = \"`name': `: type `name'' `: format `name'' `: variable label `name''\" in `=60 + `i''\n 11.             tempvar product\n 12.             quietly generate double `product' = `name' * t\n 13.             quietly summarize `product'\n 14.             matrix STATS[`i', 1] = r(N), cond(r(N), r(mean), 0)\n 15.         }\n 16.     }\n 17.     keep text\n 18.     quietly drop if text == \"\"\n 19. end\n. program define fit, eclass\n  1.     lin `0'\n  2.     ereturn local cmd fit\n  3. end\n. local codes\n",
+    "output_files": {},
+    "completed": true
+  }
+}

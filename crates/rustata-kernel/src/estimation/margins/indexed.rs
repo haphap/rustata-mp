@@ -2,10 +2,13 @@
 //! equations and the parameters behind them. All derivatives are exact.
 
 use super::expression::Jet;
+use super::rows::Offsets;
+use super::rows::equations::{Equation, Equations, Indices, NoLogarithm, OfRows, Predicted};
 use super::{Response, SessionError, abbreviates, dot, std_normal};
-use crate::estimation::count_censored::nb2_obs_derivs;
+use crate::estimation::count_rows::nb2_obs_derivs;
 use crate::estimation::heavy_math::{
-    bvn_cdf, bvn_cdf_derivs12, inv_mills, inv_mills_deriv, ln_norm_cdf_inv_mills_and_deriv,
+    BvnAtRho, bvn_cdf, bvn_cdf_derivs12, inv_mills, inv_mills_deriv,
+    ln_norm_cdf_inv_mills_and_deriv,
 };
 use crate::estimation::zero_inflated::typed_number;
 use statrs::distribution::{Continuous, ContinuousCDF};
@@ -111,17 +114,31 @@ impl<const M: usize> Indexed<M> {
         self.map(m, slope, -slope * (self.v + m) - m * (1.0 + slope))
     }
 
-    /// The bivariate normal probability of `x` and `y` with the correlation `rho`.
-    fn bivariate(x: Self, y: Self, rho: Self) -> Self {
+    /// The bivariate normal probability of `x` and `y` with the correlation `rho`, which can be
+    /// `known`.
+    fn bivariate(x: Self, y: Self, rho: Self, known: Option<&Correlation>) -> Self {
         let f = bvn_cdf_derivs12(x.v, y.v, rho.v);
         let second = [
             [f.daa, f.dab, f.dar],
             [f.dab, f.dbb, f.dbr],
             [f.dar, f.dbr, f.drr],
         ];
-        let v = bvn_cdf(x.v, y.v, rho.v);
+        let v = match known {
+            Some(known) if known.rho.to_bits() == rho.v.to_bits() => known.normal.cdf(x.v, y.v),
+            _ => bvn_cdf(x.v, y.v, rho.v),
+        };
         Self::compose([x, y, rho], v, [f.da, f.db, f.dr], second)
     }
+}
+
+/// What a correlation needs, for many points with the same parameters.
+struct Correlation {
+    /// Its index, and the hyperbolic tangent of that.
+    index: f64,
+    tanh: f64,
+    /// The one of the bivariate normal probability, where its sign can be another one.
+    rho: f64,
+    normal: BvnAtRho,
 }
 
 /// The linear predictions of both equations at the design row `c`, then the parameters.
@@ -167,6 +184,165 @@ impl<const M: usize> Point<M> {
         this.d[i] = 1.0;
         this.slope = self.along.map(|direction| direction[i]);
         this
+    }
+}
+
+/// A prediction of two equations, for sums over many rows.
+pub(super) struct TwoEquations<'a> {
+    response: Response,
+    /// `e(b)`, and the numbers of coefficients of both equations.
+    b: &'a [f64],
+    p: (usize, usize),
+    offsets: [Offsets<'a>; 2],
+    known: Option<Correlation>,
+}
+
+impl<'a> TwoEquations<'a> {
+    pub fn new(
+        response: Response,
+        b: &'a [f64],
+        p: (usize, usize),
+        offsets: [Offsets<'a>; 2],
+    ) -> Self {
+        let sign = match response {
+            Response::BvnProb { s1, s2 } => Some(s1 * s2),
+            Response::BvnCond { .. } => Some(1.0),
+            _ => None,
+        };
+        let known = sign.zip(b.get(p.0 + p.1)).map(|(sign, &index)| {
+            let tanh = index.tanh();
+            let rho = if matches!(response, Response::BvnProb { .. }) {
+                sign * tanh + 0.0
+            } else {
+                tanh
+            };
+            Correlation {
+                index,
+                tanh,
+                rho,
+                normal: BvnAtRho::new(rho),
+            }
+        });
+        Self {
+            response,
+            b,
+            p,
+            offsets,
+            known,
+        }
+    }
+
+    /// The equation whose linear prediction it is.
+    fn is_linear(&self) -> Option<usize> {
+        match self.response {
+            Response::Eq1Linear => Some(0),
+            Response::Eq2Linear => Some(1),
+            _ => None,
+        }
+    }
+
+    /// `N` is 1 if there is a slope, along `directions`.
+    fn evaluate_rows<const N: usize>(
+        &self,
+        n: usize,
+        at: &Indices,
+        directions: impl Fn(usize) -> [[f64; INDICES]; N],
+        out: &mut Predicted,
+    ) {
+        let mut index = vec![0.0; 2];
+        index.extend(&self.b[self.parameters()..]);
+        let along = [[0.0; INDICES]; N];
+        let mut point = Point { index, along };
+        for i in 0..n {
+            for e in 0..2 {
+                point.index[e] = at.linear[e][i] + at.offsets[e][i];
+            }
+            point.along = directions(i);
+            let f = self.response.at_known(&point, self.known.as_ref());
+            out.y[0][i] = f.v;
+            for (out, d) in out.first.iter_mut().zip(f.d) {
+                out[i] = d;
+            }
+            if let ([slope], [bend]) = (&f.slope[..], &f.bend[..]) {
+                out.slope[0][i] = *slope;
+                for (out, d) in out.second.iter_mut().zip(bend) {
+                    out[i] = *d;
+                }
+            }
+        }
+    }
+}
+
+impl Equations for TwoEquations<'_> {
+    const WEIGHT_FIRST: bool = false;
+
+    fn coefficients(&self) -> &[f64] {
+        self.b
+    }
+
+    fn equations(&self) -> Vec<Equation> {
+        let (first, both) = (self.p.0, self.parameters());
+        [0..first, first..both]
+            .map(|columns| Equation {
+                start: columns.start,
+                columns,
+            })
+            .into()
+    }
+
+    fn parameters(&self) -> usize {
+        self.p.0 + self.p.1
+    }
+
+    fn n_predictions(&self) -> usize {
+        1
+    }
+
+    fn offsets(&self, row: usize) -> [f64; 2] {
+        self.offsets.map(|offsets| offsets.of(row))
+    }
+
+    fn no_logarithm(&self) -> NoLogarithm {
+        match self.response {
+            Response::Eq1Linear | Response::Eq2Linear | Response::ZeroInflated { .. } => {
+                NoLogarithm::Notes
+            }
+            _ => NoLogarithm::IsOdd,
+        }
+    }
+
+    fn uses(&self, equation: usize) -> bool {
+        match self.response {
+            Response::Eq1Linear | Response::Eq1Probit => equation == 0,
+            Response::Eq2Linear | Response::Eq2Probit | Response::HeckmanMills => equation == 1,
+            _ => true,
+        }
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        let mut offsets = self.offsets.iter().zip(other.offsets);
+        self.response == other.response
+            && std::ptr::eq(self.b, other.b)
+            && self.p == other.p
+            && offsets.all(|(a, b)| a.is_same(b))
+    }
+
+    #[inline(always)]
+    fn evaluate(&self, n: usize, at: &Indices, out: &mut Predicted, _: &mut Vec<OfRows>) {
+        if let Some(e) = self.is_linear() {
+            for i in 0..n {
+                out.y[0][i] = at.linear[e][i] + at.offsets[e][i];
+            }
+            out.first[e].fill(1.0);
+            if let Some(along) = at.along {
+                out.slope[0] = along[e];
+            }
+        } else if let Some(along) = at.along {
+            let direction = |i: usize| [[along[0][i], along[1][i], 0.0, 0.0, 0.0, 0.0]];
+            self.evaluate_rows(n, at, direction, out);
+        } else {
+            self.evaluate_rows(n, at, |_| [], out);
+        }
     }
 }
 
@@ -352,9 +528,15 @@ impl Response {
     }
 
     fn at<const M: usize>(self, point: &Point<M>) -> Indexed<M> {
+        self.at_known(point, None)
+    }
+
+    /// The same, where the correlation can be `known`.
+    fn at_known<const M: usize>(self, point: &Point<M>, known: Option<&Correlation>) -> Indexed<M> {
         let (i, index) = (|i: usize| point.at(i), &point.index);
         let rho = |at: usize| {
-            let r = index[at].tanh();
+            let known = known.filter(|known| known.index.to_bits() == index[at].to_bits());
+            let r = known.map_or_else(|| index[at].tanh(), |known| known.tanh);
             let slope = (1.0 - r * r).max(0.0);
             i(at).map(r, slope, -2.0 * r * slope)
         };
@@ -366,13 +548,13 @@ impl Response {
             Self::Eq2Probit => i(1).normal(),
             Self::BvnProb { s1, s2 } => {
                 let (x, y) = (i(0).affine(s1, 0.0), i(1).affine(s2, 0.0));
-                Indexed::bivariate(x, y, rho(2).affine(s1 * s2, 0.0))
+                Indexed::bivariate(x, y, rho(2).affine(s1 * s2, 0.0), known)
             }
             Self::BvnCond { cond_on_eq2 } => {
                 // Divided by the probability at this point first: its powers can overflow.
                 let given = i(usize::from(cond_on_eq2));
                 let m = inv_mills(given.v);
-                let both = Indexed::bivariate(i(0), i(1), rho(2));
+                let both = Indexed::bivariate(i(0), i(1), rho(2), known);
                 both.affine(1.0 / std_normal().cdf(given.v), 0.0)
                     .times(given.map(1.0, -m, m * (given.v + 2.0 * m)))
             }

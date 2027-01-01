@@ -15,7 +15,7 @@ use faer::traits::pulp::{Arch, Simd, WithSimd};
 use rustata_mata::{vectors, vmath};
 
 use super::*;
-use crate::estimation::count_censored::Nb1Row;
+use crate::estimation::count_rows::Nb1Row;
 use crate::estimation::row_lls::{BinaryRows, Link};
 
 /// How often the nodes of a group are moved to the mean and covariance that they give themselves.
@@ -240,7 +240,7 @@ impl<'a> RandomSlopes<'a> {
             cancel.check()?;
             let newton = cholesky_lower(&at.neg_h, p).map(|l| cholesky_solve(&l, &at.grad, p));
             let concave = newton.is_some();
-            let mut step = newton.unwrap_or_else(|| damped_ascent_step(&at, p, true));
+            let mut step = newton.unwrap_or_else(|| damped_ascent_step(&at, p, true, None));
             let gain = dot(&step, &at.grad);
             if !gain.is_finite() || self.at_boundary(&b) {
                 return Ok(None);
@@ -1513,16 +1513,12 @@ impl WithSimd for AddRows<'_> {
             for (other, to) in own.into_iter().enumerate().take(others) {
                 let Some(to) = to else { continue };
                 let mut moments = work.moments.chunks_exact(points);
-                let mut mean = |kind| {
-                    let moment = moments.next().unwrap_or_default();
-                    -vectors::dot(moment, kept(kind))
-                };
-                let with_eta = mean(3 + 3 * other);
+                let with_eta = next_mean(&mut moments, kept(3 + 3 * other));
                 for (a, xa) in x.iter().enumerate() {
                     h[a * len + to] += with_eta * xa;
                 }
                 for c in 0..q {
-                    let with_effect = mean(3 + 3 * other);
+                    let with_effect = next_mean(&mut moments, kept(3 + 3 * other));
                     for (j, _) in (model.cells.iter().enumerate()).filter(|(_, cell)| cell.1 == c) {
                         let cell = first_cell + j;
                         let f = with_effect * z[model.cells[j].0];
@@ -1536,6 +1532,12 @@ impl WithSimd for AddRows<'_> {
             }
         }
     }
+}
+
+/// Minus the products of the next one of the `moments` with `kept`.
+#[inline(always)]
+fn next_mean(moments: &mut std::slice::ChunksExact<'_, f64>, kept: &[f64]) -> f64 {
+    -vectors::dot(moments.next().unwrap_or_default(), kept)
 }
 
 /// Subtracts the covariance of the rows of `scores` from the upper triangle of `neg_h`. Their means

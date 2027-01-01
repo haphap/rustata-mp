@@ -7,38 +7,44 @@
 //! Weights must be constant within panel (`_rc = 199`); `[iw]` is `_rc = 101`. Random-effects,
 //! between, and MLE variants return an explicit `_rc = 199`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use rustata_mata::linalg::{QrMatrix, QrMatrixRef, QrPinInput, QuadSum, hqrdp};
+use rustata_mata::within::{Distances, Groups, LANES};
 use rustata_mata::{MataReal, Matrix};
 use statrs::distribution::{ChiSquared, ContinuousCDF, FisherSnedecor};
 
 use crate::commands::{extract_if_in, split_options};
 use crate::dataset::ts_ops::{materialize_ts_columns, with_ts_columns};
 use crate::dataset::{ColumnData, StataDataset, StataNum, StataValue};
+use crate::estimation::design_column::{ColumnRef, DesignColumn, for_each_listed};
 use crate::estimation::factor::{
     DesignColumnView, FactorAtom, FittedDesignSpec, InteractionTerm, ParsedTermList,
-    UnseenLevelPolicy, expand_design_matrix_borrowed, expand_plain_wildcards, parse_factor_varlist,
+    expand_design_matrix_borrowed, expand_plain_wildcards, parse_factor_varlist,
     strip_depvar_continuous_ops,
 };
 use crate::estimation::fixreg_bridge::extract_numeric_cow;
 use crate::estimation::gram::{
-    LargestFirst, invert_square_gauss_jordan, screen_collinear_sequential, solve_ols_pivoted,
-    solve_wls_gram_normal_eq_or_tsqr, stream_centered_gram, stream_uncentered_gram,
-    sweep_largest_first,
+    LargestFirst, invert_square_gauss_jordan, largest_distance, screen_collinear_sequential,
+    solve_ols_pivoted, solve_wls_gram_normal_eq_or_tsqr, stream_centered_gram,
+    stream_uncentered_gram, sweep_largest_first,
 };
+use crate::estimation::group_numbers::{number_cells, number_groups, number_rows};
 use crate::estimation::ml_common::{
     cross, embed, put_macros, row_matrix, screen_class, sym_eigen, sym_invsym_pivoted, transpose,
     wald_invsym,
 };
 use crate::estimation::result::{
-    AbsorbedFeEstimate, AbsorbedFeRows, EstimationResult, FeGroupKey, FeKeyAtom, PredictionLink,
+    AbsorbedFeEstimate, AbsorbedFeRows, EstimationResult, FeKeyAtom, GroupEffects, PredictionLink,
     UNSCALED_INVERSE,
 };
 use crate::estimation::sample::{
     SampleIndexMap, SampleRoleSpec, WeightKind, build_estimation_sample, extract_weight_clause,
 };
+use crate::estimation::xb_rows::{Covariance, XbRows};
+use crate::parallel::for_each_task;
 use crate::runtime::ado_loader::split_option_tokens;
+use crate::session::inner_sorts::{Question, recall, remember};
 use crate::session::{
     MatrixCell, SessionError, StataMatrix, StataMissing, StataScalar, StataSession,
 };
@@ -88,26 +94,46 @@ pub(crate) enum XtModel {
 
 /// `x_i'b + cons` evaluated as Stata does on the original data: slopes accumulated in
 /// coefficient order in double, then the constant added.
-fn stata_linear_fit(n: usize, cols: &[&[f64]], b: &[f64], cons: f64) -> Vec<f64> {
+///
+/// A sum that starts at zero stays as it is when a zero is added, so a column that is a list of rows
+/// needs only those rows.
+fn stata_linear_fit<'a, C: DesignColumn<'a>>(
+    n: usize,
+    cols: &[C],
+    b: &[f64],
+    cons: f64,
+) -> Vec<f64> {
     linear_fit_with_threads(n, cols, b, cons, 1)
 }
 
-fn linear_fit_with_threads(
+fn linear_fit_with_threads<'a, C: DesignColumn<'a>>(
     n: usize,
-    cols: &[&[f64]],
+    cols: &[C],
     b: &[f64],
     cons: f64,
     threads: usize,
 ) -> Vec<f64> {
+    // As many rows at a time as stay in the nearest cache.
+    const ROWS: usize = 1024;
     let mut fit = vec![0.0; n];
+    // The listed row numbers are absolute, including in later worker blocks.
     crate::parallel::for_each_output_block(&mut fit, 1, threads, |first, block| {
-        for (col, bj) in cols.iter().zip(b) {
-            for (f, x) in block.iter_mut().zip(&col[first..]) {
-                *f += bj * x;
+        for (fit, from) in block.chunks_mut(ROWS).zip((first..).step_by(ROWS)) {
+            let to = from + fit.len();
+            for (col, bj) in cols.iter().zip(b) {
+                if bj.is_finite()
+                    && let Some((rows, values)) = col.listed(from, to)
+                {
+                    for_each_listed(rows, values, |row, x| fit[row - from] += bj * x);
+                    continue;
+                }
+                for (f, x) in fit.iter_mut().zip(&col.whole()[from..to]) {
+                    *f += bj * x;
+                }
             }
-        }
-        for f in block {
-            *f += cons;
+            for f in fit {
+                *f += cons;
+            }
         }
     });
     fit
@@ -157,15 +183,19 @@ pub(crate) fn float_matrix(
 /// Columns (ascending) picked from their cross products by repeatedly taking the largest remaining
 /// norm. Near ties go to the earlier column; where two columns tie exactly (`x1` and `x2` after
 /// `x1 + x2`, or the last two dummies of a set), rounding decides in Stata.
-pub(crate) fn largest_norm_basis(mut gram: Vec<f64>, m: usize) -> Vec<usize> {
+pub(crate) fn largest_norm_basis(gram: &[f64], m: usize) -> Vec<usize> {
     let base: Vec<f64> = (0..m).map(|j| gram[j * m + j]).collect();
+    // What is left of the norms. The other cells of a row are only read when it is picked, so it gets
+    // the changes of all rows before it then, in the same order.
+    let mut norms = base.clone();
     let mut kept = vec![false; m];
+    let mut picked: Vec<(usize, Vec<f64>)> = Vec::new();
     loop {
         let mut pick: Option<usize> = None;
         for j in (0..m).filter(|&j| !kept[j]) {
-            let d = gram[j * m + j];
+            let d = norms[j];
             if d > SWEEP_FLOOR.max(COLLINEAR_TOL * base[j])
-                && pick.is_none_or(|p| d > gram[p * m + p] * (1.0 + 1e-10))
+                && pick.is_none_or(|p| d > norms[p] * (1.0 + 1e-10))
             {
                 pick = Some(j);
             }
@@ -174,13 +204,17 @@ pub(crate) fn largest_norm_basis(mut gram: Vec<f64>, m: usize) -> Vec<usize> {
             return (0..m).filter(|&j| kept[j]).collect();
         };
         kept[p] = true;
-        let row = gram[p * m..(p + 1) * m].to_vec();
-        for i in (0..m).filter(|&i| i != p) {
-            let f = row[i] / row[p];
-            for (k, r) in row.iter().enumerate() {
-                gram[i * m + k] -= f * r;
+        let mut row = gram[p * m..(p + 1) * m].to_vec();
+        for (q, earlier) in &picked {
+            let f = earlier[p] / earlier[*q];
+            for (cell, e) in row.iter_mut().zip(earlier) {
+                *cell -= f * e;
             }
         }
+        for (norm, r) in norms.iter_mut().zip(&row) {
+            *norm -= r / row[p] * r;
+        }
+        picked.push((p, row));
     }
 }
 
@@ -203,7 +237,7 @@ pub(crate) fn eigenvalue_rank(v: &[f64], n: usize, share: f64) -> usize {
 /// Such a `v` is nearly `L L'` for a narrow `L`, whose columns a Cholesky decomposition with the
 /// largest pivots finds. The eigenvalues of `L L'` are those of the small `L'L`, and zeros. No
 /// eigenvalue of `v` is farther from them than the length of `v - L L'`, which is computed.
-fn rank_of_few_eigenvalues(v: &[f64], n: usize, share: f64) -> Option<usize> {
+pub(crate) fn rank_of_few_eigenvalues(v: &[f64], n: usize, share: f64) -> Option<usize> {
     const MIN_WIDTH: usize = 100;
     // The largest eigenvalue is at least the trace divided by their number.
     let trace: f64 = (0..n).map(|i| v[i * n + i]).sum();
@@ -211,31 +245,8 @@ fn rank_of_few_eigenvalues(v: &[f64], n: usize, share: f64) -> Option<usize> {
     if n < MIN_WIDTH || !(trace > 1e-100 && trace.is_finite()) {
         return None;
     }
-    let mut left: Vec<f64> = (0..n).map(|i| v[i * n + i]).collect();
-    let mut factor: Vec<Vec<f64>> = Vec::new();
-    loop {
-        let largest = (0..n).max_by(|&i, &j| left[i].total_cmp(&left[j]))?;
-        if left[largest] * n as f64 <= 0.05 * share * trace / (factor.len() + 1) as f64 {
-            break;
-        }
-        if factor.len() == n / 8 {
-            return None;
-        }
-        let mut column = v[largest * n..(largest + 1) * n].to_vec();
-        for earlier in &factor {
-            let times = earlier[largest];
-            for (c, e) in column.iter_mut().zip(earlier) {
-                *c -= times * e;
-            }
-        }
-        let size = left[largest].sqrt();
-        for (c, left) in column.iter_mut().zip(&mut left) {
-            *c /= size;
-            *left -= *c * *c;
-        }
-        left[largest] = 0.0;
-        factor.push(column);
-    }
+    let is_small = |left: f64, r: usize| left * n as f64 <= 0.05 * share * trace / (r + 1) as f64;
+    let factor = narrow_factor(v, n, n / 8, is_small)?;
 
     let mut off = 0.0;
     let mut row = vec![0.0; n];
@@ -265,6 +276,41 @@ fn rank_of_few_eigenvalues(v: &[f64], n: usize, share: f64) -> Option<usize> {
         return None;
     }
     Some(values.iter().filter(|&&v| v > limit).count().max(1))
+}
+
+/// The columns of a Cholesky decomposition of `v` with the largest pivots, until what is left of the
+/// diagonal `is_small` for their number. `None` if that takes more than `most`.
+pub(crate) fn narrow_factor(
+    v: &[f64],
+    n: usize,
+    most: usize,
+    is_small: impl Fn(f64, usize) -> bool,
+) -> Option<Vec<Vec<f64>>> {
+    let mut left: Vec<f64> = (0..n).map(|i| v[i * n + i]).collect();
+    let mut factor: Vec<Vec<f64>> = Vec::new();
+    loop {
+        let largest = (0..n).max_by(|&i, &j| left[i].total_cmp(&left[j]))?;
+        if is_small(left[largest], factor.len()) {
+            return Some(factor);
+        }
+        if factor.len() == most {
+            return None;
+        }
+        let mut column = v[largest * n..(largest + 1) * n].to_vec();
+        for earlier in &factor {
+            let times = earlier[largest];
+            for (c, e) in column.iter_mut().zip(earlier) {
+                *c -= times * e;
+            }
+        }
+        let size = left[largest].sqrt();
+        for (c, left) in column.iter_mut().zip(&mut left) {
+            *c /= size;
+            *left -= *c * *c;
+        }
+        left[largest] = 0.0;
+        factor.push(column);
+    }
 }
 
 /// Weighted sum of squares around the mean.
@@ -349,6 +395,15 @@ pub(crate) fn choose_among_ties(
 
 /// Whether the first collinearity check has anything of `col` to work with.
 fn above_sweep_floor(col: &[f64], w: Option<&[f64]>) -> bool {
+    // Two numbers are together at least half of their squared distance away from any mean. Far above
+    // the limit, and far below an overflow, the sum itself is not needed.
+    if w.is_none() && !col.is_empty() {
+        let distance = largest_distance(col, col[0], 0.0);
+        let is_plain = col.iter().fold(true, |all, x| all & (x.abs() < 1e100));
+        if is_plain && distance * distance > 1e3 * SWEEP_FLOOR {
+            return true;
+        }
+    }
     centered_ss(col, w) > SWEEP_FLOOR
 }
 
@@ -584,12 +639,10 @@ pub(crate) fn panel_effects(panel: &str, values: &[f64], u: &[f64]) -> AbsorbedF
         group_vars: vec![panel.to_string()],
         slope_var: None,
         saved_var: None,
-        group_values: (values.iter().zip(u))
-            .filter_map(|(&v, &u)| {
-                let atom = group_key(&StataValue::Numeric(StataNum::Finite(v)))?;
-                Some((FeGroupKey::Tuple(vec![atom]), u))
-            })
-            .collect(),
+        group_values: GroupEffects::from_cells(
+            ColumnData::from_finite_doubles(values.iter().copied()),
+            u.to_vec(),
+        ),
     }
 }
 
@@ -678,6 +731,51 @@ fn summed_products(a: &[f64], b: &[f64], n: usize, p: usize, start: f64) -> Vec<
     out
 }
 
+/// The cluster of each of the `rows`, counted by first appearance, and their number. A missing cluster
+/// value is no cluster.
+pub(crate) fn number_clusters(col: &ColumnData, rows: &[usize]) -> (Vec<Option<usize>>, usize) {
+    let has_value = |row: usize| match col.get(row) {
+        Some(StataValue::Numeric(StataNum::Finite(_))) => true,
+        Some(StataValue::Str(text)) => !text.is_empty(),
+        _ => false,
+    };
+    let (groups, count) = number_rows(col, rows);
+    let (mut cluster_of, mut n_cl) = (Vec::with_capacity(count), 0);
+    for (&row, &group) in rows.iter().zip(&groups) {
+        // The first row of the next group.
+        if group as usize == cluster_of.len() {
+            let cluster = has_value(row).then_some(n_cl);
+            n_cl += usize::from(cluster.is_some());
+            cluster_of.push(cluster);
+        }
+    }
+    let of_row = groups.iter().map(|&group| cluster_of[group as usize]);
+    (of_row.collect(), n_cl)
+}
+
+/// What `transform` makes of up to [`LANES`] of the `columns` of `n` rows, one after the other. There
+/// has to be a column.
+fn side_by_side<T: Send>(
+    n: usize,
+    columns: &[&[f64]],
+    threads: usize,
+    transform: impl Fn(&[&[f64]]) -> Vec<T> + Sync,
+) -> Vec<T> {
+    let threads = match n {
+        0..crate::parallel::PARALLEL_OLS_ROW_THRESHOLD => 1,
+        _ => threads.max(1),
+    };
+    let width = columns.len().div_ceil(threads).min(LANES);
+    let mut parts: Vec<_> = columns
+        .chunks(width)
+        .map(|columns| (columns, Vec::new()))
+        .collect();
+    for_each_task(threads, parts.iter_mut().collect(), |(columns, done)| {
+        *done = transform(columns);
+    });
+    parts.into_iter().flat_map(|(_, done)| done).collect()
+}
+
 /// `factor * B M B` with the bread `B` and the meat `M`: the cross products of the scores (`cols`
 /// times the weights and the residuals), summed by cluster.
 fn cluster_sandwich(
@@ -731,6 +829,22 @@ fn parse_vce(arg: &str, panel: &str, is_mle: bool) -> Result<XtVce, SessionError
 }
 
 /// Execute `xtreg depvar [indepvars] [if] [in] [weight], fe [vce()]`.
+/// Publishes `result`, with the rows of `sample` as `e(sample)`. In a `by` loop the marks for all rows
+/// of the data wait for the end of the loop.
+fn publish(
+    mut result: EstimationResult,
+    sample: &SampleIndexMap,
+    session: &mut StataSession,
+    level: f64,
+    display: crate::estimation::result::DisplayOptions,
+) -> Result<(), SessionError> {
+    let rows = session.defer_esample().then(|| sample.kept_rows());
+    if rows.is_none() {
+        result.esample = sample.kept_mask();
+    }
+    result.publish_owned_with_display_and_sample_rows(session, level, display, rows)
+}
+
 pub fn exec_xtreg(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
     crate::estimation::fixreg_bridge::with_interrupt_rollback(session, |session| {
         with_ts_columns(session, true, |session| exec_xtreg_inner(session, rest))
@@ -1086,22 +1200,8 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         let panel_vals = extract_numeric_cow(ds, &panel, kept_rows)?;
 
         // Panel structure (groups in first-appearance order keyed by value).
-        let mut group_of: Vec<usize> = Vec::with_capacity(n);
-        let mut group_index: HashMap<u64, usize> = HashMap::new();
-        let mut group_values: Vec<f64> = Vec::new();
-        for &v in panel_vals.iter() {
-            let key = if v == 0.0 {
-                0.0_f64.to_bits()
-            } else {
-                v.to_bits()
-            };
-            let next = group_index.len();
-            let g = *group_index.entry(key).or_insert_with(|| {
-                group_values.push(v);
-                next
-            });
-            group_of.push(g);
-        }
+        let (group_of, pivot_of) = number_groups(&panel_vals);
+        let group_values: Vec<f64> = pivot_of.iter().map(|&i| panel_vals[i]).collect();
         let n_g = group_values.len();
 
         // Weights: constant within panel; aweights/pweights normalized to sum to N.
@@ -1155,91 +1255,16 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         // at a large common level such as `x + 1e8`, and a panel whose values are all identical
         // gets that value back *exactly* as its mean.
         let mut gw = vec![0.0; n_g];
-        let mut pivot_of = vec![usize::MAX; n_g];
         match w_opt {
-            Some(ws) => {
-                for i in 0..n {
-                    let g = group_of[i];
-                    gw[g] += ws[i];
-                    if pivot_of[g] == usize::MAX {
-                        pivot_of[g] = i;
-                    }
-                }
-            }
-            None => {
-                for (i, &g) in group_of.iter().enumerate().take(n) {
-                    gw[g] += 1.0;
-                    if pivot_of[g] == usize::MAX {
-                        pivot_of[g] = i;
-                    }
-                }
-            }
+            Some(ws) => group_of.iter().zip(ws).for_each(|(&g, w)| gw[g] += w),
+            None => group_of.iter().for_each(|&g| gw[g] += 1.0),
         }
-        // Accurate weighted mean of `col` (pivot on its first value plus a correction pass).
-        let pivot_mean = |col: &[f64]| -> f64 {
-            let p0 = col[0];
-            match w_opt {
-                Some(ws) => {
-                    let mut m = (0..n).map(|i| ws[i] * (col[i] - p0)).sum::<f64>() / sw;
-                    m += (0..n).map(|i| ws[i] * ((col[i] - p0) - m)).sum::<f64>() / sw;
-                    p0 + m
-                }
-                None => {
-                    let mut m = (0..n).map(|i| col[i] - p0).sum::<f64>() / sw;
-                    m += (0..n).map(|i| (col[i] - p0) - m).sum::<f64>() / sw;
-                    p0 + m
-                }
-            }
-        };
-        // Compute `(panel means, grand mean, within-transformed centered column, tmean)` for one
-        // column in exact Stata double precision (`(x_it - xbar_i) + xbar`).
-        let transform_column = |col: &[f64]| -> (Vec<f64>, f64, Vec<f64>, f64) {
-            let mut gsum = vec![0.0; n_g];
-            match w_opt {
-                Some(ws) => {
-                    for i in 0..n {
-                        let g = group_of[i];
-                        gsum[g] += ws[i] * (col[i] - col[pivot_of[g]]);
-                    }
-                }
-                None => {
-                    for i in 0..n {
-                        let g = group_of[i];
-                        gsum[g] += col[i] - col[pivot_of[g]];
-                    }
-                }
-            }
-            let mut gdev: Vec<f64> = gsum.iter().zip(&gw).map(|(s, wg)| s / wg).collect();
-            let mut gcorr = vec![0.0; n_g];
-            match w_opt {
-                Some(ws) => {
-                    for i in 0..n {
-                        let g = group_of[i];
-                        gcorr[g] += ws[i] * ((col[i] - col[pivot_of[g]]) - gdev[g]);
-                    }
-                }
-                None => {
-                    for i in 0..n {
-                        let g = group_of[i];
-                        gcorr[g] += (col[i] - col[pivot_of[g]]) - gdev[g];
-                    }
-                }
-            }
-            for (m, (c, wg)) in gdev.iter_mut().zip(gcorr.iter().zip(&gw)) {
-                *m += c / wg;
-            }
-            let gmean: Vec<f64> = (0..n_g).map(|g| col[pivot_of[g]] + gdev[g]).collect();
-            let grand = pivot_mean(col);
-            let mut t: Vec<f64> = (0..n)
-                .map(|i| (col[i] - gmean[group_of[i]]) + grand)
-                .collect();
-            let tmean = pivot_mean(&t);
-            let p0 = t[0];
-            let shift = tmean - p0;
-            for v in &mut t {
-                *v = (*v - p0) - shift;
-            }
-            (gmean, grand, t, tmean)
+        let groups = Groups {
+            of_row: &group_of,
+            first_row: &pivot_of,
+            weights: w_opt,
+            weight_of_group: &gw,
+            weight: sw,
         };
 
         let raw_cols: Vec<&[f64]> = std::iter::once(y.as_ref())
@@ -1249,32 +1274,15 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                     .expect("active regressor slice")
             }))
             .collect();
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut transformed: Vec<(Vec<f64>, f64, Vec<f64>, f64)> = if threads > 1
-            && raw_cols.len() > 1
-            && n >= crate::parallel::PARALLEL_OLS_ROW_THRESHOLD
-        {
-            use rayon::prelude::*;
-            crate::parallel::try_run_in_pool(threads, || {
-                raw_cols
-                    .par_iter()
-                    .map(|&col| transform_column(col))
-                    .collect()
-            })
-            .unwrap_or_else(|| raw_cols.iter().map(|&col| transform_column(col)).collect())
-        } else {
-            raw_cols.iter().map(|&col| transform_column(col)).collect()
-        };
-        #[cfg(target_arch = "wasm32")]
-        let mut transformed: Vec<(Vec<f64>, f64, Vec<f64>, f64)> =
-            raw_cols.iter().map(|&col| transform_column(col)).collect();
-
-        let (y_gmean, y_grand, y_c, y_tmean) = transformed.remove(0);
+        let mut transformed = side_by_side(n, &raw_cols, threads, |columns| groups.within(columns));
+        let y_within = transformed.remove(0);
+        let (y_gmean, y_c) = (y_within.group_means, y_within.values);
+        let (y_grand, y_tmean) = (y_within.mean, y_within.centre);
 
         // Collinearity and rank strictly on the within-panel centered design (Stata keeps any
         // genuine within variation, however small relative to the column's level, e.g. exact
         // `1e-7`-scale steps on `x + 1e8`). Uses streaming Gram with automatic TSQR fallback.
-        let cand_xc_slices: Vec<&[f64]> = transformed.iter().map(|t| t.2.as_slice()).collect();
+        let cand_xc_slices: Vec<&[f64]> = transformed.iter().map(|t| t.values.as_slice()).collect();
         let screen = |cols: &[&[f64]], constant: bool, tol: f64| {
             let weights = if constant { None } else { w_opt };
             screen_collinear_sequential(
@@ -1325,7 +1333,7 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             let within: Vec<&[f64]> = slots.iter().map(|&slot| cand_xc_slices[slot]).collect();
             if legacy {
                 let gram = stream_uncentered_gram(&within, None, w_opt, threads, &cancel)?.gram;
-                let kept = largest_norm_basis(gram, within.len());
+                let kept = largest_norm_basis(&gram, within.len());
                 kept.into_iter().map(|at| slots[at]).collect()
             } else {
                 let mut swept =
@@ -1377,7 +1385,7 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         // from the means of the transformed variables as `mean(y~) - mean(x~)'beta`.
         let centered_cols: Vec<&[f64]> = kept_slots
             .iter()
-            .map(|&slot| transformed[slot].2.as_slice())
+            .map(|&slot| transformed[slot].values.as_slice())
             .collect();
         let on_basis: Vec<Vec<f64>> = basis.as_ref().map_or_else(Vec::new, |basis| {
             let taken = basis.order.iter().map(|c| slope_cols.binary_search(c));
@@ -1407,7 +1415,10 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             basis.undo(&mut beta_slopes, 1);
             resid
         });
-        let x_bar: Vec<f64> = kept_slots.iter().map(|&slot| transformed[slot].3).collect();
+        let x_bar: Vec<f64> = kept_slots
+            .iter()
+            .map(|&slot| transformed[slot].centre)
+            .collect();
         let cons = y_tmean
             - x_bar
                 .iter()
@@ -1421,13 +1432,9 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         // (black-box derived; bit-identical to Stata 19.5 on exact fixtures): the fit is
         // `r_it = y_it - (x_it'b + _cons)` in double (slopes summed in coefficient order, then
         // `_cons` added), `u_i` is the panel mean of `r_it`, and `e_it = r_it - u_i`.
-        let slope_data: Vec<&[f64]> = slope_cols
+        let slope_data: Vec<ColumnRef> = slope_cols
             .iter()
-            .map(|&c| {
-                expanded.full_columns[c]
-                    .as_slice()
-                    .expect("active regressor slice")
-            })
+            .map(|&c| expanded.full_columns[c].as_column().expect("active column"))
             .collect();
         let xb_fit = linear_fit_with_threads(n, &slope_data, &beta_slopes, cons, mp_threads);
         let fit_r: Vec<f64> = (0..n).map(|i| y[i] - xb_fit[i]).collect();
@@ -1483,7 +1490,9 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                 kept_slots
                     .iter()
                     .enumerate()
-                    .map(|(a, &slot)| (transformed[slot].0[g] - transformed[slot].1) * beta[a])
+                    .map(|(a, &slot)| {
+                        (transformed[slot].group_means[g] - transformed[slot].mean) * beta[a]
+                    })
                     .sum()
             })
             .collect();
@@ -1557,20 +1566,11 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                 let col = ds.variable(var).ok_or_else(|| {
                     SessionError::runtime(111, format!("variable {var} not found"))
                 })?;
-                let mut cl_index: HashMap<String, usize> = HashMap::new();
-                let mut cl_of = Vec::with_capacity(n);
-                for &r in kept_rows {
-                    let key = match col.data().get(r) {
-                        Some(StataValue::Numeric(StataNum::Finite(v))) => {
-                            let canonical = if v == 0.0 { 0.0_f64 } else { v };
-                            format!("n{:?}", canonical.to_bits())
-                        }
-                        Some(other) => format!("s{other:?}"),
-                        None => String::new(),
-                    };
-                    let next = cl_index.len();
-                    cl_of.push(*cl_index.entry(key).or_insert(next));
-                }
+                let (cl_of, n_cl) = if *var == panel {
+                    (group_of.clone(), n_g)
+                } else {
+                    number_cells(col.data(), kept_rows)
+                };
                 // Panels must be nested within clusters unless `nonest` is specified.
                 if !nonest {
                     let mut panel_cluster: Vec<Option<usize>> = vec![None; n_g];
@@ -1587,7 +1587,6 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                         }
                     }
                 }
-                let n_cl = cl_index.len();
                 let g = n_cl as f64;
                 // A single cluster carries no between-cluster information: the sandwich is zero
                 // (Stata 19.5 posts a zero/rounding-level `e(V)`, observed black-box) instead of
@@ -1784,18 +1783,18 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                 // centered Gram + automatic TSQR fallback (zero `n * p` dense matrix copy). Behind
                 // `nonest` and `dfadj` it takes back every regressor that varies within panels, even
                 // one that is collinear there.
-                let pooled_data: Vec<&[f64]> = if legacy {
-                    let varying: Vec<&[f64]> = sweep_slots(&cand_xc_slices, w_opt, mp_threads)
-                        .into_iter()
-                        .map(|i| raw_cols[i + 1])
-                        .collect();
-                    let kept = screen(&varying, true, COLLINEAR_TOL)?.kept_slots;
-                    kept.into_iter().map(|slot| varying[slot]).collect()
+                let raw = |slots: &[usize]| -> Vec<&[f64]> {
+                    slots.iter().map(|&slot| raw_cols[slot + 1]).collect()
+                };
+                let pooled_slots: Vec<usize> = if legacy {
+                    let varying = sweep_slots(&cand_xc_slices, w_opt, mp_threads);
+                    let kept = screen(&raw(&varying), true, COLLINEAR_TOL)?.kept_slots;
+                    kept.into_iter().map(|at| varying[at]).collect()
                 } else {
-                    slope_data.clone()
+                    kept_slots
                 };
                 let (bp_slopes, _, bp_x_means, bp_y_mean, _) = solve_wls_gram_normal_eq_or_tsqr(
-                    &pooled_data,
+                    &raw(&pooled_slots),
                     &y,
                     w_opt,
                     true,
@@ -1811,7 +1810,11 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                             .zip(&bp_slopes)
                             .map(|(&xm, &b)| b * xm)
                             .sum::<f64>();
-                    let fit = linear_fit_with_threads(n, &pooled_data, &bp_slopes, a_p, mp_threads);
+                    let columns = pooled_slots.iter().map(|&slot| candidate_cols[slot]);
+                    let columns: Vec<ColumnRef> = columns
+                        .map(|c| expanded.full_columns[c].as_column().expect("active column"))
+                        .collect();
+                    let fit = linear_fit_with_threads(n, &columns, &bp_slopes, a_p, mp_threads);
                     let rss_pooled: f64 = (0..n)
                         .map(|i| {
                             let d = y[i] - fit[i];
@@ -1904,7 +1907,7 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             scalars,
             macros,
             extra_matrices,
-            esample: sample.kept_mask(),
+            esample: Vec::new(),
             design: expanded.spec,
             absorbed_fe: vec![panel_effects(&panel, &group_values, &u_g)],
             absorbed_constant_shift: 0.0,
@@ -1915,7 +1918,7 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             anova_state: None,
         }
     };
-    result.publish_owned_with_display(session, level, display)
+    publish(result, &sample, session, level, display)
 }
 
 /// Between-effects panel estimator (`xtreg ..., be [wls]`).
@@ -1954,22 +1957,8 @@ fn exec_xtreg_be(
         let kept_rows = sample.kept_rows();
         let y = extract_numeric_cow(ds, &depvar, kept_rows)?;
         let panel_vals = extract_numeric_cow(ds, panel, kept_rows)?;
-        let mut group_of: Vec<usize> = Vec::with_capacity(n);
-        let mut group_index: HashMap<u64, usize> = HashMap::new();
-        let mut group_values: Vec<f64> = Vec::new();
-        for &v in panel_vals.iter() {
-            let key = if v == 0.0 {
-                0.0_f64.to_bits()
-            } else {
-                v.to_bits()
-            };
-            let next = group_index.len();
-            let g = *group_index.entry(key).or_insert_with(|| {
-                group_values.push(v);
-                next
-            });
-            group_of.push(g);
-        }
+        let (group_of, first_row) = number_groups(&panel_vals);
+        let group_values: Vec<f64> = first_row.iter().map(|&i| panel_vals[i]).collect();
         let n_g = group_values.len();
         if n_g < 2 || n < 3 {
             return Err(SessionError::runtime(2001, "insufficient observations"));
@@ -1995,10 +1984,15 @@ fn exec_xtreg_be(
 
         let mut x_means: Vec<Vec<f64>> = Vec::with_capacity(candidate_cols.len());
         for &c in &candidate_cols {
-            let col = expanded.full_columns[c].as_slice().expect("active slice");
+            let col = expanded.full_columns[c].as_column().expect("active column");
             let mut sums = vec![0.0; n_g];
-            for i in 0..n {
-                sums[group_of[i]] += col[i];
+            if let Some((rows, values)) = col.listed(0, n) {
+                // Adding the zeros of the other rows would change nothing.
+                for_each_listed(rows, values, |row, x| sums[group_of[row]] += x);
+            } else {
+                for (&g, x) in group_of.iter().zip(col.whole()) {
+                    sums[g] += x;
+                }
             }
             for g in 0..n_g {
                 sums[g] /= t_f[g];
@@ -2018,7 +2012,7 @@ fn exec_xtreg_be(
         let wt = |g: usize| w_be_opt.map_or(1.0, |ws| ws[g]);
         let all_means: Vec<&[f64]> = x_means.iter().map(Vec::as_slice).collect();
         let between = stream_centered_gram(&all_means, None, w_be_opt, threads, &cancel)?;
-        let basis = largest_norm_basis(between.gram.clone(), all_means.len());
+        let basis = largest_norm_basis(&between.gram, all_means.len());
         let basis_cols: Vec<usize> = basis.iter().map(|&s| candidate_cols[s]).collect();
         let xm_slices: Vec<&[f64]> = basis.iter().map(|&s| x_means[s].as_slice()).collect();
         let sol = solve_ols_pivoted(
@@ -2058,14 +2052,9 @@ fn exec_xtreg_be(
         let sw_b: f64 = w_be_opt.map_or(n_g as f64, |ws| ws.iter().sum());
         let mut rss_b = 0.0;
         let mut tss_b = 0.0;
-        let mut xb_b = vec![0.0; n_g];
+        let xb_b = stata_linear_fit(n_g, &kept_xm, &b_slopes, cons);
         for g in 0..n_g {
-            let fit = kept_xm
-                .iter()
-                .zip(&b_slopes)
-                .fold(0.0, |acc, (col, &bj)| acc + bj * col[g])
-                + cons;
-            xb_b[g] = fit;
+            let fit = xb_b[g];
             let wg = wt(g);
             let r = y_m[g] - fit;
             let dy = y_m[g] - ym_bar;
@@ -2088,9 +2077,9 @@ fn exec_xtreg_be(
         v_centered[p * p - 1] = s2_b / sw_b;
         let v_solver = reparametrize_cons(&v_centered, &xm_bar);
 
-        let slope_data: Vec<&[f64]> = slope_cols
+        let slope_data: Vec<ColumnRef> = slope_cols
             .iter()
-            .map(|&c| expanded.full_columns[c].as_slice().expect("active slice"))
+            .map(|&c| expanded.full_columns[c].as_column().expect("active column"))
             .collect();
         let xb_o = stata_linear_fit(n, &slope_data, &b_slopes, cons);
         let y_w: Vec<f64> = (0..n).map(|i| y[i] - y_m[group_of[i]]).collect();
@@ -2230,7 +2219,7 @@ fn exec_xtreg_be(
             scalars,
             macros,
             extra_matrices,
-            esample: sample.kept_mask(),
+            esample: Vec::new(),
             design: expanded.spec,
             absorbed_fe: vec![panel_effects(panel, &group_values, &u_g)],
             absorbed_constant_shift: 0.0,
@@ -2241,7 +2230,25 @@ fn exec_xtreg_be(
             anova_state: None,
         }
     };
-    result.publish_owned_with_display(session, level, display)
+    publish(result, &sample, session, level, display)
+}
+
+/// The columns of the outcome and the regressors, if the regressors are different variables of the data
+/// without operators, and few enough for one bit each.
+fn plain_columns(ds: &StataDataset, depvar: &str, rhs: &ParsedTermList) -> Option<Vec<usize>> {
+    const MOST: usize = 31;
+    let mut columns = vec![ds.variable_index(depvar)?];
+    for term in &rhs.terms {
+        let [FactorAtom::Continuous { var, omitted, .. }] = term.atoms.as_slice() else {
+            return None;
+        };
+        let column = ds.variable_index(var)?;
+        if *omitted || columns[1..].contains(&column) || columns.len() == MOST {
+            return None;
+        }
+        columns.push(column);
+    }
+    Some(columns)
 }
 
 /// Random-effects GLS panel estimator (`xtreg ... [, re sa theta vce(conventional|robust|cluster)]`).
@@ -2278,7 +2285,14 @@ fn exec_xtreg_re(
     // unlike the other models: levels absent from the sample stay in `e(b)` as omitted columns.
     // (A regressor such as `i.id` still requires the panel variable.)
     role.required_numeric_vars.remove(0);
-    let wide_sample = Some(unrestricted_sample(session, &mut role)?).filter(|w| w.n_kept() > n);
+    // For plain regressors the outcome of this check is the same in every group of a loop.
+    let plain = plain_columns(session.dataset(), &depvar, &parsed_rhs);
+    let known = (plain.as_deref())
+        .and_then(|columns| recall(session.dataset(), Question::Independent, columns));
+    let wide_sample = match known {
+        Some(_) => None,
+        None => Some(unrestricted_sample(session, &mut role)?).filter(|w| w.n_kept() > n),
+    };
     let threads = session.processors();
     let cancel = session.cancel_token().clone();
 
@@ -2287,24 +2301,8 @@ fn exec_xtreg_re(
         let kept_rows = sample.kept_rows();
         let y = extract_numeric_cow(ds, &depvar, kept_rows)?;
         let panel_vals = extract_numeric_cow(ds, panel, kept_rows)?;
-        let mut group_of: Vec<usize> = Vec::with_capacity(n);
-        let mut group_index: HashMap<u64, usize> = HashMap::new();
-        let mut group_values: Vec<f64> = Vec::new();
-        let mut pivot_of: Vec<usize> = Vec::new();
-        for (i, &v) in panel_vals.iter().enumerate() {
-            let key = if v == 0.0 {
-                0.0_f64.to_bits()
-            } else {
-                v.to_bits()
-            };
-            let next = group_index.len();
-            let g = *group_index.entry(key).or_insert_with(|| {
-                group_values.push(v);
-                pivot_of.push(i);
-                next
-            });
-            group_of.push(g);
-        }
+        let (group_of, pivot_of) = number_groups(&panel_vals);
+        let group_values: Vec<f64> = pivot_of.iter().map(|&i| panel_vals[i]).collect();
         let n_g = group_values.len();
         if n_g < 2 {
             return Err(SessionError::runtime(2001, "insufficient observations"));
@@ -2314,33 +2312,6 @@ fn exec_xtreg_re(
             panel_n[g] += 1;
         }
         let t_f: Vec<f64> = panel_n.iter().map(|&c| c as f64).collect();
-        // Pivoted two-pass panel mean and within deviations (exact 0.0 within-panel
-        // deviation for any time-invariant column, even for non-binary-exact floats like 0.1).
-        let panel_mean_and_within = |col: &[f64]| -> (Vec<f64>, Vec<f64>) {
-            let mut gsum = vec![0.0; n_g];
-            for i in 0..n {
-                let g = group_of[i];
-                gsum[g] += col[i] - col[pivot_of[g]];
-            }
-            let mut gdev: Vec<f64> = gsum.iter().zip(&t_f).map(|(s, &tg)| s / tg).collect();
-            let mut gcorr = vec![0.0; n_g];
-            for i in 0..n {
-                let g = group_of[i];
-                gcorr[g] += (col[i] - col[pivot_of[g]]) - gdev[g];
-            }
-            for (d, (c, &tg)) in gdev.iter_mut().zip(gcorr.iter().zip(&t_f)) {
-                *d += c / tg;
-            }
-            let means: Vec<f64> = (0..n_g).map(|g| col[pivot_of[g]] + gdev[g]).collect();
-            let within: Vec<f64> = (0..n)
-                .map(|i| {
-                    let g = group_of[i];
-                    (col[i] - col[pivot_of[g]]) - gdev[g]
-                })
-                .collect();
-            (means, within)
-        };
-        let (y_m, y_w) = panel_mean_and_within(&y);
 
         let design_sample = wide_sample.as_ref().unwrap_or(&sample);
         let mut expanded = expand_design_matrix_borrowed(ds, design_sample, &parsed_rhs, "", true)?;
@@ -2355,29 +2326,41 @@ fn exec_xtreg_re(
         // The first check sweeps the raw cross products in this order behind `_cons` and the
         // outcome: a column goes when too little of its sum of squares is left (`1e4 + runiform()`,
         // `year^2` after `year`, the outcome itself), and it goes from every later step too.
-        let wide_y = extract_numeric_cow(ds, &depvar, design_sample.kept_rows())?;
-        let cols: Vec<&[f64]> = std::iter::once(wide_y.as_ref())
-            .chain(
-                (candidate_cols.iter())
-                    .map(|&c| expanded.full_columns[c].as_slice().expect("active slice")),
-            )
-            .collect();
-        let screen = screen_collinear_sequential(
-            &cols,
-            design_sample.n_kept(),
-            None,
-            None,
-            true,
-            false,
-            COLLINEAR_TOL,
-            threads,
-            &cancel,
-        )?;
-        if !screen.kept_slots.contains(&0) {
+        let kept_slots: Vec<usize> = if let Some(known) = known {
+            let slots = 0..=candidate_cols.len();
+            slots.filter(|slot| (known >> slot) & 1 == 1).collect()
+        } else {
+            let wide_y = extract_numeric_cow(ds, &depvar, design_sample.kept_rows())?;
+            let cols: Vec<&[f64]> = std::iter::once(wide_y.as_ref())
+                .chain(
+                    (candidate_cols.iter())
+                        .map(|&c| expanded.full_columns[c].as_slice().expect("active slice")),
+                )
+                .collect();
+            let screen = screen_collinear_sequential(
+                &cols,
+                design_sample.n_kept(),
+                None,
+                None,
+                true,
+                false,
+                COLLINEAR_TOL,
+                threads,
+                &cancel,
+            )?;
+            let mut slots = screen.kept_slots;
+            slots.retain(|&s| s == 0 || above_sweep_floor(cols[s], None));
+            if let Some(columns) = &plain {
+                let known = slots.iter().fold(0, |known, slot| known | (1 << slot));
+                remember(ds, Question::Independent, columns, known);
+            }
+            slots
+        };
+        if !kept_slots.contains(&0) {
             return Err(SessionError::runtime(2000, "no observations"));
         }
-        let mut kept: Vec<usize> = (screen.kept_slots.iter())
-            .filter(|&&s| s > 0 && above_sweep_floor(cols[s], None))
+        let mut kept: Vec<usize> = (kept_slots.iter())
+            .filter(|&&s| s > 0)
             .map(|&s| candidate_cols[s - 1])
             .collect();
         kept.sort_unstable();
@@ -2399,20 +2382,37 @@ fn exec_xtreg_re(
             }
         }
 
-        // Compute panel means and within deviations for every candidate column.
-        let mut x_means: Vec<Vec<f64>> = Vec::with_capacity(candidate_cols.len());
-        let mut x_within: Vec<Vec<f64>> = Vec::with_capacity(candidate_cols.len());
-        for &c in &candidate_cols {
-            let col = expanded.full_columns[c].as_slice().expect("active slice");
-            let (means, within) = panel_mean_and_within(col);
-            x_means.push(means);
-            x_within.push(within);
-        }
+        // Panel means and within deviations of the outcome and every candidate column, in two passes
+        // from the first value of the panel: a column that does not vary in time has deviations of
+        // exactly 0.0, even for values like 0.1.
+        let groups = Groups {
+            of_row: &group_of,
+            first_row: &pivot_of,
+            weights: None,
+            weight_of_group: &t_f,
+            weight: n as f64,
+        };
+        let raw_cols: Vec<&[f64]> = std::iter::once(y.as_ref())
+            .chain(
+                (candidate_cols.iter())
+                    .map(|&c| expanded.full_columns[c].as_slice().expect("active slice")),
+            )
+            .collect();
+        let mut distances =
+            side_by_side(n, &raw_cols, threads, |columns| groups.distances(columns));
+        let Distances {
+            group_means: y_m,
+            values: y_w,
+        } = distances.remove(0);
+        let (x_means, x_within): (Vec<Vec<f64>>, Vec<Vec<f64>>) = distances
+            .into_iter()
+            .map(|x| (x.group_means, x.values))
+            .unzip();
 
         // Step 1: Within estimator for sigma_e^2.
         let xw_slices: Vec<&[f64]> = x_within.iter().map(Vec::as_slice).collect();
         let within_gram = stream_uncentered_gram(&xw_slices, None, None, threads, &cancel)?.gram;
-        let w_kept = largest_norm_basis(within_gram, xw_slices.len());
+        let w_kept = largest_norm_basis(&within_gram, xw_slices.len());
         let k_w = w_kept.len();
         let df_w = n as f64 - n_g as f64 - k_w as f64;
         if df_w <= 0.0 {
@@ -2437,7 +2437,7 @@ fn exec_xtreg_re(
         // and Swamy-Arora `sa`, matching black-box Stata 19.5 on unbalanced panels).
         let all_means: Vec<&[f64]> = x_means.iter().map(Vec::as_slice).collect();
         let between = stream_centered_gram(&all_means, None, None, threads, &cancel)?;
-        let b_kept = largest_norm_basis(between.gram, all_means.len());
+        let b_kept = largest_norm_basis(&between.gram, all_means.len());
         let k_b = b_kept.len();
         let df_b = n_g as f64 - k_b as f64 - 1.0;
         let s2_u = if df_b > 0.0 {
@@ -2445,15 +2445,11 @@ fn exec_xtreg_re(
             let (bb, _, xm_bar, ym_bar, _) =
                 solve_wls_gram_normal_eq_or_tsqr(&kept_xm, &y_m, None, true, threads, &cancel)?;
             let bc = ym_bar - xm_bar.iter().zip(&bb).map(|(m, b)| m * b).sum::<f64>();
+            let fit = stata_linear_fit(n_g, &kept_xm, &bb, bc);
             if sa {
                 let rss_bw: f64 = (0..n_g)
                     .map(|g| {
-                        let fit = kept_xm
-                            .iter()
-                            .zip(&bb)
-                            .fold(0.0, |acc, (col, &bj)| acc + bj * col[g])
-                            + bc;
-                        let r = y_m[g] - fit;
+                        let r = y_m[g] - fit[g];
                         t_f[g] * r * r
                     })
                     .sum();
@@ -2496,12 +2492,7 @@ fn exec_xtreg_re(
             } else {
                 let rss_b: f64 = (0..n_g)
                     .map(|g| {
-                        let fit = kept_xm
-                            .iter()
-                            .zip(&bb)
-                            .fold(0.0, |acc, (col, &bj)| acc + bj * col[g])
-                            + bc;
-                        let r = y_m[g] - fit;
+                        let r = y_m[g] - fit[g];
                         r * r
                     })
                     .sum();
@@ -2530,50 +2521,32 @@ fn exec_xtreg_re(
             })
             .collect();
         // Rows with a missing cluster value stay in every step above but leave the GLS regression.
-        let cl_keys: Option<Vec<Option<String>>> = match vce {
+        let clusters: Option<(Vec<Option<usize>>, usize)> = match vce {
             XtVce::Conventional => None,
             XtVce::Cluster { var, .. } => {
                 let col = ds.variable(var).ok_or_else(|| {
                     SessionError::runtime(111, format!("variable {var} not found"))
                 })?;
-                let key = |&r: &usize| match col.data().get(r) {
-                    Some(StataValue::Numeric(StataNum::Finite(v))) => {
-                        Some(format!("n{:?}", (v + 0.0).to_bits()))
-                    }
-                    Some(StataValue::Str(v)) if !v.is_empty() => Some(format!("s{v}")),
-                    _ => None,
-                };
-                Some(kept_rows.iter().map(key).collect())
+                Some(number_clusters(col.data(), kept_rows))
             }
         };
         let gls_rows: Vec<usize> = (0..n)
-            .filter(|&i| cl_keys.as_ref().is_none_or(|k| k[i].is_some()))
+            .filter(|&i| clusters.as_ref().is_none_or(|(of, _)| of[i].is_some()))
             .collect();
         let n_gls = gls_rows.len();
         if n_gls == 0 {
             return Err(SessionError::runtime(2000, "no observations"));
         }
-        let y_star: Vec<f64> = gls_rows
-            .iter()
-            .map(|&i| {
-                let g = group_of[i];
-                y[i] - theta[g] * y_m[g]
-            })
-            .collect();
+        // The column without the share `theta` of its panel means.
+        let transformed = |col: &[f64], means: &[f64]| -> Vec<f64> {
+            let shift: Vec<f64> = theta.iter().zip(means).map(|(t, m)| t * m).collect();
+            let rows = gls_rows.iter();
+            rows.map(|&i| col[i] - shift[group_of[i]]).collect()
+        };
+        let y_star = transformed(&y, &y_m);
         let c_star: Vec<f64> = gls_rows.iter().map(|&i| 1.0 - theta[group_of[i]]).collect();
-        let x_star: Vec<Vec<f64>> = candidate_cols
-            .iter()
-            .enumerate()
-            .map(|(slot, &c)| {
-                let col = expanded.full_columns[c].as_slice().expect("active slice");
-                gls_rows
-                    .iter()
-                    .map(|&i| {
-                        let g = group_of[i];
-                        col[i] - theta[g] * x_means[slot][g]
-                    })
-                    .collect()
-            })
+        let x_star: Vec<Vec<f64>> = (raw_cols[1..].iter().zip(&x_means))
+            .map(|(col, means)| transformed(col, means))
             .collect();
 
         // The GLS regression resolves what collinearity is left by pivoting on the largest remaining
@@ -2582,7 +2555,7 @@ fn exec_xtreg_re(
         let mut gls_cols: Vec<&[f64]> = x_star.iter().map(Vec::as_slice).collect();
         gls_cols.push(&c_star);
         let gls_gram = stream_uncentered_gram(&gls_cols, None, None, threads, &cancel)?.gram;
-        let mut kept_slope_slots = largest_norm_basis(gls_gram, gls_cols.len());
+        let mut kept_slope_slots = largest_norm_basis(&gls_gram, gls_cols.len());
         let kept_cons = kept_slope_slots.pop_if(|s| *s == x_star.len()).is_some();
         for (slot, &c) in candidate_cols.iter().enumerate() {
             if !kept_slope_slots.contains(&slot) {
@@ -2634,22 +2607,15 @@ fn exec_xtreg_re(
                 (bread.iter().map(|v| v * s2).collect::<Vec<f64>>(), None)
             }
             XtVce::Cluster { var, .. } => {
-                let keys = cl_keys.as_deref().unwrap_or_default();
+                let (of_row, n_cl) = clusters.unwrap_or_default();
                 // A missing cluster value counts as a value of its own in the nesting check.
-                if !nonest && (0..n).any(|i| keys[i] != keys[pivot_of[group_of[i]]]) {
+                if !nonest && (0..n).any(|i| of_row[i] != of_row[pivot_of[group_of[i]]]) {
                     return Err(SessionError::runtime(
                         498,
                         "panels are not nested within clusters",
                     ));
                 }
-                let mut cl_index: HashMap<&str, usize> = HashMap::new();
-                let cl_of: Vec<usize> = (keys.iter().flatten())
-                    .map(|key| {
-                        let next = cl_index.len();
-                        *cl_index.entry(key).or_insert(next)
-                    })
-                    .collect();
-                let n_cl = cl_index.len();
+                let cl_of: Vec<usize> = of_row.into_iter().flatten().collect();
                 let g = n_cl as f64;
                 let v = if n_cl <= 1 {
                     vec![0.0; p * p]
@@ -2683,9 +2649,9 @@ fn exec_xtreg_re(
         };
 
         // R-squared (within, between, overall) and BLUP random effects u_i.
-        let slope_data: Vec<&[f64]> = slope_cols
+        let slope_data: Vec<ColumnRef> = slope_cols
             .iter()
-            .map(|&c| expanded.full_columns[c].as_slice().expect("active slice"))
+            .map(|&c| expanded.full_columns[c].as_column().expect("active column"))
             .collect();
         let xb_o = stata_linear_fit(n, &slope_data, beta_slopes, cons);
         let xb_b: Vec<f64> = (0..n_g)
@@ -2882,7 +2848,7 @@ fn exec_xtreg_re(
             scalars,
             macros,
             extra_matrices,
-            esample: sample.kept_mask(),
+            esample: Vec::new(),
             design: expanded.spec,
             absorbed_fe: vec![panel_effects(panel, &group_values, &u_g)],
             absorbed_constant_shift: 0.0,
@@ -2893,7 +2859,7 @@ fn exec_xtreg_re(
             anova_state: None,
         }
     };
-    result.publish_owned_with_display(session, level, display)
+    publish(result, &sample, session, level, display)
 }
 
 /// `predict [type] newvar [if] [in] [, xb u e ue xbu]` after `xtreg, fe`.
@@ -2980,30 +2946,22 @@ fn predict_xtreg_inner(
     let mut col = ColumnData::empty_of_type(storage, n_obs);
     let mut missing = 0usize;
     let effects = (est.absorbed_fe.first()).map(|fe| AbsorbedFeRows::new(fe, session.dataset()));
+    let depvar = session.dataset().variable(&est.depvar);
+    let depvar = depvar.map(StataVariable::data);
+    let mut rows = XbRows::new(&est.design, session.dataset(), b_eq1, true);
+    let covariance = Covariance::new(&est.v, p_full);
+    let eq1: Vec<usize> = (0..p_eq1).collect();
+    let mut x = Vec::new();
     for (row, &selected) in mask.iter().enumerate().take(n_obs) {
         let value = if !selected {
             None
         } else if stat == "stdp" {
-            let xrow = est
-                .design
-                .evaluate_row(session.dataset(), row, UnseenLevelPolicy::Zero)?;
-            xrow.and_then(|xv| {
-                let mut quad = 0.0;
-                for r in 0..p_eq1 {
-                    let xr = xv[r];
-                    if xr == 0.0 {
-                        continue;
-                    }
-                    for (c, &xc) in xv.iter().enumerate().take(p_eq1) {
-                        quad += xr * est.v[r * p_full + c] * xc;
-                    }
-                }
-                (quad.is_finite() && quad >= 0.0).then(|| quad.sqrt())
-            })
+            let is_there = rows.nonzeros(row, &mut x)?;
+            let quad = is_there.then(|| covariance.quad_form(&x, &eq1));
+            quad.filter(|quad| quad.is_finite() && *quad >= 0.0)
+                .map(f64::sqrt)
         } else {
-            let xb =
-                est.design
-                    .evaluate_xb(session.dataset(), row, b_eq1, UnseenLevelPolicy::Zero)?;
+            let xb = rows.get(row)?;
             let in_sample = esample.get(row).copied().unwrap_or(false);
             let u = if in_sample {
                 (effects.as_ref())
@@ -3013,11 +2971,7 @@ fn predict_xtreg_inner(
             } else {
                 None
             };
-            let y = match session
-                .dataset()
-                .variable(&est.depvar)
-                .and_then(|v| v.data().get_num(row))
-            {
+            let y = match depvar.and_then(|depvar| depvar.get_num(row)) {
                 Some(StataNum::Finite(v)) => Some(v),
                 _ => None,
             };
@@ -3039,6 +2993,7 @@ fn predict_xtreg_inner(
             _ => missing += 1,
         }
     }
+    drop(rows);
     let ivar = session
         .e_returns()
         .get_macro("ivar")
@@ -3069,6 +3024,157 @@ fn predict_xtreg_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::estimation::design_column::{CellColumn, CellRows};
+
+    fn some_numbers(n: usize) -> Vec<f64> {
+        (0..n)
+            .map(|i| ((i * 7919 + i * i * 31) as f64).sin())
+            .collect()
+    }
+
+    #[test]
+    fn largest_norm_basis_picks_as_a_sweep_of_the_whole_matrix() {
+        let full = |mut gram: Vec<f64>, m: usize| -> Vec<usize> {
+            let base: Vec<f64> = (0..m).map(|j| gram[j * m + j]).collect();
+            let mut kept = vec![false; m];
+            loop {
+                let mut pick: Option<usize> = None;
+                for j in (0..m).filter(|&j| !kept[j]) {
+                    let d = gram[j * m + j];
+                    if d > SWEEP_FLOOR.max(COLLINEAR_TOL * base[j])
+                        && pick.is_none_or(|p| d > gram[p * m + p] * (1.0 + 1e-10))
+                    {
+                        pick = Some(j);
+                    }
+                }
+                let Some(p) = pick else {
+                    return (0..m).filter(|&j| kept[j]).collect();
+                };
+                kept[p] = true;
+                let row = gram[p * m..(p + 1) * m].to_vec();
+                for i in (0..m).filter(|&i| i != p) {
+                    let f = row[i] / row[p];
+                    for (k, r) in row.iter().enumerate() {
+                        gram[i * m + k] -= f * r;
+                    }
+                }
+            }
+        };
+        let mut dropped = 0;
+        for (n, m) in [(9, 1), (40, 7), (12, 20), (300, 45)] {
+            for kind in 0..4 {
+                let mut cols: Vec<Vec<f64>> =
+                    some_numbers(n * m).chunks(n).map(<[f64]>::to_vec).collect();
+                // Dummies of every row, sums of other columns, columns that nearly are such sums.
+                for (j, i) in (0..m).flat_map(|j| (0..n).map(move |i| (j, i))) {
+                    let (first, second) = (cols[0][i], cols[m / 2][i]);
+                    match (kind, j % 3) {
+                        (1, 1..) => cols[j][i] = f64::from(u8::from(i % (m + 1) == j)),
+                        (2, 2) => cols[j][i] = first + second,
+                        (3, 2) => cols[j][i] = first * 1e-4 + cols[j][i] * 1e-8,
+                        _ => {}
+                    }
+                }
+                let cell = |a: usize, b: usize| -> f64 {
+                    cols[a].iter().zip(&cols[b]).map(|(x, y)| x * y).sum()
+                };
+                let gram: Vec<f64> = (0..m * m).map(|at| cell(at / m, at % m)).collect();
+                let kept = largest_norm_basis(&gram, m);
+                dropped += m - kept.len();
+                assert_eq!(kept, full(gram, m), "{n} rows, {m} columns, kind {kind}");
+            }
+        }
+        assert!(dropped > 20, "{dropped}");
+        assert_eq!(largest_norm_basis(&[], 0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn parallel_fit_preserves_listed_rows_across_blocks() {
+        let n = 36_867;
+        let cells: Vec<_> = (0..n)
+            .map(|i| match i % 5 {
+                c @ 0..=2 => c as u32,
+                _ => CellRows::NO_CELL,
+            })
+            .collect();
+        let x = some_numbers(n);
+        let b = [0.25, -0.7, 1.0];
+        let term = std::sync::Arc::new(CellRows::new(&cells, b.len(), Some(&|i| x[i])));
+        let columns: Vec<_> = (0..b.len())
+            .map(|j| CellColumn::new(term.clone(), j))
+            .collect();
+        let listed: Vec<_> = columns.iter().map(ColumnRef::from).collect();
+        for threads in [1, 3] {
+            let fit = linear_fit_with_threads(n, &listed, &b, 0.3, threads);
+            for (i, &value) in fit.iter().enumerate() {
+                let expected = b.get(cells[i] as usize).map_or(0.3, |bj| bj * x[i] + 0.3);
+                assert_eq!(
+                    value.to_bits(),
+                    expected.to_bits(),
+                    "row {i}, {threads} threads"
+                );
+            }
+            assert!(!columns.iter().any(CellColumn::is_written_out));
+        }
+    }
+
+    #[test]
+    fn a_listed_column_gives_the_fit_of_the_written_out_one() {
+        let (n, k) = (2500, 7);
+        let cells: Vec<u32> = (0..n as u32).map(|i| i * i % 11).collect();
+        let cells: Vec<u32> = (cells.iter())
+            .map(|&c| if c < k { c } else { CellRows::NO_CELL })
+            .collect();
+        let x = some_numbers(n);
+        for value in [None, Some(&(|i: usize| x[i]) as &dyn Fn(usize) -> f64)] {
+            let term = std::sync::Arc::new(CellRows::new(&cells, k as usize, value));
+            for b in [
+                some_numbers(7),
+                vec![1.0, -0.0, f64::INFINITY, 1e300, 0.0, -1.0, 3.0],
+            ] {
+                let columns: Vec<CellColumn> = (0..k as usize)
+                    .map(|c| CellColumn::new(term.clone(), c))
+                    .collect();
+                let listed: Vec<ColumnRef> = columns.iter().map(ColumnRef::from).collect();
+                let bits = |fit: Vec<f64>| fit.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                let found = stata_linear_fit(n, &listed, &b, 0.3);
+                assert_eq!(columns.iter().any(CellColumn::is_written_out), b[0] == 1.0);
+                let whole: Vec<&[f64]> = columns.iter().map(CellColumn::whole).collect();
+                let wanted: Vec<f64> = (0..n)
+                    .map(|i| (0..k as usize).fold(0.0, |sum, j| sum + b[j] * whole[j][i]) + 0.3)
+                    .collect();
+                let is_missing = |v: &u64| f64::from_bits(*v).is_nan();
+                for (a, b) in bits(found).iter().zip(&bits(wanted)) {
+                    assert!(a == b || is_missing(a) && is_missing(b));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_quick_look_at_a_column_agrees_with_its_sum_of_squares() {
+        let x = some_numbers(1003);
+        for size in [
+            0.0, 1e-170, 1e-12, 1e-11, 1e-10, 3e-10, 1e-8, 1.0, 1e99, 1e160,
+        ] {
+            for level in [0.0, 1.0, 1e8] {
+                let mut col: Vec<f64> = x.iter().map(|x| level + x * size).collect();
+                assert_eq!(
+                    above_sweep_floor(&col, None),
+                    centered_ss(&col, None) > SWEEP_FLOOR
+                );
+                // Only the last value differs from the others.
+                col.fill(level);
+                *col.last_mut().unwrap() += size;
+                assert_eq!(
+                    above_sweep_floor(&col, None),
+                    centered_ss(&col, None) > SWEEP_FLOOR
+                );
+            }
+        }
+        assert!(!above_sweep_floor(&[1.0, f64::NAN, 2.0], None));
+        assert!(!above_sweep_floor(&[], None));
+    }
 
     #[test]
     fn parallel_screen_keeps_weighted_columns_in_order() {
@@ -3097,7 +3203,7 @@ mod tests {
         let parallel = linear_fit_with_threads(n, &cols, &slopes, 0.125, 3);
         assert_eq!(parallel, serial);
         assert_eq!(
-            linear_fit_with_threads(n, &[], &[], 0.125, 3),
+            linear_fit_with_threads(n, &[] as &[&[f64]], &[], 0.125, 3),
             vec![0.125; n]
         );
     }
@@ -3266,6 +3372,91 @@ mod tests {
         match session.e_returns().get_scalar(name) {
             Some(crate::session::StataScalar::Float(v)) => *v,
             _ => f64::NAN,
+        }
+    }
+
+    /// `re` checks the regressors over all rows once and then knows the answer for other groups, until
+    /// the data change.
+    #[test]
+    fn the_first_check_of_re_is_the_same_whether_its_answer_is_known_or_not() {
+        let data = "set obs 2000\ngenerate g = ceil(_n / 100)\ngenerate id = mod(_n, 9)\n\
+                    generate double x = sin(_n * 1.7)\ngenerate double z = cos(_n * 0.9) + id\n\
+                    generate double same = 2 * x + 1\ngenerate double late = x * (g > 12)\n\
+                    generate double y = x + z + sin(_n * id)\nreplace z = . if mod(_n, 13) == 0\n\
+                    xtset id\n";
+        let steps = [
+            "xtreg y x z if g == 3, re",
+            "xtreg y x z if g == 4, re",
+            "xtreg y same z x if g == 4, re",
+            "xtreg y same z x if g == 5, re vce(robust)",
+            "xtreg y x same z if g == 5, re",
+            "xtreg y x late if g == 5, re",
+            "xtreg y x late if g == 15, re",
+            "replace same = same + z if g == 7",
+            "xtreg y x same z if g == 5, re",
+            "replace x = 5",
+            "xtreg y x same z if g == 5, re",
+            "xtreg y x z z if g == 6, re",
+            "replace y = 1",
+            "capture xtreg y same z if g == 6, re",
+        ];
+        let mut session = run_fit(data);
+        for (at, step) in steps.iter().enumerate() {
+            crate::runtime::execute_source(&mut session, "xtreg_unit", step, None).unwrap();
+            let changes = steps[..at]
+                .iter()
+                .filter(|step| step.starts_with("replace"));
+            let changes: String = changes.map(|step| format!("{step}\n")).collect();
+            let script = format!("{data}{changes}{step}");
+            let of = |session: &StataSession| {
+                let matrix = |name| session.e_returns().get_matrix(name).cloned();
+                (session.last_rc(), matrix("b"), matrix("V"))
+            };
+            // Another thread knows none of the answers.
+            let fresh = std::thread::spawn(move || of(&run_fit(&script)));
+            let (rc, b, v) = fresh.join().unwrap();
+            if step.starts_with("xtreg") {
+                assert!(b.is_some(), "{step}");
+                assert_eq!(of(&session), (rc, b, v), "{step}");
+            }
+            assert_eq!(session.last_rc(), rc, "{step}");
+        }
+    }
+
+    /// The marks of `e(sample)` wait for the end of a `by` loop. Then they are those of the last group
+    /// with a fit, whether later groups have too few rows or none, and the model can be used as after
+    /// a call for that group alone.
+    #[test]
+    fn a_by_loop_leaves_the_sample_of_the_last_group_with_a_fit() {
+        let data = "clear\nset obs 240\ngenerate g = ceil(_n / 40)\ngenerate id = mod(_n, 5)\n\
+                    generate double x = sin(_n * 1.7)\ngenerate double y = x + id + cos(_n * 2.3)\n\
+                    generate byte k = mod(_n, 3)\nreplace y = . if g == 5\n\
+                    replace y = . if g == 6 & _n > 201\nreplace y = . if mod(_n, 11) == 0\nxtset id\nsort g\n";
+        let uses = "generate byte used = e(sample)\ncapture margins, dydx(x)\nscalar rc = _rc\n\
+                    matrix m = r(b)\nestat summarize\nmatrix s = r(stats)\npredict double u, xb\n";
+        for (options, rhs) in [
+            ("fe", "x i.k"),
+            ("re", "x i.k"),
+            ("be", "x"),
+            ("re vce(robust)", "x"),
+        ] {
+            let of = |command: String| run_fit(&format!("{data}{command}\n{uses}"));
+            let looped = of(format!("by g: xtreg y {rhs}, {options}"));
+            let alone = of(format!("xtreg y {rhs} if g == 4, {options}"));
+            assert_eq!(e_num(&looped, "N"), e_num(&alone, "N"), "{options}");
+            assert_eq!(looped.scalar("rc"), alone.scalar("rc"), "{options}");
+            for name in ["m", "s"] {
+                assert!(alone.matrix(name).is_some(), "{options}, {name}");
+                assert_eq!(looped.matrix(name), alone.matrix(name), "{options}, {name}");
+            }
+            for name in ["used", "u"] {
+                let cells = |session: &StataSession| session.dataset().variable(name).cloned();
+                assert_eq!(cells(&looped), cells(&alone), "{options}, {name}");
+            }
+            let marks =
+                |session: &StataSession| session.active_estimation().map(|e| e.esample.clone());
+            assert_eq!(marks(&looped), marks(&alone), "{options}");
+            assert_eq!(looped.e_sample(), alone.e_sample(), "{options}");
         }
     }
 

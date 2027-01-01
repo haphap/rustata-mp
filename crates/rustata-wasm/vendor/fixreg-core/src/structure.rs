@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 use crate::absorber::fe1_index;
 use crate::error::RfError;
-use crate::par::{CHUNK, Pool, alloc_par, alloc_uninit, alloc_vec, assume_init, chunk_range};
+use crate::par::{CHUNK, Pool, alloc_par, alloc_uninit, alloc_vec, assume_init, chunk_range, held};
 use crate::session::Term;
 
 /// Default total levels of the blocks factored jointly and exactly (dense).
@@ -92,6 +92,12 @@ pub struct Structure {
 }
 
 impl Structure {
+    pub fn bytes(&self) -> usize {
+        let of_blocks = self.blocks.iter().filter_map(|b| b.cells.get()).flat_map(|c| [&c.perm, &c.off]);
+        let lists = [&self.pi, &self.seg_off, &self.cell_codes, &self.parts].into_iter().chain(&self.cell_obs_off).chain(of_blocks);
+        lists.map(held).sum()
+    }
+
     #[inline]
     pub fn cells_of(&self, s: usize) -> Range<usize> {
         self.seg_off[s] as usize..self.seg_off[s + 1] as usize
@@ -427,6 +433,7 @@ pub fn build(terms: &[Term], n: usize, small_limit: usize, pool: &Pool) -> Resul
                     let (segs, base) = (groups[gi] as usize..groups[gi + 1] as usize, row_bounds[gi]);
                     let (k64, k128) = (&mut bufs.k64, &mut bufs.k128);
                     match (&pass.layout, nb) {
+                        (_, 0) => pass.group_alone(segs, base, cnt),
                         (Some(kl), 1) if kl.width <= 32 => pass.group_c::<u64, 1>(segs, base, pis, cnt, cc, k64),
                         (Some(kl), 2) if kl.width <= 32 => pass.group_c::<u64, 2>(segs, base, pis, cnt, cc, k64),
                         (Some(kl), 3) if kl.width <= 32 => pass.group_c::<u64, 3>(segs, base, pis, cnt, cc, k64),
@@ -1044,6 +1051,21 @@ impl SegPass<'_> {
         GroupCells { cells, starts, small_work: work }
     }
 
+    /// The pass without other terms: the rows of a segment are one cell, and in order already.
+    fn group_alone(&self, segs: Range<usize>, base: usize, cnt: &mut [u32]) -> GroupCells {
+        let mut starts = Vec::with_capacity(segs.len());
+        let mut some_join = false;
+        for (s, cnt) in segs.zip(cnt) {
+            let r = self.rows(s, base);
+            *cnt = u32::from(!r.is_empty());
+            if !r.is_empty() {
+                starts.push((base + r.start) as u32);
+            }
+            some_join |= r.len() > 1;
+        }
+        GroupCells { cells: starts.len(), starts: some_join.then_some(starts), small_work: 0 }
+    }
+
     /// Comparator pass (codes wider than 96 bits).
     fn group_cmp(&self, segs: Range<usize>, base: usize, pis: &mut [u32], cnt: &mut [u32], cc: &mut [MaybeUninit<u32>]) -> GroupCells {
         let bc = self.bcodes;
@@ -1198,6 +1220,8 @@ mod tests {
         // Dense small work above the limit (blocks demoted), a single term, no term.
         cases.push((vec![term(codes(n, 2, &mut rng), 2), term(codes(n, 1500, &mut rng), 1500)], vec![4096]));
         cases.push((vec![term(codes(n, 700, &mut rng), 700)], vec![4096]));
+        cases.push((vec![term(codes(n, 700, &mut rng), 900)], vec![4096]));
+        cases.push((vec![term((0..n as u32).rev().map(|c| c + c / 9).collect(), 7000)], vec![4096]));
         cases.push((Vec::new(), vec![4096]));
         // 33-96 bit keys with two and three blocks, and five blocks (generic pass).
         let n = 6000;
@@ -1221,6 +1245,7 @@ mod tests {
         let big = vec![term(codes(n, 20_000, &mut rng), 20_000), term(codes(n, 10, &mut rng), 10), term(codes(n, 5000, &mut rng), 5000)];
         cases.push((sorted(&big), vec![4096]));
         cases.push((big, vec![4096]));
+        cases.push((vec![term(codes(n, 90_000, &mut rng), 90_000)], vec![4096]));
         for (terms, limits) in &cases {
             let n = terms.first().map_or(500, |t| t.codes.len());
             for &limit in limits {

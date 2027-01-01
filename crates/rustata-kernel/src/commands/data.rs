@@ -1,20 +1,23 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::commands::replace_blocks::{Beside, Replacement};
 use crate::commands::{
-    RowSelection, eval_row_mask, eval_row_selection, eval_row_selection_from_ast, extract_if_in,
-    extract_if_in_after_exp, for_each_row_of_mask, is_valid_stata_varname, join_range_spacing,
+    InRange, RowSelection, eval_row_mask, eval_row_selection, eval_row_selection_from_ast,
+    extract_if_in, extract_if_in_after_exp, is_valid_stata_varname, join_range_spacing,
     parse_options, resolve_varlist, split_options,
 };
 use crate::dataset::{
     ColumnData, FixedStrColumn, MAX_FIXED_STR_WIDTH, MAX_STATA_BYTE, MAX_STATA_FLOAT,
     MAX_STATA_INT, MAX_STATA_LONG, MIN_STATA_BYTE, MIN_STATA_FLOAT, MIN_STATA_INT, MIN_STATA_LONG,
-    PackedCol, StataDataset, StataNum, StataStorageType, StataValue, StataVariable, StrLValue,
+    PackedCol, PackedDouble, PackedNum, StataDataset, StataNum, StataStorageType, StataValue,
+    StataVariable, StrLValue,
 };
 use crate::runtime::expr::{
-    BoundEvalCtx, BoundNumExpr, ColumnView, DrawnExpr, Expr, FLAT_BLOCK_LEN, RowBlock, eval_expr,
-    eval_scalar_expr, expr_has_ts_term, parse_expr,
+    BoundEvalCtx, BoundNumExpr, ColumnView, DrawnExpr, Expr, FLAT_BLOCK_LEN, FlatChunk, RowBlock,
+    count_on, eval_expr, eval_scalar_expr, expr_has_ts_term, parse_expr, push_rows,
 };
+use crate::runtime::str_expr::matches::{Regexes, searches, uses_matches};
 use crate::runtime::str_expr::{generate_text, replace_text};
 use crate::session::{SessionError, StataScalar, StataSession};
 
@@ -287,13 +290,19 @@ fn generate_variable(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     let selection = eval_row_selection_from_ast(session, first_cond, in_range.as_ref())?;
     let bound_cond = row_cond.and_then(|cond| BoundNumExpr::compile(cond, session, None, true));
     let n_obs = session.dataset().n_obs();
+    // When `if` is evaluated in turns with the value, so are its regular expressions.
+    let regexes = match row_cond {
+        None => Regexes::new(&ast, &selection, None),
+        Some(_) => Regexes::one_by_one(),
+    };
 
     // Fast path (`OPT-09`): pre-bound numeric expression (including sequential
     // running `sum()`) writing directly into the target `ColumnData` without intermediate
     // `Vec<Option<StataValue>>` boxing or per-row name lookups.
     if row_cond.is_some() == bound_cond.is_some()
-        && let Some((bound, sum_slots)) =
+        && let Some((bound, sum_slots)) = regexes.bind(session, || {
             BoundNumExpr::compile_with_running_sum(&ast, session, None, true)
+        })
     {
         let target_type = match explicit_type {
             Some(GenTypeSpec::Exact(st)) => {
@@ -320,7 +329,9 @@ fn generate_variable(session: &mut StataSession, rest: &str) -> Result<(), Sessi
         Some(GenTypeSpec::AutoStr) | None => None,
     };
     if row_cond.is_none()
-        && let Some((col, missing_count)) = generate_text(session, &ast, storage, &selection)
+        && let Some((col, missing_count)) = regexes.bind(session, || {
+            generate_text(session, &ast, storage, &selection)
+        })
     {
         let new_var = StataVariable::new(var_name, col);
         return add_generated_variable(session, new_var, value_label, opts_raw, missing_count);
@@ -503,7 +514,11 @@ fn generate_position(
 }
 
 #[inline]
-pub(super) fn for_each_selection_chunk(selection: &RowSelection, mut f: impl FnMut(RowBlock<'_>)) {
+pub(super) fn for_each_selection_chunk(
+    selection: &RowSelection,
+    whole_from: usize,
+    mut f: impl FnMut(RowBlock<'_>),
+) {
     match selection {
         RowSelection::All(n) => {
             let mut start = 0usize;
@@ -532,18 +547,36 @@ pub(super) fn for_each_selection_chunk(selection: &RowSelection, mut f: impl FnM
             }
         }
         RowSelection::Mask(mask) => {
-            let mut idx_buf = [0usize; FLAT_BLOCK_LEN];
-            let mut count = 0usize;
-            for_each_row_of_mask(mask, |row| {
-                idx_buf[count] = row;
-                count += 1;
-                if count == FLAT_BLOCK_LEN {
-                    f(RowBlock::Rows(&idx_buf));
-                    count = 0;
+            // The rows of blocks that have few of them are put together.
+            let mut places = [0; 2 * FLAT_BLOCK_LEN];
+            let mut waiting = 0;
+            for (block, flags) in mask.chunks(FLAT_BLOCK_LEN).enumerate() {
+                let first = block * FLAT_BLOCK_LEN;
+                let taken = count_on(flags);
+                if taken == 0 {
+                    continue;
                 }
-            });
-            if count > 0 {
-                f(RowBlock::Rows(&idx_buf[..count]));
+                if taken == flags.len() || taken >= whole_from {
+                    if waiting > 0 {
+                        f(RowBlock::Rows(&places[..waiting]));
+                        waiting = 0;
+                    }
+                    f(if taken == flags.len() {
+                        RowBlock::Contig(first, taken)
+                    } else {
+                        RowBlock::Flagged(first, flags)
+                    });
+                    continue;
+                }
+                waiting = push_rows(first, flags, &mut places, waiting);
+                if waiting >= FLAT_BLOCK_LEN {
+                    f(RowBlock::Rows(&places[..FLAT_BLOCK_LEN]));
+                    places.copy_within(FLAT_BLOCK_LEN..waiting, 0);
+                    waiting -= FLAT_BLOCK_LEN;
+                }
+            }
+            if waiting > 0 {
+                f(RowBlock::Rows(&places[..waiting]));
             }
         }
     }
@@ -592,7 +625,7 @@ fn generate_numeric_column(
                 };
                 let from_raw = $from_raw;
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(rows) = selection.dense()
+                if let Some(rows) = selection.dense(bound.whole_from())
                     && let Some(prep) = &prep
                     && !matches!(bound, BoundNumExpr::Const(_))
                     && let Some((vec, non_missing)) = bound.collect_in_parallel(
@@ -662,13 +695,16 @@ fn generate_numeric_column(
                 match bound {
                     BoundNumExpr::Const(c) => {
                         let cell = c.$conv();
-                        let is_fin = !cell.is_missing();
-                        selection.for_each_row(|row| {
-                            vec[row] = cell;
-                            if is_fin {
-                                non_missing += 1;
-                            }
+                        let values = [0.0; FLAT_BLOCK_LEN];
+                        for_each_selection_chunk(selection, bound.whole_from(), |rows| {
+                            rows.zip_cells(&mut vec, 0, &values[..rows.len()], |slot, _, on| {
+                                *slot = if on { cell } else { *slot };
+                                non_missing += usize::from(on);
+                            });
                         });
+                        if cell.is_missing() {
+                            non_missing = 0;
+                        }
                     }
                     BoundNumExpr::Runiform0 => {
                         selection.for_each_row(|row| {
@@ -681,66 +717,26 @@ fn generate_numeric_column(
                     }
                     BoundNumExpr::RunningSum { inner, .. } if !has_rng && sum_slots == 1 => {
                         let inner_prep = inner.prepare_cols(&ctx);
-                        let mut total = 0.0_f64;
-                        let mut last_group: Option<usize> = None;
+                        let mut sum = crate::runtime::expr::RunningSumState::default();
                         let mut buf = [0.0f64; FLAT_BLOCK_LEN];
-                        for_each_selection_chunk(selection, |chunk| match chunk {
-                            RowBlock::Contig(start, len) => {
-                                inner.eval_block_packed_prepared(
-                                    &inner_prep,
-                                    &ctx,
-                                    start,
-                                    &mut buf[..len],
-                                );
-                                for (i, &raw) in buf[..len].iter().enumerate() {
-                                    let row = start + i;
-                                    let x = if raw <= crate::dataset::MAX_STATA_DOUBLE {
-                                        raw
-                                    } else {
-                                        0.0
-                                    };
-                                    let group_start = ctx.group_bounds(row).map_or(0, |(s, _)| s);
-                                    if last_group == Some(group_start) {
-                                        total += x;
-                                    } else {
-                                        last_group = Some(group_start);
-                                        total = x;
+                        for_each_selection_chunk(selection, usize::MAX, |chunk| {
+                            let buf = &mut buf[..chunk.len()];
+                            match chunk.places() {
+                                FlatChunk::Contig(start) => {
+                                    inner.eval_block_packed_prepared(&inner_prep, &ctx, start, buf);
+                                    ctx.running_sums(start, &mut sum, buf);
+                                }
+                                FlatChunk::Rows(rows) => {
+                                    inner.eval_rows_packed_prepared(&inner_prep, &ctx, rows, buf);
+                                    for (&row, total) in rows.iter().zip(&mut *buf) {
+                                        ctx.running_sums(row, &mut sum, std::slice::from_mut(total));
                                     }
-                                    let cell = StataNum::from_f64(total).$conv();
-                                    if !cell.is_missing() {
-                                        non_missing += 1;
-                                    }
-                                    vec[row] = cell;
                                 }
                             }
-                            RowBlock::Rows(rows) => {
-                                let len = rows.len();
-                                inner.eval_rows_packed_prepared(
-                                    &inner_prep,
-                                    &ctx,
-                                    rows,
-                                    &mut buf[..len],
-                                );
-                                for (&row, &raw) in rows.iter().zip(&buf[..len]) {
-                                    let x = if raw <= crate::dataset::MAX_STATA_DOUBLE {
-                                        raw
-                                    } else {
-                                        0.0
-                                    };
-                                    let group_start = ctx.group_bounds(row).map_or(0, |(s, _)| s);
-                                    if last_group == Some(group_start) {
-                                        total += x;
-                                    } else {
-                                        last_group = Some(group_start);
-                                        total = x;
-                                    }
-                                    let cell = StataNum::from_f64(total).$conv();
-                                    if !cell.is_missing() {
-                                        non_missing += 1;
-                                    }
-                                    vec[row] = cell;
-                                }
-                            }
+                            chunk.zip_cells(&mut vec, 0, buf, |slot, total, _| {
+                                *slot = StataNum::from_f64(total).$conv();
+                                non_missing += usize::from(!slot.is_missing());
+                            });
                         });
                     }
                     _ if sum_slots > 0 && !has_rng => {
@@ -748,42 +744,14 @@ fn generate_numeric_column(
                             vec![crate::runtime::expr::RunningSumState::default(); sum_slots];
                         let sum_prep = bound.prepare_cols(&ctx);
                         let mut buf = [0.0f64; FLAT_BLOCK_LEN];
-                        for_each_selection_chunk(selection, |chunk| match chunk {
-                            RowBlock::Contig(start, len) => {
-                                bound.eval_block_packed_with_sums(
-                                    &sum_prep,
-                                    &ctx,
-                                    Some(&mut sum_states),
-                                    start,
-                                    &mut buf[..len],
-                                );
-                                for (slot, &raw) in
-                                    vec[start..start + len].iter_mut().zip(&buf[..len])
-                                {
-                                    let cell = from_raw(raw);
-                                    if !cell.is_missing() {
-                                        non_missing += 1;
-                                    }
-                                    *slot = cell;
-                                }
-                            }
-                            RowBlock::Rows(rows) => {
-                                let len = rows.len();
-                                bound.eval_rows_packed_with_sums(
-                                    &sum_prep,
-                                    &ctx,
-                                    Some(&mut sum_states),
-                                    rows,
-                                    &mut buf[..len],
-                                );
-                                for (&row, &raw) in rows.iter().zip(&buf[..len]) {
-                                    let cell = from_raw(raw);
-                                    if !cell.is_missing() {
-                                        non_missing += 1;
-                                    }
-                                    vec[row] = cell;
-                                }
-                            }
+                        for_each_selection_chunk(selection, usize::MAX, |chunk| {
+                            let sums = Some(sum_states.as_mut_slice());
+                            let values =
+                                bound.eval_row_block(&sum_prep, &ctx, sums, &chunk, &mut buf);
+                            chunk.zip_cells(&mut vec, 0, values, |slot, value, _| {
+                                *slot = from_raw(value);
+                                non_missing += usize::from(!slot.is_missing());
+                            });
                         });
                     }
                     _ if sum_slots > 0 => {
@@ -807,56 +775,25 @@ fn generate_numeric_column(
                     _ if has_rng => {
                         let drawn = DrawnExpr::new(bound);
                         let mut buf = [0.0f64; FLAT_BLOCK_LEN];
-                        for_each_selection_chunk(selection, |chunk| {
-                            let rows = chunk.places();
-                            let len = chunk.len();
-                            drawn.fill(&ctx, rng, rows, &mut buf[..len]);
-                            for (i, &raw) in buf[..len].iter().enumerate() {
-                                let cell = from_raw(raw);
-                                if !cell.is_missing() {
-                                    non_missing += 1;
-                                }
-                                vec[rows.row_at(i)] = cell;
-                            }
+                        for_each_selection_chunk(selection, usize::MAX, |chunk| {
+                            let values = &mut buf[..chunk.len()];
+                            drawn.fill(&ctx, rng, chunk.places(), values);
+                            chunk.zip_cells(&mut vec, 0, values, |slot, value, _| {
+                                *slot = from_raw(value);
+                                non_missing += usize::from(!slot.is_missing());
+                            });
                         });
                     }
                     _ => {
-                        let prep_ref = prep.as_ref().expect("pure expr prepares cols");
+                        let prep = prep.as_ref().expect("pure expr prepares cols");
                         let mut buf = [0.0f64; FLAT_BLOCK_LEN];
-                        for_each_selection_chunk(selection, |chunk| match chunk {
-                            RowBlock::Contig(start, len) => {
-                                bound.eval_block_packed_prepared(
-                                    prep_ref,
-                                    &ctx,
-                                    start,
-                                    &mut buf[..len],
-                                );
-                                for (slot, &raw) in
-                                    vec[start..start + len].iter_mut().zip(&buf[..len])
-                                {
-                                    let cell = from_raw(raw);
-                                    if !cell.is_missing() {
-                                        non_missing += 1;
-                                    }
-                                    *slot = cell;
-                                }
-                            }
-                            RowBlock::Rows(rows) => {
-                                let len = rows.len();
-                                bound.eval_rows_packed_prepared(
-                                    prep_ref,
-                                    &ctx,
-                                    rows,
-                                    &mut buf[..len],
-                                );
-                                for (&row, &raw) in rows.iter().zip(&buf[..len]) {
-                                    let cell = from_raw(raw);
-                                    if !cell.is_missing() {
-                                        non_missing += 1;
-                                    }
-                                    vec[row] = cell;
-                                }
-                            }
+                        for_each_selection_chunk(selection, bound.whole_from(), |chunk| {
+                            let values = bound.eval_row_block(prep, &ctx, None, &chunk, &mut buf);
+                            chunk.zip_cells(&mut vec, 0, values, |slot, value, on| {
+                                let cell = from_raw(value);
+                                non_missing += usize::from(on & !cell.is_missing());
+                                *slot = if on { cell } else { *slot };
+                            });
                         });
                     }
                 }
@@ -875,33 +812,20 @@ fn generate_numeric_column(
                 Byte,
                 crate::dataset::PackedByte,
                 to_packed_byte,
-                |r: f64| crate::dataset::PackedDouble::from_raw(r)
-                    .to_stata_num()
-                    .to_packed_byte()
-            ),
+                |r: f64| crate::dataset::PackedDouble::from_raw(r).to_packed_byte()),
             StataStorageType::Int => {
-                fill_typed!(Int, crate::dataset::PackedInt, to_packed_int, |r: f64| {
-                    crate::dataset::PackedDouble::from_raw(r)
-                        .to_stata_num()
-                        .to_packed_int()
-                })
+                fill_typed!(Int, crate::dataset::PackedInt, to_packed_int, |r: f64| crate::dataset::PackedDouble::from_raw(r).to_packed_int())
             }
             StataStorageType::Long => fill_typed!(
                 Long,
                 crate::dataset::PackedLong,
                 to_packed_long,
-                |r: f64| crate::dataset::PackedDouble::from_raw(r)
-                    .to_stata_num()
-                    .to_packed_long()
-            ),
+                |r: f64| crate::dataset::PackedDouble::from_raw(r).to_packed_long()),
             StataStorageType::Float => fill_typed!(
                 Float,
                 crate::dataset::PackedFloat,
                 to_packed_float,
-                |r: f64| crate::dataset::PackedDouble::from_raw(r)
-                    .to_stata_num()
-                    .to_packed_float()
-            ),
+                |r: f64| crate::dataset::PackedDouble::from_raw(r).to_packed_float()),
             StataStorageType::Double => fill_typed!(
                 Double,
                 crate::dataset::PackedDouble,
@@ -1130,6 +1054,15 @@ pub fn exec_replace(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             StataStorageType::Byte | StataStorageType::Int | StataStorageType::Long
         );
 
+    if !target_orders_ts_terms && (uses_matches(&ast) || if_ast.as_ref().is_some_and(uses_matches))
+    {
+        let target = (target_idx, target_is_string);
+        let cond = if_ast.as_ref();
+        if replace_matches(session, target, &ast, cond, in_range.as_ref(), !nopromote)? {
+            return Ok(());
+        }
+    }
+
     // Fast path (`OPT-10`): bulk in-place numeric `replace` via `BoundNumExpr` +
     // `RowSelection` (including O(1) lazy equality index on `if key == const`, zero-alloc
     // `replace u = uniform()`, sequential running `sum()`, and self-subscripting sequential
@@ -1162,7 +1095,10 @@ pub fn exec_replace(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             // the old value of its own row.
             #[cfg(not(target_arch = "wasm32"))]
             let one_pass = session.processors() <= 1
-                || session.dataset().n_obs() < crate::parallel::PARALLEL_EXPR_THRESHOLD;
+                || !crate::parallel::is_worth_threads(
+                    session.dataset().n_obs(),
+                    crate::parallel::PARALLEL_EXPR_THRESHOLD,
+                );
             #[cfg(target_arch = "wasm32")]
             let one_pass = true;
             // A pass of its own for the condition would cost more than all the rest.
@@ -1201,9 +1137,35 @@ pub fn exec_replace(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             } else {
                 let n_obs = session.dataset().n_obs();
                 session.with_dataset_and_rng_mut(|ds, rng, by_ctx| {
+                    let before = ds.variables()[target_idx].cells_state();
                     let (changes, to_missing, any_selected) = ds.with_column_mut_and_refs(
                         target_idx,
                         |left, target_col, right, active_sample| {
+                            let beside = Beside {
+                                left,
+                                target_idx,
+                                right,
+                                n_obs,
+                                by_ctx,
+                                e_sample: active_sample,
+                            };
+                            let replacement = Replacement {
+                                beside,
+                                expr: &bound_rhs,
+                                promote: true,
+                                threads: 1,
+                            };
+                            // Each row needs only its own old value.
+                            if !if_has_rng
+                                && !rhs_has_rng
+                                && rhs_sum_slots == 0
+                                && !if_reads_changed_rows
+                                && !bound_rhs.has_subscript_on(target_idx)
+                                && bound_rhs.packed_is_exact()
+                            {
+                                return replacement.run_where(target_col, &in_selection, &bound_if);
+                            }
+
                             let mut changes = 0usize;
                             let mut to_missing = 0usize;
                             let mut any_selected = false;
@@ -1222,7 +1184,7 @@ pub fn exec_replace(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                                 let mut if_buf = [0.0f64; FLAT_BLOCK_LEN];
                                 let mut rhs_buf = [0.0f64; FLAT_BLOCK_LEN];
                                 let mut active_rows = [0usize; FLAT_BLOCK_LEN];
-                                for_each_selection_chunk(&in_selection, |chunk| {
+                                for_each_selection_chunk(&in_selection, usize::MAX, |chunk| {
                                     let n_act = {
                                         let ctx = BoundEvalCtx {
                                             cols: ColumnView::Split {
@@ -1236,37 +1198,18 @@ pub fn exec_replace(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                                             e_sample: active_sample,
                                         };
                                         let if_prep = bound_if.prepare_cols(&ctx);
+                                        let conditions = bound_if.eval_row_block(
+                                            &if_prep,
+                                            &ctx,
+                                            None,
+                                            &chunk,
+                                            &mut if_buf,
+                                        );
+                                        let places = chunk.places();
                                         let mut n_act = 0usize;
-                                        match chunk {
-                                            RowBlock::Contig(start, len) => {
-                                                bound_if.eval_block_packed_prepared(
-                                                    &if_prep,
-                                                    &ctx,
-                                                    start,
-                                                    &mut if_buf[..len],
-                                                );
-                                                for (i, &v) in if_buf[..len].iter().enumerate() {
-                                                    if v != 0.0 {
-                                                        active_rows[n_act] = start + i;
-                                                        n_act += 1;
-                                                    }
-                                                }
-                                            }
-                                            RowBlock::Rows(rows) => {
-                                                let len = rows.len();
-                                                bound_if.eval_rows_packed_prepared(
-                                                    &if_prep,
-                                                    &ctx,
-                                                    rows,
-                                                    &mut if_buf[..len],
-                                                );
-                                                for (&row, &v) in rows.iter().zip(&if_buf[..len]) {
-                                                    if v != 0.0 {
-                                                        active_rows[n_act] = row;
-                                                        n_act += 1;
-                                                    }
-                                                }
-                                            }
+                                        for (i, &value) in conditions.iter().enumerate() {
+                                            active_rows[n_act] = places.row_at(i);
+                                            n_act += usize::from(value != 0.0);
                                         }
                                         if n_act > 0 {
                                             let rhs_prep = bound_rhs.prepare_cols(&ctx);
@@ -1464,6 +1407,8 @@ pub fn exec_replace(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                     );
                     if any_selected {
                         ds.finish_replace(target_idx, false, changes);
+                    } else {
+                        ds.cells_left_alone(target_idx, before);
                     }
                     (changes, to_missing)
                 })
@@ -1488,19 +1433,7 @@ pub fn exec_replace(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     };
 
     if selection.is_empty() {
-        // Black-box Stata 19.5: `replace` still validates/type-checks the RHS expression even
-        // when `if`/`in` selects 0 rows (`replace y = r(levels) if id == 2` -> `_rc = 109`,
-        // `replace y = nosuch if 0` -> `_rc = 111`), without advancing RNG or regex state.
-        let n_obs = session.dataset().n_obs();
-        let probed =
-            probe_expr_side_effect_free(session, &ast, if n_obs > 0 { Some(0) } else { None })?;
-        if probed.is_string() != target_is_string {
-            return Err(SessionError::type_mismatch("type mismatch"));
-        }
-        if session.output_enabled() {
-            session.write_output_line("(0 real changes made)");
-        }
-        return Ok(());
+        return replace_nothing(session, &ast, target_is_string);
     }
 
     // Strings computed as a whole column.
@@ -1621,6 +1554,78 @@ pub fn exec_replace(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         }
     }
     Ok(())
+}
+
+/// `replace` without a row. Black-box Stata 19.5: it still validates/type-checks the RHS expression
+/// when `if`/`in` selects 0 rows (`replace y = r(levels) if id == 2` -> `_rc = 109`,
+/// `replace y = nosuch if 0` -> `_rc = 111`), without advancing RNG or regex state.
+fn replace_nothing(
+    session: &mut StataSession,
+    ast: &Expr,
+    target_is_string: bool,
+) -> Result<(), SessionError> {
+    let first_row = (session.dataset().n_obs() > 0).then_some(0);
+    let probed = probe_expr_side_effect_free(session, ast, first_row)?;
+    if probed.is_string() != target_is_string {
+        return Err(SessionError::type_mismatch("type mismatch"));
+    }
+    if session.output_enabled() {
+        session.write_output_line("(0 real changes made)");
+    }
+    Ok(())
+}
+
+/// `replace` with regular expressions in `ast` or in the condition, which are searched for in all
+/// rows before the first one changes. False if the row evaluator has to do it: nothing has changed
+/// then, and it notes anew what the rows have matched.
+fn replace_matches(
+    session: &mut StataSession,
+    (target, target_is_string): (usize, bool),
+    ast: &Expr,
+    cond: Option<&Expr>,
+    in_range: Option<&InRange>,
+    promote: bool,
+) -> Result<bool, SessionError> {
+    let selection = match cond {
+        None => eval_row_selection(session, None, in_range)?,
+        // In each row, first the condition and then the value would search.
+        Some(cond) if searches(cond) && searches(ast) => return Ok(false),
+        Some(cond) if uses_matches(cond) => {
+            match crate::commands::matching_rows(session, cond, in_range, target)? {
+                Some(rows) => rows,
+                None => return Ok(false),
+            }
+        }
+        // A condition that draws, or that reads a row of the target which may have changed.
+        Some(cond) if BoundNumExpr::compile(cond, session, Some(target), false).is_none() => {
+            return Ok(false);
+        }
+        Some(cond) => eval_row_selection_from_ast(session, Some(cond), in_range)?,
+    };
+    if selection.is_empty() {
+        replace_nothing(session, ast, target_is_string)?;
+        return Ok(true);
+    }
+    let regexes = Regexes::new(ast, &selection, Some(target));
+    if target_is_string {
+        let new = regexes.bind(session, || {
+            replace_text(session, target, ast, &selection, None, promote)
+        });
+        let Some(new) = new else {
+            return Ok(false);
+        };
+        let (changes, to_missing) = new.store(session.dataset_mut(), target)?;
+        emit_replace_summary(session, changes, to_missing);
+        return Ok(true);
+    }
+    let value = regexes.bind(session, || {
+        BoundNumExpr::compile_with_running_sum(ast, session, None, true).filter(|_| promote)
+    });
+    let Some((value, sums)) = value else {
+        return Ok(false);
+    };
+    exec_replace_bound_selection_with_sums(session, target, &value, sums, &selection, true);
+    Ok(true)
 }
 
 /// What `replace` puts back after an error. A copy of the whole column for every changed row would
@@ -1799,6 +1804,7 @@ pub fn exec_drop(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
     let vars = resolve_varlist(session.dataset(), &prefix, false)?;
     if vars.len() == session.dataset().n_vars() {
         session.keep_saved_columns();
+        session.known_design.forget();
     }
     session.dataset_mut().remove_variables(&vars)?;
     Ok(())
@@ -1818,9 +1824,13 @@ pub fn exec_keep(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
                 "keep cannot combine a varlist with if/in",
             ));
         }
-        let keep_mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
-        let deleted = keep_mask.iter().filter(|&&b| !b).count();
-        session.dataset_mut().retain_rows(&keep_mask)?;
+        let kept = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
+        let n_obs = session.dataset().n_obs();
+        let deleted = n_obs - kept.count();
+        match kept.few_rows(n_obs) {
+            Some(rows) if !rows.is_empty() => session.dataset_mut().retain_few_rows(&rows)?,
+            _ => session.dataset_mut().retain_rows(&kept.into_mask(n_obs))?,
+        }
         session.write_output_line(&format!(
             "({deleted} observation{} deleted)",
             if deleted == 1 { "" } else { "s" }
@@ -2482,7 +2492,7 @@ fn sort_rename_unit(
     unit: &mut [RenameSource],
     at: Option<usize>,
     numeric: bool,
-) {
+) -> Result<(), SessionError> {
     let number = |text: &str| text.parse::<f64>().unwrap_or(f64::INFINITY);
     let compare = |a: &RenameSource, b: &RenameSource| match at {
         Some(at) if numeric => number(&a.captures[at]).total_cmp(&number(&b.captures[at])),
@@ -2494,11 +2504,12 @@ fn sort_rename_unit(
     let mut group = vec![0; order.len()];
     for i in 1..order.len() {
         let equal = compare(&unit[order[i - 1]], &unit[order[i]]).is_eq();
-        group[i] = group[i - 1] + u32::from(!equal);
+        group[i] = group[i - 1] + usize::from(!equal);
     }
-    rustata_mata::sort_order::place_ties(&mut order, &group, session.sort_stream());
+    let order = rustata_mata::sort_order::place_groups(&order, &group, session.sort_stream())?;
     let sorted: Vec<RenameSource> = order.iter().map(|&i| unit[i].clone()).collect();
     unit.clone_from_slice(&sorted);
+    Ok(())
 }
 
 /// Gives each piece of a new name the place of the old wildcard it takes its value from; none for
@@ -2658,7 +2669,7 @@ fn plan_rename(
         let at = replaced.and_then(|(_, at)| *at);
         let at = at.or((old.len() == 1 && old[0].is_number()).then_some(0));
         let numeric = at.is_some_and(|at| old[at].is_number());
-        sort_rename_unit(session, sources, at, numeric);
+        sort_rename_unit(session, sources, at, numeric)?;
         count_sort(sources.len());
     }
     for (i, sources) in units.iter_mut().enumerate() {
@@ -2895,84 +2906,25 @@ pub(crate) fn exec_replace_bound_selection(
     exec_replace_bound_selection_with_sums(session, target_idx, bound_rhs, 0, selection, true);
 }
 
+/// Writes the values of a block and counts how many cells changed, and how many of these to
+/// missing.
 #[inline]
-fn apply_packed_double_chunk(
-    slice: &mut [crate::dataset::PackedDouble],
+fn apply_chunk<P: PackedNum>(
+    cells: &mut [P],
     chunk: &RowBlock<'_>,
-    buf: &[f64],
+    values: &[f64],
+    from_packed: impl Fn(PackedDouble) -> P,
     changes: &mut usize,
     to_missing: &mut usize,
 ) {
-    match *chunk {
-        RowBlock::Contig(start, len) => {
-            for (slot, &raw) in slice[start..start + len].iter_mut().zip(&buf[..len]) {
-                let cell = crate::dataset::PackedDouble::from_raw(raw);
-                let old = *slot;
-                *slot = cell;
-                if cell != old {
-                    *changes += 1;
-                    if cell.is_missing() {
-                        *to_missing += 1;
-                    }
-                }
-            }
-        }
-        RowBlock::Rows(rows) => {
-            for (&row, &raw) in rows.iter().zip(&buf[..rows.len()]) {
-                let cell = crate::dataset::PackedDouble::from_raw(raw);
-                let old = slice[row];
-                slice[row] = cell;
-                if cell != old {
-                    *changes += 1;
-                    if cell.is_missing() {
-                        *to_missing += 1;
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[inline]
-fn apply_packed_float_chunk(
-    slice: &mut [crate::dataset::PackedFloat],
-    chunk: &RowBlock<'_>,
-    buf: &[f64],
-    changes: &mut usize,
-    to_missing: &mut usize,
-) {
-    match *chunk {
-        RowBlock::Contig(start, len) => {
-            for (slot, &raw) in slice[start..start + len].iter_mut().zip(&buf[..len]) {
-                let cell = crate::dataset::PackedDouble::from_raw(raw)
-                    .to_stata_num()
-                    .to_packed_float();
-                let old = *slot;
-                *slot = cell;
-                if cell != old {
-                    *changes += 1;
-                    if cell.is_missing() {
-                        *to_missing += 1;
-                    }
-                }
-            }
-        }
-        RowBlock::Rows(rows) => {
-            for (&row, &raw) in rows.iter().zip(&buf[..rows.len()]) {
-                let cell = crate::dataset::PackedDouble::from_raw(raw)
-                    .to_stata_num()
-                    .to_packed_float();
-                let old = slice[row];
-                slice[row] = cell;
-                if cell != old {
-                    *changes += 1;
-                    if cell.is_missing() {
-                        *to_missing += 1;
-                    }
-                }
-            }
-        }
-    }
+    chunk.zip_cells(cells, 0, values, |cell, value, on| {
+        let new = from_packed(PackedDouble::from_raw(value));
+        let new = if on { new } else { *cell };
+        let changed = new != *cell;
+        *changes += usize::from(changed);
+        *to_missing += usize::from(changed & new.is_missing());
+        *cell = new;
+    });
 }
 
 fn exec_replace_bound_selection_with_sums(
@@ -3066,14 +3018,15 @@ fn exec_replace_bound_selection_with_sums(
                                 crate::runtime::expr::RunningSumState::default();
                                 rhs_sum_slots
                             ];
-                            for_each_selection_chunk(selection, |chunk| {
+                            for_each_selection_chunk(selection, usize::MAX, |chunk| {
                                 let sums = Some(rhs_sums.as_mut_slice());
                                 let values =
                                     bound_rhs.eval_row_block(&prep, &ctx, sums, &chunk, &mut buf);
-                                apply_packed_double_chunk(
+                                apply_chunk(
                                     slice,
                                     &chunk,
                                     values,
+                                    |value| value,
                                     &mut changes,
                                     &mut to_missing,
                                 );
@@ -3099,14 +3052,15 @@ fn exec_replace_bound_selection_with_sums(
                                 crate::runtime::expr::RunningSumState::default();
                                 rhs_sum_slots
                             ];
-                            for_each_selection_chunk(selection, |chunk| {
+                            for_each_selection_chunk(selection, usize::MAX, |chunk| {
                                 let sums = Some(rhs_sums.as_mut_slice());
                                 let values =
                                     bound_rhs.eval_row_block(&prep, &ctx, sums, &chunk, &mut buf);
-                                apply_packed_float_chunk(
+                                apply_chunk(
                                     slice,
                                     &chunk,
                                     values,
+                                    PackedDouble::to_packed_float,
                                     &mut changes,
                                     &mut to_missing,
                                 );
@@ -3120,7 +3074,7 @@ fn exec_replace_bound_selection_with_sums(
                                 crate::runtime::expr::RunningSumState::default();
                                 rhs_sum_slots
                             ];
-                            for_each_selection_chunk(selection, |chunk| {
+                            for_each_selection_chunk(selection, usize::MAX, |chunk| {
                                 let values = {
                                     let ctx = BoundEvalCtx {
                                         cols: ColumnView::Split {
@@ -3140,10 +3094,11 @@ fn exec_replace_bound_selection_with_sums(
                                 let ColumnData::Double(v) = &mut *target_col else {
                                     unreachable!();
                                 };
-                                apply_packed_double_chunk(
+                                apply_chunk(
                                     v.as_mut_slice(),
                                     &chunk,
                                     values,
+                                    |value| value,
                                     &mut changes,
                                     &mut to_missing,
                                 );
@@ -3157,7 +3112,7 @@ fn exec_replace_bound_selection_with_sums(
                                 crate::runtime::expr::RunningSumState::default();
                                 rhs_sum_slots
                             ];
-                            for_each_selection_chunk(selection, |chunk| {
+                            for_each_selection_chunk(selection, usize::MAX, |chunk| {
                                 let values = {
                                     let ctx = BoundEvalCtx {
                                         cols: ColumnView::Split {
@@ -3177,10 +3132,11 @@ fn exec_replace_bound_selection_with_sums(
                                 let ColumnData::Float(v) = &mut *target_col else {
                                     unreachable!();
                                 };
-                                apply_packed_float_chunk(
+                                apply_chunk(
                                     v.as_mut_slice(),
                                     &chunk,
                                     values,
+                                    PackedDouble::to_packed_float,
                                     &mut changes,
                                     &mut to_missing,
                                 );
@@ -3254,7 +3210,7 @@ fn exec_replace_bound_selection_with_sums(
                         {
                             let drawn = DrawnExpr::new(bound_rhs);
                             let mut buf = [0.0f64; FLAT_BLOCK_LEN];
-                            for_each_selection_chunk(selection, |chunk| {
+                            for_each_selection_chunk(selection, usize::MAX, |chunk| {
                                 let buf = &mut buf[..chunk.len()];
                                 let ctx = BoundEvalCtx {
                                     cols: ColumnView::Split {
@@ -3270,17 +3226,19 @@ fn exec_replace_bound_selection_with_sums(
                                 drawn.fill(&ctx, rng, chunk.places(), buf);
                                 let counts = (&mut changes, &mut to_missing);
                                 match &mut *target_col {
-                                    ColumnData::Double(v) => apply_packed_double_chunk(
+                                    ColumnData::Double(v) => apply_chunk(
                                         v.as_mut_slice(),
                                         &chunk,
                                         buf,
+                                        |value| value,
                                         counts.0,
                                         counts.1,
                                     ),
-                                    ColumnData::Float(v) => apply_packed_float_chunk(
+                                    ColumnData::Float(v) => apply_chunk(
                                         v.as_mut_slice(),
                                         &chunk,
                                         buf,
+                                        PackedDouble::to_packed_float,
                                         counts.0,
                                         counts.1,
                                     ),
@@ -3450,6 +3408,23 @@ fn check_assert_text(main: &str) -> Result<(), SessionError> {
     }
 }
 
+/// Black-box Stata 19.5: `if`, `in` or `using` in front of an operator, or alone, is a name at the
+/// start of an assertion (`assert using == 1`). Here it gets parentheses, so that nothing takes it for
+/// a clause.
+fn with_leading_name(main: &str) -> Cow<'_, str> {
+    let text = main.trim();
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let (word, behind) = text.split_at(end);
+    let next = behind.trim_start();
+    let is_operand = next.is_empty()
+        || next.starts_with(|c| "+-*/^=<>&|".contains(c))
+        || ["!=", "~="].iter().any(|unequal| next.starts_with(unequal));
+    if matches!(word, "if" | "in" | "using") && is_operand {
+        return Cow::Owned(format!("({word}){behind}"));
+    }
+    Cow::Borrowed(main)
+}
+
 /// Whether the value of `expr` can differ between observations. Stata evaluates an expression that
 /// cannot (`_N == 5`, `r(N) == 3`, `x[1] == 2`, `runiform() < 1`) once, even without observations.
 fn expr_varies_by_row(session: &StataSession, expr: &Expr) -> bool {
@@ -3487,14 +3462,20 @@ fn count_contradictions(
     stop_at_first: bool,
 ) -> Result<usize, SessionError> {
     let mut contradictions = 0usize;
-    if let Some(bound) = BoundNumExpr::compile(ast, session, None, false) {
+    // The rows behind the first contradiction would not search.
+    let regexes = match stop_at_first {
+        false => Regexes::new(ast, selection, None),
+        true => Regexes::one_by_one(),
+    };
+    let bound = regexes.bind(session, || BoundNumExpr::compile(ast, session, None, false));
+    if let Some(bound) = bound {
         let ctx = BoundEvalCtx::from_session(session);
         let prep = bound.prepare_cols(&ctx);
         let mut buf = [0.0f64; FLAT_BLOCK_LEN];
-        for_each_selection_chunk(selection, |chunk| {
+        for_each_selection_chunk(selection, bound.whole_from(), |chunk| {
             if !(stop_at_first && contradictions > 0) {
                 let values = bound.eval_row_block(&prep, &ctx, None, &chunk, &mut buf);
-                contradictions += values.iter().filter(|&&value| value == 0.0).count();
+                contradictions += chunk.count(values, |value| value == 0.0);
             }
         });
         return Ok(contradictions);
@@ -3514,6 +3495,7 @@ fn count_contradictions(
 /// makes an assertion that no observation tests r(8). Under `by`, one count covers all groups.
 pub fn exec_assert(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
     let (main, opts_raw) = split_options(rest);
+    let main = &*with_leading_name(main);
     check_assert_text(main)?;
     let (exp_raw, if_expr, in_range) = extract_if_in_after_exp(main)?;
     if exp_raw.is_empty() {
@@ -3521,45 +3503,66 @@ pub fn exec_assert(session: &mut StataSession, rest: &str) -> Result<(), Session
     }
     let ast = parse_expr(&exp_raw)?;
     let if_ast = if_expr.as_deref().map(parse_expr).transpose()?;
+    test_assertion(session, &ast, if_ast.as_ref(), in_range.as_ref(), opts_raw)
+}
+
+/// The expression of an `assert exp` that has nothing else.
+pub(crate) fn simple_assertion(rest: &str) -> Option<Expr> {
+    let (main, _) = split_options(rest);
+    if main.len() < rest.len() || check_assert_text(main).is_err() {
+        return None;
+    }
+    match extract_if_in_after_exp(main).ok()? {
+        (exp, None, None) => parse_expr(&exp).ok(),
+        _ => None,
+    }
+}
+
+/// `assert ast [if if_ast] [in in_range] [, opts_raw]`.
+pub(crate) fn test_assertion(
+    session: &mut StataSession,
+    ast: &Expr,
+    if_ast: Option<&Expr>,
+    in_range: Option<&crate::commands::InRange>,
+    opts_raw: &str,
+) -> Result<(), SessionError> {
     let n_obs = session.dataset().n_obs();
     // An unknown name or a string result is an error even when no observation is tested.
     let first_row = (n_obs > 0).then_some(0);
-    if let Some(range) = &in_range {
+    if let Some(range) = in_range {
         range.resolve(n_obs)?;
     }
-    if let Some(cond) = &if_ast {
+    if let Some(cond) = if_ast {
         probe_expr_side_effect_free(session, cond, first_row)?.as_num()?;
     }
-    probe_expr_side_effect_free(session, &ast, first_row)?.as_num()?;
+    probe_expr_side_effect_free(session, ast, first_row)?.as_num()?;
     crate::runtime::expr_ext::reset_running_sums();
 
     let once = in_range.is_none()
         && session.by_group_context().is_none()
-        && !expr_varies_by_row(session, &ast)
-        && !if_ast
-            .as_ref()
-            .is_some_and(|cond| expr_varies_by_row(session, cond));
+        && !expr_varies_by_row(session, ast)
+        && !if_ast.is_some_and(|cond| expr_varies_by_row(session, cond));
     let selection = if once {
         RowSelection::Range(0, 0)
     } else {
-        eval_row_selection_from_ast(session, if_ast.as_ref(), in_range.as_ref())?
+        eval_row_selection_from_ast(session, if_ast, in_range)?
     };
     let opts = AssertOptions::parse(opts_raw)?;
 
     let (mut tested, mut contradictions) = (0usize, 0usize);
     if once {
-        let selected = match &if_ast {
+        let selected = match if_ast {
             Some(cond) => eval_expr(cond, session, None)?.as_num()?.is_truthy(),
             None => true,
         };
         if selected {
             tested = 1;
-            contradictions = usize::from(!eval_expr(&ast, session, None)?.as_num()?.is_truthy());
+            contradictions = usize::from(!eval_expr(ast, session, None)?.as_num()?.is_truthy());
         }
     }
     if !selection.is_empty() {
         tested = selection.count();
-        contradictions = count_contradictions(session, &ast, &selection, opts.fast)?;
+        contradictions = count_contradictions(session, ast, &selection, opts.fast)?;
     }
     crate::runtime::expr_ext::reset_running_sums();
 
@@ -3589,6 +3592,9 @@ pub(crate) fn probe_expr_side_effect_free(
     expr: &Expr,
     row: Option<usize>,
 ) -> Result<StataValue, SessionError> {
+    if !expr_may_have_side_effects(expr) {
+        return eval_expr(expr, session, row);
+    }
     let saved_rng = session.rng_state();
     let saved_regex = session.last_regex_captures();
     let res = eval_expr(expr, session, row);

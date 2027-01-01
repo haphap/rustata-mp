@@ -13,9 +13,14 @@
 //!   and standardized optimization (`DesignScale`) for numerical robustness under extreme covariate scales.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
+
+use rustata_mata::vmath;
 
 use crate::commands::{extract_if_in, split_options};
 use crate::dataset::ts_ops::{materialize_ts_columns, with_ts_columns};
+use crate::estimation::count_rows::Column;
+use crate::estimation::design_rows::DesignRows;
 use crate::estimation::factor::{
     FittedComponent, expand_design_matrix, expand_plain_wildcards, parse_factor_varlist,
 };
@@ -29,10 +34,14 @@ use crate::estimation::ml_common::{
     parse_vce, put, put_macros, put_weight_macros, screen_collinear, sym_invsym_pivoted,
     symmetrize, wald_invsym,
 };
+use crate::estimation::normal_rows::mills;
 use crate::estimation::ordered_products::{Cells, FEW_COLS, Products, Table};
 use crate::estimation::result::{
     DEFAULT_CONFIDENCE_LEVEL, DisplayOptions, EstimationResult, PredictionLink,
     abbreviated_display_option, is_level_option, parse_level_option,
+};
+use crate::estimation::row_blocks::{
+    Block, ROWS, add_up, in_row_order, index_of, multiply_all, no_derivs, rows_before, sum_in_order,
 };
 use crate::estimation::sample::{
     SampleRoleSpec, WeightKind, build_estimation_sample, extract_weight_clause_with_default,
@@ -116,6 +125,77 @@ pub(crate) fn frac_probit_obs(y: f64, v: f64) -> (f64, f64, f64) {
     (ll, s, h)
 }
 
+/// [`frac_logit_obs`] of up to [`ROWS`] outcomes: the log likelihoods, and the scores and curvatures if
+/// there is space for them.
+fn frac_logits(y: &[f64], eta: &[f64], out: &mut [Column]) {
+    let n = y.len();
+    let eta = &eta[..n];
+    let mut exp = [0.0; ROWS];
+    let exp = &mut exp[..n];
+    exp.iter_mut().zip(eta).for_each(|(e, v)| *e = -v.abs());
+    vmath::exp(exp);
+    let mut ln = [0.0; ROWS];
+    let ln = &mut ln[..n];
+    ln.copy_from_slice(exp);
+    vmath::ln_1p(ln);
+    for k in 0..n {
+        let share = if eta[k] >= 0.0 { y[k] - 1.0 } else { y[k] };
+        out[0][k] = share * eta[k] - ln[k];
+    }
+    if let [_, s, h] = out {
+        for k in 0..n {
+            let p = if eta[k] >= 0.0 { 1.0 } else { exp[k] } / (1.0 + exp[k]);
+            s[k] = y[k] - p;
+            h[k] = p * (1.0 - p);
+        }
+    }
+}
+
+/// [`frac_probit_obs`] of up to [`ROWS`] outcomes, as [`frac_logits`].
+fn frac_probits(y: &[f64], v: &[f64], out: &mut [Column]) {
+    let n = y.len();
+    let v = &v[..n];
+    out.iter_mut().for_each(|out| out[..n].fill(0.0));
+    // The part with `y`, then the one with `1 - y`.
+    for rest in [false, true] {
+        let (mut rows, mut z, mut found) = ([0; ROWS], [0.0; ROWS], 0);
+        for (k, (&y, &v)) in y.iter().zip(v).enumerate() {
+            (rows[found], z[found]) = (k, if rest { -v } else { v });
+            found += usize::from(if rest { y < 1.0 } else { y > 0.0 });
+        }
+        let mut parts = [[0.0; ROWS]; 3];
+        mills(&z[..found], &mut parts[..out.len()]);
+        for (j, &k) in rows[..found].iter().enumerate() {
+            let share = if rest { 1.0 - y[k] } else { y[k] };
+            out[0][k] += share * parts[0][j];
+            if let [_, s, h] = &mut *out {
+                let lam = parts[1][j];
+                s[k] += if rest { -(share * lam) } else { share * lam };
+                h[k] += share * lam * (z[j] + lam);
+            }
+        }
+    }
+}
+
+/// [`frac_logits`] or [`frac_probits`].
+fn frac_rows(is_logit: bool, y: &[f64], v: &[f64], out: &mut [Column]) {
+    let one = if is_logit {
+        frac_logits(y, v, out);
+        frac_logit_obs
+    } else {
+        frac_probits(y, v, out);
+        frac_probit_obs
+    };
+    for (k, (&y, &v)) in y.iter().zip(v).enumerate() {
+        if !v.is_finite() {
+            let (ll, s, h) = one(y, v);
+            out.iter_mut()
+                .zip([ll, s, h])
+                .for_each(|(out, v)| out[k] = v);
+        }
+    }
+}
+
 /// Single-equation fractional response ML problem (`logit` or homoskedastic `probit`).
 struct FracregSingleMl<'a> {
     is_logit: bool,
@@ -129,24 +209,32 @@ struct FracregSingleMl<'a> {
 }
 
 impl FracregSingleMl<'_> {
+    /// The log likelihood of the `rows`, and in a block of three columns the score and the curvature
+    /// by the index; and how many rows come before the first one without them.
+    fn rows<const K: usize>(&self, b: &[f64], rows: Range<usize>, terms: &mut Block<K>) -> usize {
+        let x = DesignRows::all(self.x, self.n, self.px);
+        let eta = index_of(&x, b, self.off, &rows);
+        frac_rows(self.is_logit, &self.y[rows.clone()], &eta, terms);
+        rows_before(rows.len(), |k| {
+            terms
+                .iter()
+                .fold(eta[k].is_finite(), |all, v| all & v[k].is_finite())
+        })
+    }
+
     fn scores(&self, b: &[f64]) -> Vec<f64> {
-        let mut sc = vec![0.0; self.n * self.px];
-        for i in 0..self.n {
-            let xrow = &self.x[i * self.px..(i + 1) * self.px];
-            let mut eta = self.off[i];
-            for j in 0..self.px {
-                eta += xrow[j] * b[j];
+        let p = self.px;
+        let mut sc = Vec::with_capacity(self.n * p);
+        // Rows without a likelihood have scores all the same.
+        let compute = |own: Range<usize>, terms: &mut Block<3>| {
+            self.rows(b, own.clone(), terms);
+            own.len()
+        };
+        in_row_order(self.n, self.threads, compute, |own, [_, s, _]| {
+            for (i, s) in own.zip(s) {
+                sc.extend(self.x[i * p..(i + 1) * p].iter().map(|x| s * x));
             }
-            let (_, s, _) = if self.is_logit {
-                frac_logit_obs(self.y[i], eta)
-            } else {
-                frac_probit_obs(self.y[i], eta)
-            };
-            let out = &mut sc[i * self.px..(i + 1) * self.px];
-            for j in 0..self.px {
-                out[j] = s * xrow[j];
-            }
-        }
+        });
         sc
     }
 }
@@ -157,27 +245,11 @@ impl MlProblem for FracregSingleMl<'_> {
     }
 
     fn loglik(&self, b: &[f64]) -> f64 {
-        let mut ll = 0.0;
-        for i in 0..self.n {
-            let xrow = &self.x[i * self.px..(i + 1) * self.px];
-            let mut eta = self.off[i];
-            for j in 0..self.px {
-                eta += xrow[j] * b[j];
-            }
-            if !eta.is_finite() {
-                return f64::NEG_INFINITY;
-            }
-            let (li, _, _) = if self.is_logit {
-                frac_logit_obs(self.y[i], eta)
-            } else {
-                frac_probit_obs(self.y[i], eta)
-            };
-            if !li.is_finite() {
-                return f64::NEG_INFINITY;
-            }
-            ll += self.w[i] * li;
-        }
-        ll
+        sum_in_order(self.n, self.threads, |rows, terms| {
+            let good = self.rows(b, rows.clone(), terms);
+            multiply_all(terms, &self.w[rows]);
+            good
+        })
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
@@ -195,48 +267,33 @@ impl FracregSingleMl<'_> {
         // With many columns the Hessian is computed from the factors of its rows at the end.
         let few = p < FEW_COLS;
         let mut factors = Vec::with_capacity(if few { 0 } else { self.n });
-        for i in 0..self.n {
-            let xrow = &self.x[i * p..(i + 1) * p];
-            let mut eta = self.off[i];
-            for j in 0..p {
-                eta += xrow[j] * b[j];
-            }
-            if !eta.is_finite() {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad: vec![0.0; p],
-                    neg_h: vec![0.0; p * p],
-                };
-            }
-            let (li, s, h) = if self.is_logit {
-                frac_logit_obs(self.y[i], eta)
-            } else {
-                frac_probit_obs(self.y[i], eta)
-            };
-            if !li.is_finite() || !s.is_finite() || !h.is_finite() {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad: vec![0.0; p],
-                    neg_h: vec![0.0; p * p],
-                };
-            }
-            let wi = self.w[i];
-            ll += wi * li;
-            let ws = wi * s;
-            let wh = wi * h;
+        let compute = |rows: Range<usize>, terms: &mut Block<3>| {
+            let good = self.rows(b, rows.clone(), terms);
+            multiply_all(terms, &self.w[rows]);
+            good
+        };
+        let all = in_row_order(self.n, self.threads, compute, |rows, terms| {
+            let [li, ws, wh] = terms.each_ref().map(|v| &v[..rows.len()]);
+            add_up(&mut ll, li);
             if !few {
-                factors.push(wh);
+                factors.extend_from_slice(wh);
             }
-            for j in 0..p {
-                let xj = xrow[j];
-                grad[j] += ws * xj;
-                if few {
-                    let whxj = wh * xj;
-                    for k in 0..=j {
-                        neg_h[j * p + k] += whxj * xrow[k];
+            for (i, (ws, wh)) in rows.zip(ws.iter().zip(wh)) {
+                let xrow = &self.x[i * p..(i + 1) * p];
+                for j in 0..p {
+                    let xj = xrow[j];
+                    grad[j] += ws * xj;
+                    if few {
+                        let whxj = wh * xj;
+                        for k in 0..=j {
+                            neg_h[j * p + k] += whxj * xrow[k];
+                        }
                     }
                 }
             }
+        });
+        if !all {
+            return no_derivs(p);
         }
         if !few && with_hessian {
             let x = Table::rows(self.x, p);
@@ -274,33 +331,55 @@ struct FracregHetProbitMl<'a> {
 }
 
 impl FracregHetProbitMl<'_> {
-    fn scores(&self, b: &[f64]) -> Vec<f64> {
-        let p = self.px + self.pz;
-        let mut sc = vec![0.0; self.n * p];
-        for i in 0..self.n {
-            let xrow = &self.x[i * self.px..(i + 1) * self.px];
-            let zrow = &self.z[i * self.pz..(i + 1) * self.pz];
-            let mut eta = self.off_x[i];
-            for j in 0..self.px {
-                eta += xrow[j] * b[j];
-            }
-            let mut zeta = self.off_z[i];
-            for j in 0..self.pz {
-                zeta += zrow[j] * b[self.px + j];
-            }
-            let inv_sig = (-zeta).exp();
-            let v = eta * inv_sig;
-            let (_, sv, _) = frac_probit_obs(self.y[i], v);
-            let d_eta = sv * inv_sig;
-            let d_zeta = -sv * v;
-            let out = &mut sc[i * p..(i + 1) * p];
-            for j in 0..self.px {
-                out[j] = d_eta * xrow[j];
-            }
-            for j in 0..self.pz {
-                out[self.px + j] = d_zeta * zrow[j];
+    /// The log likelihood of the `rows`, and in a block of six columns its derivatives by the two
+    /// indexes, then the second ones, times -1, by the first, by both and by the second one; and how
+    /// many rows come before the first one without them.
+    fn rows<const K: usize>(&self, b: &[f64], rows: Range<usize>, terms: &mut Block<K>) -> usize {
+        let n = rows.len();
+        let x = DesignRows::all(self.x, self.n, self.px);
+        let z = DesignRows::all(self.z, self.n, self.pz);
+        let eta = index_of(&x, b, self.off_x, &rows);
+        let zeta = index_of(&z, &b[self.px..], self.off_z, &rows);
+        let mut inv_sig = zeta;
+        inv_sig[..n].iter_mut().for_each(|v| *v = -*v);
+        vmath::exp(&mut inv_sig[..n]);
+        let v: Column = std::array::from_fn(|k| eta[k] * inv_sig[k]);
+        let mut parts = [[0.0; ROWS]; 3];
+        let parts = &mut parts[..if K > 1 { 3 } else { 1 }];
+        frac_rows(false, &self.y[rows], &v, parts);
+        terms[0] = parts[0];
+        if let ([_, d_eta, d_zeta, h_ee, h_ez, h_zz], [_, s, h]) = (&mut terms[..], &*parts) {
+            for k in 0..n {
+                let (sv, hv, v, inv_sig) = (s[k], h[k], v[k], inv_sig[k]);
+                d_eta[k] = sv * inv_sig;
+                d_zeta[k] = -sv * v;
+                h_ee[k] = hv * inv_sig * inv_sig;
+                h_ez[k] = (sv - hv * v) * inv_sig;
+                h_zz[k] = hv * v * v - sv * v;
             }
         }
+        // `v` is no number either if one of the indexes is none.
+        rows_before(n, |k| {
+            let known = v[k].is_finite() & (zeta[k].abs() <= 30.0);
+            parts.iter().fold(known, |all, v| all & v[k].is_finite())
+        })
+    }
+
+    fn scores(&self, b: &[f64]) -> Vec<f64> {
+        let (px, pz) = (self.px, self.pz);
+        let mut sc = Vec::with_capacity(self.n * (px + pz));
+        // Rows without a likelihood have scores all the same.
+        let compute = |own: Range<usize>, terms: &mut Block<6>| {
+            self.rows(b, own.clone(), terms);
+            own.len()
+        };
+        in_row_order(self.n, self.threads, compute, |own, terms| {
+            for (k, i) in own.enumerate() {
+                let (d_eta, d_zeta) = (terms[1][k], terms[2][k]);
+                sc.extend(self.x[i * px..(i + 1) * px].iter().map(|x| d_eta * x));
+                sc.extend(self.z[i * pz..(i + 1) * pz].iter().map(|z| d_zeta * z));
+            }
+        });
         sc
     }
 }
@@ -311,32 +390,11 @@ impl MlProblem for FracregHetProbitMl<'_> {
     }
 
     fn loglik(&self, b: &[f64]) -> f64 {
-        let mut ll = 0.0;
-        for i in 0..self.n {
-            let xrow = &self.x[i * self.px..(i + 1) * self.px];
-            let zrow = &self.z[i * self.pz..(i + 1) * self.pz];
-            let mut eta = self.off_x[i];
-            for j in 0..self.px {
-                eta += xrow[j] * b[j];
-            }
-            let mut zeta = self.off_z[i];
-            for j in 0..self.pz {
-                zeta += zrow[j] * b[self.px + j];
-            }
-            if !eta.is_finite() || !zeta.is_finite() || zeta.abs() > 30.0 {
-                return f64::NEG_INFINITY;
-            }
-            let v = eta * (-zeta).exp();
-            if !v.is_finite() {
-                return f64::NEG_INFINITY;
-            }
-            let (li, _, _) = frac_probit_obs(self.y[i], v);
-            if !li.is_finite() {
-                return f64::NEG_INFINITY;
-            }
-            ll += self.w[i] * li;
-        }
-        ll
+        sum_in_order(self.n, self.threads, |rows, terms| {
+            let good = self.rows(b, rows.clone(), terms);
+            multiply_all(terms, &self.w[rows]);
+            good
+        })
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
@@ -354,76 +412,49 @@ impl FracregHetProbitMl<'_> {
         // With many columns the Hessian is computed from the factors of its rows at the end.
         let few = p < FEW_COLS;
         let mut factors = Vec::with_capacity(if few { 0 } else { 3 * self.n });
-        for i in 0..self.n {
-            let xrow = &self.x[i * self.px..(i + 1) * self.px];
-            let zrow = &self.z[i * self.pz..(i + 1) * self.pz];
-            let mut eta = self.off_x[i];
-            for j in 0..self.px {
-                eta += xrow[j] * b[j];
-            }
-            let mut zeta = self.off_z[i];
-            for j in 0..self.pz {
-                zeta += zrow[j] * b[self.px + j];
-            }
-            if !eta.is_finite() || !zeta.is_finite() || zeta.abs() > 30.0 {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad: vec![0.0; p],
-                    neg_h: vec![0.0; p * p],
-                };
-            }
-            let inv_sig = (-zeta).exp();
-            let v = eta * inv_sig;
-            let (li, sv, hv) = frac_probit_obs(self.y[i], v);
-            if !li.is_finite() || !sv.is_finite() || !hv.is_finite() {
-                return MlDerivs {
-                    ll: f64::NEG_INFINITY,
-                    grad: vec![0.0; p],
-                    neg_h: vec![0.0; p * p],
-                };
-            }
-            let wi = self.w[i];
-            ll += wi * li;
-            let d_eta = sv * inv_sig;
-            let d_zeta = -sv * v;
-            let h_ee = hv * inv_sig * inv_sig;
-            let h_ez = (sv - hv * v) * inv_sig;
-            let h_zz = hv * v * v - sv * v;
-
-            let w_de = wi * d_eta;
-            let w_dz = wi * d_zeta;
-            let w_ee = wi * h_ee;
-            let w_ez = wi * h_ez;
-            let w_zz = wi * h_zz;
-
-            if !few {
-                factors.extend([w_ee, w_ez, w_zz]);
-            }
-            for j in 0..self.px {
-                let xj = xrow[j];
-                grad[j] += w_de * xj;
-                if few {
-                    let wee_xj = w_ee * xj;
-                    for k in 0..=j {
-                        neg_h[j * p + k] += wee_xj * xrow[k];
+        let compute = |rows: Range<usize>, terms: &mut Block<6>| {
+            let good = self.rows(b, rows.clone(), terms);
+            multiply_all(terms, &self.w[rows]);
+            good
+        };
+        let all = in_row_order(self.n, self.threads, compute, |rows, terms| {
+            add_up(&mut ll, &terms[0][..rows.len()]);
+            for (row, i) in rows.enumerate() {
+                let xrow = &self.x[i * self.px..(i + 1) * self.px];
+                let zrow = &self.z[i * self.pz..(i + 1) * self.pz];
+                let [_, w_de, w_dz, w_ee, w_ez, w_zz] = terms.each_ref().map(|v| v[row]);
+                if !few {
+                    factors.extend([w_ee, w_ez, w_zz]);
+                }
+                for j in 0..self.px {
+                    let xj = xrow[j];
+                    grad[j] += w_de * xj;
+                    if few {
+                        let wee_xj = w_ee * xj;
+                        for k in 0..=j {
+                            neg_h[j * p + k] += wee_xj * xrow[k];
+                        }
+                    }
+                }
+                for j in 0..self.pz {
+                    let zj = zrow[j];
+                    let r = self.px + j;
+                    grad[r] += w_dz * zj;
+                    if few {
+                        let wez_zj = w_ez * zj;
+                        for k in 0..self.px {
+                            neg_h[r * p + k] += wez_zj * xrow[k];
+                        }
+                        let wzz_zj = w_zz * zj;
+                        for k in 0..=j {
+                            neg_h[r * p + (self.px + k)] += wzz_zj * zrow[k];
+                        }
                     }
                 }
             }
-            for j in 0..self.pz {
-                let zj = zrow[j];
-                let r = self.px + j;
-                grad[r] += w_dz * zj;
-                if few {
-                    let wez_zj = w_ez * zj;
-                    for k in 0..self.px {
-                        neg_h[r * p + k] += wez_zj * xrow[k];
-                    }
-                    let wzz_zj = w_zz * zj;
-                    for k in 0..=j {
-                        neg_h[r * p + (self.px + k)] += wzz_zj * zrow[k];
-                    }
-                }
-            }
+        });
+        if !all {
+            return no_derivs(p);
         }
         if !few && with_hessian {
             let (x, z) = (Table::rows(self.x, self.px), Table::rows(self.z, self.pz));
@@ -1455,5 +1486,60 @@ pub(crate) fn fracreg_cond_mean(estimator: &str, eta: f64, zeta: f64) -> f64 {
             norm_cdf(v)
         }
         _ => norm_cdf(eta),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_have_the_bits_of_single_rows() {
+        let odd = [
+            0.0,
+            -0.0,
+            1e-300,
+            -1e-17,
+            6.0,
+            6.1,
+            -6.1,
+            36.0,
+            -36.7,
+            38.4,
+            38.6,
+            -38.6,
+            746.0,
+            -746.0,
+            1e200,
+            -1e200,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let usual = (0..3000).map(|i| f64::from(i) * 0.03 - 45.0);
+        let indexes: Vec<f64> = odd.into_iter().chain(usual).collect();
+        let shares = [0.0, 1.0, 0.25, 1e-20, 1.0 - 1e-16, 0.0, 0.7];
+        let bits = |v: f64| if v.is_nan() { u64::MAX } else { v.to_bits() };
+        for (at, v) in indexes.chunks(ROWS - 3).enumerate() {
+            for shift in 0..shares.len() {
+                let y: Vec<f64> = (0..v.len())
+                    .map(|k| shares[(k + at + shift) % shares.len()])
+                    .collect();
+                for (is_logit, one) in [
+                    (true, frac_logit_obs as fn(f64, f64) -> (f64, f64, f64)),
+                    (false, frac_probit_obs),
+                ] {
+                    let mut all = [[0.5; ROWS]; 3];
+                    let mut lls = [[0.5; ROWS]; 1];
+                    frac_rows(is_logit, &y, v, &mut all);
+                    frac_rows(is_logit, &y, v, &mut lls);
+                    for k in 0..v.len() {
+                        let (ll, s, h) = one(y[k], v[k]);
+                        let found = [all[0][k], all[1][k], all[2][k], lls[0][k]].map(bits);
+                        assert_eq!(found, [ll, s, h, ll].map(bits), "{} {}", y[k], v[k]);
+                    }
+                }
+            }
+        }
     }
 }

@@ -17,15 +17,20 @@ pub fn set_product(to: MatMut<'_, f64>, a: MatRef<'_, f64>, b: MatRef<'_, f64>) 
 }
 
 /// `sums += rows' rows` on the upper triangle.
-#[inline(never)]
 pub fn add_cross_products(sums: MatMut<'_, f64>, rows: MatRef<'_, f64>) {
+    add_upper_products(sums, rows, rows);
+}
+
+/// `sums += left' right` on the upper triangle.
+#[inline(never)]
+pub fn add_upper_products(sums: MatMut<'_, f64>, left: MatRef<'_, f64>, right: MatRef<'_, f64>) {
     triangular_matmul(
         sums,
         BlockStructure::TriangularUpper,
         Accum::Add,
-        rows.transpose(),
+        left.transpose(),
         BlockStructure::Rectangular,
-        rows,
+        right,
         BlockStructure::Rectangular,
         1.0,
         Par::Seq,

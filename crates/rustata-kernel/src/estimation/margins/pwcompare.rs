@@ -4,10 +4,10 @@
 
 use super::*;
 use crate::commands::extract_if_in;
-use crate::commands::stats::{studentized_range_cdf, studentized_range_crit};
 use crate::dataset::ColumnData;
 use crate::dataset::ts_ops::{canonical_term, parse_ts_varname};
 use crate::estimation::ml_common::{matmul, transpose};
+use crate::estimation::multiple_comparisons::{self, LargestDifference};
 use crate::session::ReturnStore;
 use MatrixCell::Finite;
 
@@ -352,21 +352,27 @@ fn estimability(
 }
 
 /// Adjust the comparisons of terms with `sizes` margins by Tukey's method.
-fn adjust_tukey(table: &mut StataMatrix, sizes: &[usize], df: f64, level: f64) {
-    let (n, mut j) = (table.cols, 0);
+fn adjust_tukey(table: &mut StataMatrix, sizes: &[usize], level: f64, all: &LargestDifference) {
+    let pairs = multiple_comparisons::Compared::Pairs;
+    let (n, mut start) = (table.cols, 0);
     for &size in sizes {
-        let crit = studentized_range_crit(level / 100.0, size, df);
-        for _ in 0..size * (size - 1) / 2 {
-            table.values[7 * n + j] = Finite(crit);
-            let [b, se, t] = [0, 1, 2].map(|row| table.values[row * n + j]);
-            if let (Finite(b), Finite(se), Finite(t)) = (b, se, t) {
-                let q = t.abs() * std::f64::consts::SQRT_2;
-                let p = 1.0 - studentized_range_cdf(q, size, df);
-                for (row, value) in [(3, p), (4, b - crit * se), (5, b + crit * se)] {
-                    table.values[row * n + j] = Finite(value);
-                }
+        let crit = all.critical_value(pairs(size), level / 100.0);
+        let columns = start..start + size * (size - 1) / 2;
+        start = columns.end;
+        table.values[7 * n..][columns.clone()].fill(Finite(crit));
+        let tested = columns.filter_map(|j| {
+            let found = [0, 1, 2].map(|row| table.values[row * n + j]);
+            let [Finite(b), Finite(se), Finite(t)] = found else {
+                return None;
+            };
+            Some((j, b, se, t.abs()))
+        });
+        let tested: Vec<_> = tested.collect();
+        let asked: Vec<_> = tested.iter().map(|(.., t)| (pairs(size), *t)).collect();
+        for ((j, b, se, _), share) in tested.into_iter().zip(all.probabilities(&asked)) {
+            for (row, value) in [(3, 1.0 - share), (4, b - crit * se), (5, b + crit * se)] {
+                table.values[row * n + j] = Finite(value);
             }
-            j += 1;
         }
     }
 }
@@ -436,6 +442,7 @@ impl Compared {
         df_r: Option<f64>,
         level: f64,
         c_level: f64,
+        threads: usize,
     ) -> Result<RunTables, SessionError> {
         let opts = &options.shared;
         let Self { stripes, b, v, .. } = self;
@@ -508,7 +515,8 @@ impl Compared {
         }
         if options.tukey {
             if let Some(df) = df_r.filter(|_| !has_none) {
-                adjust_tukey(&mut pairs.table_vs, &self.sizes, df, levels.pairs);
+                let all = LargestDifference::new(df, threads);
+                adjust_tukey(&mut pairs.table_vs, &self.sizes, levels.pairs, &all);
             }
             for text in tables.macros.values_mut() {
                 *text = text.replace("Sidak", "Tukey").replace("sidak", "tukey");
@@ -762,7 +770,7 @@ pub(crate) fn exec_pwcompare(session: &mut StataSession, rest: &str) -> Result<(
     }
     let mut r = ReturnStore::default();
     let (mut found, mut weights, is_balanced) = compute(session, &model, &e, &options, &list)?;
-    let tables = found.tables(&options, df_r, level, c_level)?;
+    let tables = found.tables(&options, df_r, level, c_level, session.processors())?;
     let pairs = tables.pairs.as_ref().expect("comparisons were asked for");
     let mut contrasts = Vec::with_capacity(pairs.pairs.len() * model.b.len());
     for pair in &pairs.pairs {
@@ -842,7 +850,7 @@ pub(crate) fn exec_pwcompare(session: &mut StataSession, rest: &str) -> Result<(
             stripes: names.clone(),
             b: found.b,
             v: found.v,
-            scalars: posted.scalars,
+            scalars: posted.scalars.into(),
             macros: posted.macros,
             extra_matrices: posted.matrices,
             esample: vec![false; session.dataset().n_obs()],

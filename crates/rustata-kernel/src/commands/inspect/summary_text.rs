@@ -201,12 +201,12 @@ pub(crate) fn print_detail(
         format!("{:>12}", text.unwrap_or_default().trim())
     };
     let moment = |value| format!("   {}", number(value, &spread));
-    let sorted = &stats.sorted;
+    let values = &stats.ends;
     for (at, (p, value)) in stats.pctiles.iter().enumerate() {
         // The four smallest values stand beside the first percentiles, the largest beside the last.
         let extreme = match at {
-            0..=3 => sorted.get(at),
-            _ => sorted.len().checked_sub(9 - at).map(|at| &sorted[at]),
+            0..=3 => values.get(at),
+            _ => values.len().checked_sub(9 - at).map(|at| &values[at]),
         };
         let mut line = format!("{p:>2}%    {}", number(*value, &own));
         if at != 4 {

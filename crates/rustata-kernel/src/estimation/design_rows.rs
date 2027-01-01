@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use faer::traits::pulp::{Arch, Simd, WithSimd};
@@ -14,7 +15,7 @@ use faer::traits::pulp::{Arch, Simd, WithSimd};
 use crate::estimation::count_censored::{XTX_BLOCK, accumulate_weighted_xtx, add_xtx_block};
 use crate::estimation::factor::ExpandedDesignMatrix;
 use crate::estimation::ml_common::gather_x;
-use crate::estimation::ordered_products::{Cells, Products, Table};
+use crate::estimation::ordered_products::{Cells, FEW_COLS, Products, Table};
 use crate::parallel::for_each_task;
 use crate::session::StataSession;
 
@@ -25,6 +26,14 @@ pub(crate) struct DesignRows<'a> {
     rows: Rows<'a>,
     /// Threads for [`Self::weighted_xtx`].
     threads: usize,
+    /// The last result of [`Self::weighted_xtx_again`].
+    last: Mutex<Option<Weighted>>,
+}
+
+/// A `p x p` sum over the rows, and the weights that it belongs to.
+struct Weighted {
+    w: Vec<f64>,
+    cells: Vec<f64>,
 }
 
 enum Rows<'a> {
@@ -124,6 +133,10 @@ fn for_each_stored(col: &[f64], rows: &[usize], straight: bool, mut f: impl FnMu
     look(groups.len() * AT_ONCE, &values);
 }
 
+/// Ends the places of a column in [`NonzeroRows::gather`]. No place in a task is so large.
+const LAST: u16 = u16::MAX;
+const _: () = assert!(TASK_ROWS <= LAST as usize);
+
 impl NonzeroRows {
     /// Row `k` holds the entries `columns[c][rows[k]]`. `None` if there are more than `most`.
     pub(crate) fn gather(
@@ -135,17 +148,23 @@ impl NonzeroRows {
         let straight = rows.windows(2).all(|pair| pair[1] == pair[0] + 1);
         let mut ptr = vec![0usize; rows.len() + 1];
         let stored = AtomicUsize::new(0);
+        // The places in its task of the entries of each column, one column after the other. The columns
+        // are far larger than their entries, so they are read through only once.
+        let mut places = vec![Vec::<u16>::new(); rows.len().div_ceil(TASK_ROWS)];
         let tasks = ptr[1..].chunks_mut(TASK_ROWS).zip(rows.chunks(TASK_ROWS));
-        for_each_task(threads, tasks.collect(), |(counts, rows)| {
+        let tasks = tasks.zip(&mut places).collect();
+        for_each_task(threads, tasks, |((counts, rows), places)| {
             for col in columns {
-                let mut here = 0;
+                let before = places.len();
                 for_each_stored(col, rows, straight, |k, _| {
                     counts[k] += 1;
-                    here += 1;
+                    places.push(k as u16);
                 });
+                let here = places.len() - before;
                 if stored.fetch_add(here, Ordering::Relaxed) + here > most {
                     return;
                 }
+                places.push(LAST);
             }
         });
         let stored = stored.into_inner();
@@ -161,23 +180,26 @@ impl NonzeroRows {
         let mut maxima = vec![0.0; rows.len().div_ceil(TASK_ROWS)];
         let (mut cols_left, mut vals_left) = (&mut cols[..], &mut vals[..]);
         let mut tasks = Vec::with_capacity(maxima.len());
-        for (task, (rows, max)) in rows.chunks(TASK_ROWS).zip(&mut maxima).enumerate() {
+        let tasks_of_rows = rows.chunks(TASK_ROWS).zip(&mut maxima).zip(places);
+        for (task, ((rows, max), places)) in tasks_of_rows.enumerate() {
             let ptr = &ptr[task * TASK_ROWS..][..=rows.len()];
             let entries = ptr[rows.len()] - ptr[0];
             let (cols, vals);
             (cols, cols_left) = cols_left.split_at_mut(entries);
             (vals, vals_left) = vals_left.split_at_mut(entries);
-            tasks.push((rows, ptr, cols, vals, max));
+            tasks.push((rows, ptr, cols, vals, max, places));
         }
-        for_each_task(threads, tasks, |(rows, ptr, cols, vals, max)| {
+        for_each_task(threads, tasks, |(rows, ptr, cols, vals, max, places)| {
             let mut next: Vec<usize> = ptr.iter().map(|start| start - ptr[0]).collect();
-            for (c, col) in columns.iter().enumerate() {
-                for_each_stored(col, rows, straight, |k, v| {
+            let each_column = places.split(|&place| place == LAST);
+            for (c, (col, places)) in columns.iter().zip(each_column).enumerate() {
+                for k in places.iter().map(|&place| usize::from(place)) {
+                    let v = col[rows[k]];
                     cols[next[k]] = c as u32;
                     vals[next[k]] = v;
                     next[k] += 1;
                     *max = max_abs(*max, v);
-                });
+                }
             }
         });
         Some(Self {
@@ -316,12 +338,25 @@ pub(crate) fn add_dots(x: &[f64], p: usize, b: &[f64], from: usize, out: &mut [f
     if from == b.len() {
         return;
     }
+    if from == 0 && b.len() == p {
+        match p {
+            1 => return add_few_dots::<1>(x, b, out),
+            2 => return add_few_dots::<2>(x, b, out),
+            3 => return add_few_dots::<3>(x, b, out),
+            4 => return add_few_dots::<4>(x, b, out),
+            5 => return add_few_dots::<5>(x, b, out),
+            _ => {}
+        }
+    }
     // Several rows at a time: the next product of a row has to wait for the sum with this one.
     const ROWS: usize = 8;
     let (groups, rest) = out.as_chunks_mut::<ROWS>();
     let done = groups.len() * ROWS;
     for (sums, x) in groups.iter_mut().zip(x.chunks_exact(ROWS * p)) {
-        let rows: [&[f64]; ROWS] = std::array::from_fn(|r| &x[r * p..][..b.len()]);
+        let mut rows = [&x[..0]; ROWS];
+        for (row, x) in rows.iter_mut().zip(x.chunks_exact(p)) {
+            *row = &x[..b.len()];
+        }
         let mut acc = *sums;
         for j in from..b.len() {
             for (sum, row) in acc.iter_mut().zip(&rows) {
@@ -334,6 +369,17 @@ pub(crate) fn add_dots(x: &[f64], p: usize, b: &[f64], from: usize, out: &mut [f
         for (x, b) in row[from..b.len()].iter().zip(&b[from..]) {
             *sum += x * b;
         }
+    }
+}
+
+/// [`add_dots`] of all `P` columns. The compiler knows their number, which takes a third of the time.
+#[inline(always)]
+fn add_few_dots<const P: usize>(x: &[f64], b: &[f64], out: &mut [f64]) {
+    let Some(b) = b.first_chunk::<P>() else {
+        return;
+    };
+    for (sum, row) in out.iter_mut().zip(x.as_chunks::<P>().0) {
+        *sum = row.iter().zip(b).fold(*sum, |sum, (x, b)| sum + x * b);
     }
 }
 
@@ -578,6 +624,25 @@ impl<'a> DesignRows<'a> {
         }
     }
 
+    /// Adds `x_i b` to the numbers in `out` for each of the `rows`, from left to right. More of `b`
+    /// than there are columns is left out.
+    pub(crate) fn add_dots(&self, rows: Range<usize>, b: &[f64], out: &mut [f64]) {
+        let (p, b) = (self.p, &b[..self.p]);
+        match &self.rows {
+            Rows::All(_) if p == 0 => {}
+            Rows::All(x) => {
+                let x = &x[rows.start * p..rows.end * p];
+                Arch::new().dispatch(RowDots { x, b, out });
+            }
+            Rows::Nonzero(x) => {
+                let finite = b.iter().all(|v| v.is_finite());
+                for (out, i) in out.iter_mut().zip(rows) {
+                    *out = x.dot(i, p, *out, b, finite);
+                }
+            }
+        }
+    }
+
     /// `X' diag(w) X`, where each cell adds `(w_i x_ia) x_ic` for `a <= c` over the rows in order.
     pub(crate) fn xtx_by_rows(&self, w: &[f64]) -> Vec<f64> {
         let p = self.p;
@@ -614,6 +679,7 @@ impl<'a> DesignRows<'a> {
             p,
             rows,
             threads,
+            last: Mutex::default(),
         }
     }
 
@@ -639,7 +705,16 @@ impl<'a> DesignRows<'a> {
                 return Self::nonzero(x, n, p, threads);
             }
         }
-        Self::owned(gather_x(expanded, rows, cols), n, p)
+        Self::owned(gather_x(expanded, rows, cols), n, p).with_threads(threads)
+    }
+
+    /// The same rows, for so many threads.
+    pub(crate) fn with_threads(self, threads: usize) -> Self {
+        Self { threads, ..self }
+    }
+
+    pub(crate) fn threads(&self) -> usize {
+        self.threads
     }
 
     /// The `n` rows `x`, without their zeros if most entries are zero.
@@ -810,8 +885,22 @@ impl<'a> DesignRows<'a> {
         out: &mut [f64],
         stride: usize,
     ) {
+        self.add_products_from(0, f, z, cells, out, stride);
+    }
+
+    /// [`Self::add_products`] for the rows from `first` on, one for each factor.
+    fn add_products_from(
+        &self,
+        first: usize,
+        f: &[f64],
+        z: &DesignRows<'_>,
+        cells: Cells,
+        out: &mut [f64],
+        stride: usize,
+    ) {
         if let (Rows::All(x), Rows::All(y)) = (&self.rows, &z.rows) {
-            let (x, y) = (Table::rows(x, self.p), Table::rows(y, z.p));
+            let x = Table::rows(&x[first * self.p..], self.p);
+            let y = Table::rows(&y[first * z.p..], z.p);
             let rows = f.len();
             let f = |i: usize| f[i];
             let products = Products {
@@ -825,7 +914,7 @@ impl<'a> DesignRows<'a> {
         }
         let all: Vec<u32> = (0..self.p.max(z.p) as u32).collect();
         let abs_max = self.abs_max().max(z.abs_max());
-        for (i, &f) in f.iter().enumerate() {
+        for (i, &f) in (first..).zip(f) {
             let spelled_out = !(f * abs_max).is_finite();
             let (x_cols, x_vals) = self.entries(i, &all, spelled_out);
             let (z_cols, z_vals) = z.entries(i, &all, spelled_out);
@@ -839,6 +928,22 @@ impl<'a> DesignRows<'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// The products of [`Self::add_products`] where the factors come for a block of rows at a time.
+    pub(crate) fn block_products<'s>(
+        &'s self,
+        z: &'s DesignRows<'_>,
+        cells: Cells,
+    ) -> BlockProducts<'s> {
+        let few = z.p < FEW_COLS && !self.leaves_out_zeros() && !z.leaves_out_zeros();
+        BlockProducts {
+            x: self,
+            z,
+            cells,
+            factors: Vec::with_capacity(if few { 0 } else { self.n }),
+            at_once: few,
         }
     }
 
@@ -871,6 +976,26 @@ impl<'a> DesignRows<'a> {
         DesignRows::new(rows, n, p, self.threads)
     }
 
+    /// [`Self::weighted_xtx`], which is not computed again for the weights of the last call. Those of
+    /// a linear model never change.
+    pub(crate) fn weighted_xtx_again(&self, w: Vec<f64>) -> Vec<f64> {
+        // Nobody waits here: the sums are asked for one after the other.
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let bits = |v: &f64| v.to_bits();
+        if let Some(last) = &*last
+            && last.w.iter().map(bits).eq(w.iter().map(bits))
+        {
+            return last.cells.clone();
+        }
+        let cells = self.weighted_xtx(&w);
+        // Not if that takes more memory than the rows.
+        *last = (self.p * self.p <= self.n).then(|| Weighted {
+            w,
+            cells: cells.clone(),
+        });
+        cells
+    }
+
     /// `X' diag(w) X`. If the rows leave out their zeros, each thread adds up some of the cells
     /// over all rows.
     pub(crate) fn weighted_xtx(&self, w: &[f64]) -> Vec<f64> {
@@ -886,7 +1011,8 @@ impl<'a> DesignRows<'a> {
         // For few rows, `faer` rounds differently on some processors: leave them to it.
         let rest = n % XTX_BLOCK;
         let (w, last_w) = w.split_at(if rest <= 64 { n - rest } else { n });
-        let mut cells = vec![XtxCell::default(); p * p];
+        // Zeroed by the system, which only takes time for the parts of the matrix that are written to.
+        let mut cells: Vec<XtxCell> = vec![(0.0, 0.0, 0); p * p];
         let mut tasks = Vec::new();
         let mut cells_left = &mut cells[..];
         for a in x.shares(p, self.threads, |at, len| len - at) {
@@ -895,19 +1021,28 @@ impl<'a> DesignRows<'a> {
             tasks.push(NonzeroXtx { x, w, p, a, cells });
         }
         for_each_task(self.threads, tasks, |task| Arch::new().dispatch(task));
-        let mut h = faer::Mat::from_fn(p, p, |a, c| {
-            let cell = cells[a * p + c];
-            cell.done + cell.sum
-        });
-        if !last_w.is_empty() {
-            let last: Vec<f64> = (w.len()..n).flat_map(|i| x.full_row(i, p)).collect();
-            add_xtx_block(&mut h, &last, last_w, &mut vec![0.0; last.len()]);
-        }
-        for a in 0..p {
-            for c in a..p {
-                out[a * p + c] = h[(a, c)];
-                out[c * p + a] = h[(a, c)];
+        let total = |a: usize, c: usize| {
+            let (done, sum, _) = cells[a * p + c];
+            done + sum
+        };
+        let mut put = |a: usize, c: usize, total: f64| {
+            // Most are zero, and `out` is already.
+            if total != 0.0 {
+                out[a * p + c] = total;
+                out[c * p + a] = total;
             }
+        };
+        if last_w.is_empty() {
+            for a in 0..p {
+                (a..p).for_each(|c| put(a, c, total(a, c)));
+            }
+            return out;
+        }
+        let mut h = faer::Mat::from_fn(p, p, total);
+        let last: Vec<f64> = (w.len()..n).flat_map(|i| x.full_row(i, p)).collect();
+        add_xtx_block(&mut h, &last, last_w, &mut vec![0.0; last.len()]);
+        for a in 0..p {
+            (a..p).for_each(|c| put(a, c, h[(a, c)]));
         }
         out
     }
@@ -954,6 +1089,32 @@ impl RowProducts<'_> {
     }
 }
 
+/// See [`DesignRows::block_products`].
+pub(crate) struct BlockProducts<'s> {
+    x: &'s DesignRows<'s>,
+    z: &'s DesignRows<'s>,
+    cells: Cells,
+    /// Whether the products are added block by block. More columns take less time together.
+    at_once: bool,
+    factors: Vec<f64>,
+}
+
+impl BlockProducts<'_> {
+    /// Takes the factors of the next rows, the first of which is `first`.
+    pub(crate) fn add(&mut self, first: usize, f: &[f64], out: &mut [f64], stride: usize) {
+        if self.at_once {
+            (self.x).add_products_from(first, f, self.z, self.cells, out, stride);
+        } else {
+            self.factors.extend_from_slice(f);
+        }
+    }
+
+    /// Adds the products that are left.
+    pub(crate) fn finish(self, out: &mut [f64], stride: usize) {
+        (self.x).add_products(&self.factors, self.z, self.cells, out, stride);
+    }
+}
+
 /// The upper triangle that [`accumulate_weighted_xtx`] computes for the first `w.len()` rows, for
 /// at least 8 columns and more than 64 rows in the last block.
 ///
@@ -969,13 +1130,9 @@ struct NonzeroXtx<'a> {
     cells: &'a mut [XtxCell],
 }
 
-#[derive(Clone, Copy, Default)]
-struct XtxCell {
-    /// Sum of the blocks before `block`.
-    done: f64,
-    sum: f64,
-    block: usize,
-}
+/// The sum of the blocks before a block, the sum in it, and which one it is. A tuple, because `vec!` has
+/// zeros of a tuple from the system.
+type XtxCell = (f64, f64, usize);
 
 /// `WithSimd` only selects the instruction set that everything inlined here is compiled for.
 impl WithSimd for NonzeroXtx<'_> {
@@ -1008,16 +1165,16 @@ impl WithSimd for NonzeroXtx<'_> {
                 }
                 let row = &mut self.cells[a * p..][..p];
                 for (&c, &wxc) in cols[k..].iter().zip(&wx[k..]) {
-                    let cell = &mut row[c as usize];
-                    if cell.block != i / XTX_BLOCK {
-                        cell.done += cell.sum;
-                        cell.sum = 0.0;
-                        cell.block = i / XTX_BLOCK;
+                    let (done, sum, block) = &mut row[c as usize];
+                    if *block != i / XTX_BLOCK {
+                        *done += *sum;
+                        *sum = 0.0;
+                        *block = i / XTX_BLOCK;
                     }
-                    cell.sum = if fused {
-                        xa.mul_add(wxc, cell.sum)
+                    *sum = if fused {
+                        xa.mul_add(wxc, *sum)
                     } else {
-                        cell.sum + xa * wxc
+                        *sum + xa * wxc
                     };
                 }
             }

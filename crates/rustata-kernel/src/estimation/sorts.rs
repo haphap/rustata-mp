@@ -6,13 +6,15 @@
 
 mod panels;
 
+use std::cell::OnceCell;
+
 use super::bootstrap::find_top_level;
 use crate::commands::wrangle::cell_is_missing_at;
 use crate::commands::{
-    eval_row_mask, extract_if_in, parse_options, resolve_varlist, split_options,
+    SelectedRows, eval_row_selection, extract_if_in, parse_options, resolve_varlist, split_options,
 };
 use crate::dataset::{ColumnData, StataDataset, StataNum};
-use crate::session::inner_sorts::Run;
+use crate::session::inner_sorts::{Question, Run, remembered};
 use crate::session::{StataScalar, StataSession};
 
 /// What `command`, which just ended well, has sorted. `rest` is the text behind its name.
@@ -20,7 +22,7 @@ pub(crate) fn count_sorts_of_command(session: &StataSession, command: &str, rest
     // Without a list of variables, old results are shown again.
     let after = |count: &dyn Fn(&After<'_>)| {
         if !split_options(rest).0.trim().is_empty() {
-            count(&After { session });
+            count(&After::new(session));
         }
     };
     match command {
@@ -79,10 +81,10 @@ pub(crate) fn count_sorts_of_command(session: &StataSession, command: &str, rest
             done.value_sort(done.cluster(), 0);
         }),
         // The options stand before the colon.
-        "svy" if rest.contains(':') => After { session }.svy(),
+        "svy" if rest.contains(':') => After::new(session).svy(),
         "svy" => after(&|done| done.svy()),
         "jackknife" | "jknife" if rest.contains(':') => {
-            After { session }.jackknife();
+            After::new(session).jackknife();
         }
         "permute" => session.skip_sort(2),
         "simulate" | "simul" => {
@@ -90,28 +92,28 @@ pub(crate) fn count_sorts_of_command(session: &StataSession, command: &str, rest
             let progress = shows_progress(split_options(head).1);
             session.skip_sort(if progress { 2 } else { 0 });
         }
-        "pred" | "predi" | "predic" | "predict" => After { session }.predict(rest),
-        "estat" => After { session }.estat(rest),
-        "vif" => After { session }.vif(),
+        "pred" | "predi" | "predic" | "predict" => After::new(session).predict(rest),
+        "estat" => After::new(session).estat(rest),
+        "vif" => After::new(session).vif(),
         "lroc" | "lsens" => session.skip_sort(2 * session.dataset().n_obs()),
         "avplot" => session.skip_sort(session.dataset().n_obs()),
         "avplots" => {
-            let names = After { session }.coefficients();
+            let names = After::new(session).coefficients();
             let slopes = names.iter().filter(|name| *name != "_cons").count();
             session.skip_sort(slopes * session.dataset().n_obs());
         }
-        "sts" => After { session }.survivor_function(rest),
-        "xttest0" => After { session }.declare_again(),
+        "sts" => After::new(session).survivor_function(rest),
+        "xttest0" => After::new(session).declare_again(),
         _ if command.starts_with("xtdes") => {
             session.skip_sort(2 * session.dataset().n_obs());
-            After { session }.declare_again();
+            After::new(session).declare_again();
         }
         "swilk" | "sfrancia" | "sktest" => after(&|done| done.normality(command, rest)),
         "kwallis" => after(&|done| done.skip(6 * done.rows())),
         "ksmirnov" => after(&|done| done.ksmirnov(rest)),
         "spearman" => after(&|done| done.spearman(rest)),
         "median" => after(&|done| done.median(rest)),
-        "xtsum" => After { session }.sort(After { session }.panel()),
+        "xtsum" => After::new(session).sort(After::new(session).panel()),
         // They count their own sorts, whatever model was fitted before.
         "xtset" | "xtile" => {}
         _ if command.starts_with("xt") => after(&|done| done.panel_model(command, rest)),
@@ -133,7 +135,7 @@ pub(crate) fn shows_progress(options: &str) -> bool {
 
 /// What `xtset` without variables sorts. `ordered`: when the panels are in order already.
 pub(crate) fn count_declaration(session: &StataSession, ordered: bool) {
-    let done = After { session };
+    let done = After::new(session);
     match done.panel() {
         Some(panel) if ordered && done.panels_are_balanced(panel) => done.skip(done.rows()),
         _ if ordered => {}
@@ -143,7 +145,7 @@ pub(crate) fn count_declaration(session: &StataSession, ordered: bool) {
 
 /// What `regress`, which just fitted a model, has sorted.
 pub(crate) fn count_sorts_of_regress(session: &StataSession) {
-    let done = After { session };
+    let done = After::new(session);
     if !done.jackknife() {
         done.value_sort(done.cluster(), 0);
     }
@@ -152,9 +154,17 @@ pub(crate) fn count_sorts_of_regress(session: &StataSession) {
 /// What a command that just ended leaves behind.
 struct After<'a> {
     session: &'a StataSession,
+    sample: OnceCell<Vec<usize>>,
 }
 
 impl<'a> After<'a> {
+    fn new(session: &'a StataSession) -> Self {
+        Self {
+            session,
+            sample: OnceCell::new(),
+        }
+    }
+
     fn data(&self) -> &'a StataDataset {
         self.session.dataset()
     }
@@ -205,23 +215,36 @@ impl<'a> After<'a> {
     }
 
     /// The rows of the estimation sample.
-    fn sample(&self) -> Vec<usize> {
+    fn sample(&self) -> &[usize] {
+        self.sample.get_or_init(|| self.sample_rows().collect())
+    }
+
+    /// [`Self::sample`] for one walk over the rows.
+    fn sample_rows(&self) -> SelectedRows<'_> {
         if let Some(rows) = self.session.deferred_esample_rows() {
-            return rows.to_vec();
+            return SelectedRows::List(rows.iter());
         }
         match self.session.e_sample() {
-            Some(sample) => (0..sample.len()).filter(|&row| sample[row]).collect(),
-            None => (0..self.rows()).collect(),
+            Some(sample) => SelectedRows::Flags(sample, 0),
+            None => SelectedRows::Span(0..self.rows()),
         }
     }
 
     fn sample_size(&self) -> usize {
-        if let Some(rows) = self.session.deferred_esample_rows() {
-            return rows.len();
+        // So many flags are counted in one byte, which is much faster.
+        const BLOCK: usize = 255;
+        if let Some(sample) = self.sample.get() {
+            return sample.len();
         }
-        match self.session.e_sample() {
-            Some(sample) => sample.iter().filter(|&&on| on).count(),
-            None => self.rows(),
+        match self.sample_rows() {
+            SelectedRows::Flags(sample, _) => {
+                let count = |flags: &[bool]| flags.iter().fold(0, |n: u8, &on| n + u8::from(on));
+                sample
+                    .chunks(BLOCK)
+                    .map(|flags| usize::from(count(flags)))
+                    .sum()
+            }
+            rows => rows.count(),
         }
     }
 
@@ -231,13 +254,23 @@ impl<'a> After<'a> {
         }
     }
 
+    /// The course of the rows of the sample.
+    #[inline]
+    fn run_of(&self, compare: impl Fn(usize, usize) -> std::cmp::Ordering) -> Run {
+        Run::by(self.sample_rows(), |a, b| compare(*a, *b))
+    }
+
     /// A sort of the values of a variable in the sample, `less` of them.
     fn value_sort(&self, key: Option<usize>, less: usize) {
         let Some(key) = key else {
             return;
         };
-        let column: &ColumnData = self.data().variables()[key].data();
-        let run = Run::by(self.sample(), |a, b| column.cmp_rows(*a, *b));
+        let run = match self.data().variables()[key].data() {
+            ColumnData::Long(cells) => self.run_of(|a, b| cells[a].cmp_stata(cells[b])),
+            ColumnData::Float(cells) => self.run_of(|a, b| cells[a].cmp_stata(cells[b])),
+            ColumnData::Double(cells) => self.run_of(|a, b| cells[a].cmp_stata(cells[b])),
+            column => self.run_of(|a, b| column.cmp_rows(a, b)),
+        };
         if !run.rises && !run.falls {
             self.skip(run.count.saturating_sub(less) / 2);
         }
@@ -253,12 +286,14 @@ impl<'a> After<'a> {
                 .map(|at| self.data().variables()[at].name.clone())
                 .into_iter()
                 .collect();
-            let mut kept = vec![false; self.rows()];
-            self.sample().into_iter().for_each(|row| kept[row] = true);
-            self.session.inner_sort_of_kept(&kept, &names);
+            let by_cluster = || {
+                let kept = self.sample_rows();
+                self.session.inner_sort_of_rows(self.rows(), kept, &names);
+            };
+            by_cluster();
             // The second sort restores a declared order.
             if !self.data().sort_keys().is_empty() {
-                self.session.inner_sort_of_kept(&kept, &names);
+                by_cluster();
             }
             // `jackknife, nodots: regress y x` or `regress y x, vce(jackknife, nodots)`
             let line = self.text("cmdline").unwrap_or_default();
@@ -330,18 +365,10 @@ impl<'a> After<'a> {
         let Some(absorbed) = self.column("absvar") else {
             return;
         };
-        let sample = self.sample();
-        let all = sample.len() == self.rows();
+        let all = self.sample_size() == self.rows();
         match self.panel().zip(self.time()) {
             Some((panel, time)) => {
-                let threads = self.session.processors();
-                let rows = self
-                    .data()
-                    .group_all_rows_sorted_with_threads(&[panel, time], threads);
-                let order = rows.row_order();
-                let column = self.data().variables()[absorbed].data();
-                let in_order = |pair: &[usize]| column.cmp_rows(pair[0], pair[1]).is_le();
-                if !all || !order.windows(2).all(in_order) {
+                if !all || !(self.session).in_order_after(&[panel, time], &[absorbed]) {
                     self.skip(2 * self.rows());
                 }
                 if self.panels_are_balanced(panel) {
@@ -350,7 +377,7 @@ impl<'a> After<'a> {
             }
             None => {
                 let mut kept = vec![false; self.rows()];
-                sample.iter().for_each(|&row| kept[row] = true);
+                self.sample_rows().for_each(|row| kept[row] = true);
                 self.session.inner_sort_of_sample(&kept, &[absorbed]);
             }
         }
@@ -404,20 +431,17 @@ impl<'a> After<'a> {
         let Ok((main, if_expr, in_range)) = extract_if_in(split_options(rest).0) else {
             return;
         };
-        let mask = eval_row_mask(self.session, if_expr.as_deref(), in_range.as_ref());
+        let rows = eval_row_selection(self.session, if_expr.as_deref(), in_range.as_ref());
         let names = resolve_varlist(self.data(), &main, false);
-        let (Ok(mask), Ok(names)) = (mask, names) else {
+        let (Ok(rows), Ok(names)) = (rows, names) else {
             return;
         };
         for name in &names {
             if command != "sktest" {
-                self.session
-                    .inner_sort_of_kept(&mask, std::slice::from_ref(name));
+                let name = std::slice::from_ref(name);
+                (self.session).inner_sort_of_rows(self.rows(), rows.rows(), name);
             } else if let Some(variable) = self.data().variable(name) {
-                let rows = (0..self.rows()).filter(|&row| mask[row]);
-                let values = rows.filter_map(|row| variable.data().get_num(row));
-                self.session
-                    .inner_value_sort(values.filter_map(StataNum::finite));
+                self.session.inner_number_sort(variable.data(), &rows);
             }
         }
     }
@@ -460,7 +484,7 @@ impl<'a> After<'a> {
             if let Some(cluster) = self.cluster() {
                 (all, outer_levels) = (13, 8);
                 (0..2).for_each(|_| self.session.inner_sort(&[cluster]));
-                let clusters = self.data().group_rows_sorted(&[cluster], &self.sample());
+                let clusters = self.data().group_rows_sorted(&[cluster], self.sample());
                 self.skip(clusters.len());
             }
             (0..all).for_each(|_| self.session.inner_sort(&levels));
@@ -497,19 +521,21 @@ impl<'a> After<'a> {
 
     /// Whether all panels have the same number of rows, and each row has a time.
     fn panels_are_balanced(&self, panel: usize) -> bool {
-        let time = self.data().ts_var();
-        let time = time.and_then(|name| self.data().variable(name));
-        if time.is_some_and(|time| (0..self.rows()).any(|row| cell_is_missing_at(time.data(), row)))
-        {
-            return false;
-        }
-        let threads = self.session.processors();
-        let panels = self
-            .data()
-            .group_all_rows_sorted_with_threads(&[panel], threads);
-        let mut sizes = panels.iter().map(<[usize]>::len);
-        let first = sizes.next().unwrap_or(0);
-        panels.len() > 1 && first > 1 && sizes.all(|size| size == first)
+        let data = self.data();
+        let time = data.ts_var().and_then(|name| data.variable_index(name));
+        let look = || {
+            let time = time.map(|at| data.variables()[at].data());
+            if time.is_some_and(|time| (0..self.rows()).any(|row| cell_is_missing_at(time, row))) {
+                return 0;
+            }
+            let threads = self.session.processors();
+            let panels = data.group_all_rows_sorted_with_threads(&[panel], threads);
+            let mut sizes = panels.iter().map(<[usize]>::len);
+            let first = sizes.next().unwrap_or(0);
+            usize::from(panels.len() > 1 && first > 1 && sizes.all(|size| size == first))
+        };
+        let columns: Vec<usize> = [Some(panel), time].into_iter().flatten().collect();
+        remembered(data, Question::Balanced, &columns, look) != 0
     }
 
     /// The names of the declared order of the data start with `first` and `second`.
@@ -533,7 +559,6 @@ impl<'a> After<'a> {
             .split_whitespace()
             .filter(|term| *term != "_cons" && (!term.contains("c.") || term.contains("##")));
         let effects: Vec<Vec<&str>> = effects.map(effect_names).collect();
-        let sample = self.sample();
 
         let mut names: Vec<&str> = effects.concat();
         names.extend(&clusters);
@@ -541,13 +566,13 @@ impl<'a> After<'a> {
         names.dedup();
         for index in self.columns(&names.join(" ")) {
             if self.data().variables()[index].storage_type().is_string() {
-                let levels = self.data().group_rows_sorted(&[index], &sample).len();
+                let levels = self.data().group_rows_sorted(&[index], self.sample()).len();
                 self.skip(if levels > 1 { levels } else { 0 });
             }
         }
 
         let free: Vec<&Vec<&str>> = if effects.len() > 1 {
-            let is_free = |effect: &&Vec<&str>| !self.is_nested(effect, &clusters, &sample);
+            let is_free = |effect: &&Vec<&str>| !self.is_nested(effect, &clusters);
             effects.iter().filter(is_free).collect()
         } else {
             Vec::new()
@@ -555,7 +580,7 @@ impl<'a> After<'a> {
         for (k, first) in free.iter().enumerate() {
             for second in &free[k + 1..] {
                 if !self.is_declared_sorted(&[first.as_slice(), second.as_slice()].concat()) {
-                    self.skip(sample.len());
+                    self.skip(self.sample_size());
                 }
             }
         }
@@ -566,14 +591,14 @@ impl<'a> After<'a> {
                     .map(|k| clusters[k])
                     .collect();
                 if chosen.len() > 1 && !self.is_declared_sorted(&chosen) {
-                    self.skip(sample.len());
+                    self.skip(self.sample_size());
                 }
             }
         }
     }
 
     /// Whether each level of an absorbed effect lies in one cluster.
-    fn is_nested(&self, effect: &[&str], clusters: &[&str], sample: &[usize]) -> bool {
+    fn is_nested(&self, effect: &[&str], clusters: &[&str]) -> bool {
         if clusters.iter().any(|cluster| effect.contains(cluster)) {
             return true;
         }
@@ -581,14 +606,22 @@ impl<'a> After<'a> {
         if nested.is_none_or(|levels| matches!(levels, StataScalar::Float(0.0))) {
             return false;
         }
-        let levels = self
-            .data()
-            .group_rows_sorted(&self.columns(&effect.join(" ")), sample);
-        self.columns(&clusters.join(" ")).iter().any(|&cluster| {
-            let cluster = self.data().variables()[cluster].data();
-            let same = |rows: &[usize]| rows.iter().all(|&r| cluster.cmp_rows(rows[0], r).is_eq());
-            levels.iter().all(same)
-        })
+        let effect = self.columns(&effect.join(" "));
+        let clusters = self.columns(&clusters.join(" "));
+        let is_so_in = |rows: &[usize]| {
+            let threads = self.session.processors();
+            let levels = (self.data()).group_rows_sorted_with_threads(&effect, rows, threads);
+            clusters.iter().any(|&cluster| {
+                let cluster = self.data().variables()[cluster].data();
+                let same =
+                    |rows: &[usize]| rows.iter().all(|&r| cluster.cmp_rows(rows[0], r).is_eq());
+                levels.iter().all(same)
+            })
+        };
+        // A level in several clusters mostly shows among the first rows, and it is one in all rows.
+        const FIRST_ROWS: usize = 1 << 14;
+        let first: Vec<usize> = self.sample_rows().take(FIRST_ROWS).collect();
+        is_so_in(&first) && (first.len() < FIRST_ROWS || is_so_in(self.sample()))
     }
 
     /// Whether data in the declared order have to be sorted by `keys`. Only with declared times.
@@ -599,8 +632,7 @@ impl<'a> After<'a> {
     /// `xtset` in the middle of a command that has sorted the data, `differs`: in another order.
     /// After that the data are in the declared order.
     fn declare_after(&self, differs: bool) {
-        let threads = self.session.processors();
-        if differs && self.data().rows_in_order(&self.declared(), threads) {
+        if differs && self.session.rows_rise(&self.declared()) {
             self.skip(self.rows());
         }
         self.declare_again();
@@ -624,7 +656,7 @@ impl<'a> After<'a> {
             let Some(panel) = self.panel() else {
                 return self.session.inner_sort(&clusters);
             };
-            let sorted = (self.data()).rows_in_order(&[panel], self.session.processors());
+            let sorted = self.session.rows_rise(&[panel]);
             if !self.session.in_order_after(&[panel], &clusters) {
                 self.skip(if sorted { 2 } else { 3 } * self.rows());
             } else if !sorted {
@@ -702,8 +734,8 @@ impl<'a> After<'a> {
         let Ok((main, if_expr, in_range)) = extract_if_in(main) else {
             return;
         };
-        let Ok(mut kept) = eval_row_mask(self.session, if_expr.as_deref(), in_range.as_ref())
-        else {
+        let kept = eval_row_selection(self.session, if_expr.as_deref(), in_range.as_ref());
+        let Ok(kept) = kept else {
             return;
         };
         let group = parse_options(options).unwrap_or_default().into_iter();
@@ -715,16 +747,18 @@ impl<'a> After<'a> {
             .to_string();
         let mut names = vec![value];
         names.extend(group.map(|group| group.trim().to_string()));
-        for variable in names.iter().filter_map(|name| self.data().variable(name)) {
-            for (row, kept) in kept.iter_mut().enumerate() {
-                *kept &= !cell_is_missing_at(variable.data(), row);
-            }
-        }
+        let columns = names.iter().filter_map(|name| self.data().variable(name));
+        let columns: Vec<&ColumnData> = columns.map(|variable| variable.data()).collect();
+        let has_all = |row: &usize| {
+            !columns
+                .iter()
+                .any(|column| cell_is_missing_at(column, *row))
+        };
+        let kept: Vec<usize> = kept.rows().filter(has_all).collect();
         let rows = self.rows();
-        let more = usize::from(kept.contains(&false));
+        let more = usize::from(kept.len() < rows);
         self.skip((2 * (names.len() - 1) + more) * rows);
-        self.session
-            .inner_sort_of_kept(&kept, &names[names.len() - 1..]);
+        (self.session).inner_sort_of_rows(rows, kept, &names[names.len() - 1..]);
     }
 
     /// 4 sorts for two variables, 10 for three, 20 for four.
@@ -736,9 +770,8 @@ impl<'a> After<'a> {
             return;
         };
         let keys = self.columns(&names.join(" "));
-        let threads = self.session.processors();
         if let [first, second] = keys.as_slice() {
-            let unsorted = |key: usize| usize::from(!self.data().rows_in_order(&[key], threads));
+            let unsorted = |key: usize| usize::from(!self.session.rows_rise(&[key]));
             self.skip((2 + unsorted(*first) + unsorted(*second)) * self.rows());
         } else {
             let k = keys.len();
@@ -769,4 +802,33 @@ fn effect_names(term: &str) -> Vec<&str> {
         .map(|part| part.strip_prefix("i.").unwrap_or(part))
         .filter(|part| !part.is_empty() && !part.starts_with("c."))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::session::StataSession;
+
+    /// `reghdfe` sorts for workers and years unless every worker stays in one firm.
+    #[test]
+    fn one_worker_with_two_firms_counts_wherever_it_stands() {
+        let mut session = StataSession::new(std::env::temp_dir());
+        let data = "set obs 20000\nset seed 5\ngen worker = ceil(_n / 5)\n\
+            gen firm = ceil(worker / 10)\ngen year = mod(_n, 5)\n\
+            gen y = rnormal()\ngen x = rnormal()\n";
+        session.run_script(data).unwrap();
+        let changes = [
+            ("", 0),
+            ("replace firm = 1 in 20000\n", 20_000),
+            ("replace firm = 400 in 20000\n", 0),
+            ("replace firm = 2 in 3\n", 20_000),
+        ];
+        for (change, sorted) in changes {
+            session.run_script(change).unwrap();
+            let mut stream = session.sort_stream();
+            let regression = "quietly reghdfe y x, absorb(worker firm year) cluster(firm)\n";
+            session.run_script(regression).unwrap();
+            stream.skip_rows(sorted);
+            assert_eq!(session.sort_stream(), stream, "{change}");
+        }
+    }
 }

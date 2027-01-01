@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "case_id": "coefficient_table_xtreg_bootstrap",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 6,
+      "variables": [
+        {
+          "name": "line",
+          "storage_type": {
+            "kind": "str",
+            "width": 80
+          },
+          "label": null,
+          "display_format": "%80s",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "str",
+              "value": "Within  = 0.2857                                         min =         10"
+            },
+            {
+              "kind": "str",
+              "value": "Wald chi2(2)      =      74.86"
+            },
+            {
+              "kind": "str",
+              "value": "corr(u_i, Xb) = -0.0637                         Prob > chi2       =     0.0000"
+            },
+            {
+              "kind": "str",
+              "value": "Within  = 0.2661                                         min =         10"
+            },
+            {
+              "kind": "str",
+              "value": "Wald chi(2)       =      45.13"
+            },
+            {
+              "kind": "str",
+              "value": "sd(u_i + avg(e_i.)) = .7942753                  Prob > chi2       =     0.0000"
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "(file <STAGE>/shown.txt not found)\n---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n      name:  <unnamed>\n       log:  <STAGE>/shown.txt\n  log type:  text\n opened on:   1 Jan 2027, 00:05:22\n(running xtreg on estimation sample)\n\nBootstrap replications (6): ...... done\n\nFixed-effects (within) regression               Number of obs     =        200\nGroup variable: id                              Number of groups  =         20\n\nR-squared:                                      Obs per group:\n     Within  = 0.2857                                         min =         10\n     Between = 0.2254                                         avg =       10.0\n     Overall = 0.1946                                         max =         10\n\n                                                Wald chi2(2)      =      74.86\ncorr(u_i, Xb) = -0.0637                         Prob > chi2       =     0.0000\n\n                                     (Replications based on 20 clusters in id)\n------------------------------------------------------------------------------\n             |   Observed   Bootstrap                         Normal-based\n           y | coefficient  std. err.      z    P>|z|     [95% conf. interval]\n-------------+----------------------------------------------------------------\n           x |   .5012829   .0637866     7.86   0.000     .3762635    .6263022\n           z |  -.2540725   .0396172    -6.41   0.000    -.3317209   -.1764242\n       _cons |   2.626048   .1634781    16.06   0.000     2.305637    2.946459\n-------------+----------------------------------------------------------------\n     sigma_u |  .91185645\n     sigma_e |  1.3899592\n         rho |   .3008835   (fraction of variance due to u_i)\n------------------------------------------------------------------------------\nF test that all u_i=0: F(19, .) = 4.28                       Prob > F =      .\n(running xtreg on estimation sample)\n\nBootstrap replications (6): ...... done\n\nBetween regression (regression on group means)  Number of obs     =        200\nGroup variable: id                              Number of groups  =         20\n\nR-squared:                                      Obs per group:\n     Within  = 0.2661                                         min =         10\n     Between = 0.2388                                         avg =       10.0\n     Overall = 0.1756                                         max =         10\n\n                                                Wald chi(2)       =      45.13\nsd(u_i + avg(e_i.)) = .7942753                  Prob > chi2       =     0.0000\n\n                                     (Replications based on 20 clusters in id)\n------------------------------------------------------------------------------\n             |   Observed   Bootstrap                         Normal-based\n           y | coefficient  std. err.      z    P>|z|     [95% conf. interval]\n-------------+----------------------------------------------------------------\n           x |  -2.269113   .3433561    -6.61   0.000    -2.942079   -1.596148\n           z |   .4575218   1.739122     0.26   0.792    -2.951095    3.866139\n       _cons |   6.649034   3.405174     1.95   0.051    -.0249843    13.32305\n------------------------------------------------------------------------------\n      name:  <unnamed>\n       log:  <STAGE>/shown.txt\n  log type:  text\n closed on:   1 Jan 2027, 00:05:22\n--------------------------------------------------------------------------------\n(61 observations deleted)\n",
+    "output_files": {},
+    "completed": true
+  }
+}

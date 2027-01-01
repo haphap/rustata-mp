@@ -7,6 +7,7 @@ pub(crate) mod exact_digits;
 pub mod expr;
 pub mod expr_ext;
 mod failed_command;
+mod frame_links;
 pub mod macros;
 pub(crate) mod mata_runtime;
 pub(crate) mod regex_syntax;
@@ -18,6 +19,7 @@ pub(crate) mod stmt_cache;
 pub(crate) mod str_expr;
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
@@ -119,6 +121,7 @@ fn execute_lines(
     let fail = |session: &mut StataSession, err: SessionError| {
         if depth == 0 {
             session.sync_logs();
+            session.sync_written_files();
             session.set_last_rc(err.rc());
         }
         Err(err)
@@ -133,9 +136,12 @@ fn execute_lines(
     let _absent = ado_loader::absent::Run::begin();
     let mut executed_commands = 0usize;
     let mut exited_early = false;
+    let _kept = control_flow::ProgramLines(&stream);
+    let known = stream.known_lines();
 
     loop {
         failed_command::forget();
+        let line = known.as_ref().and_then(|known| known.next(&stream));
         let item = stream.next();
         let flow = match item.as_ref().map(Option::as_deref) {
             Ok(Some(SourceItem::DefineProgram(program))) => {
@@ -147,9 +153,15 @@ fn execute_lines(
                 executed_commands += 1;
                 // Cancellation is honoured at every statement boundary (do-files, programs,
                 // scripts, `stata()` re-entry).
-                session
-                    .check_cancelled()
-                    .and_then(|()| exec_stream_statement(session, &stream, ctx, *line_number, text))
+                session.check_cancelled().and_then(|()| {
+                    let known =
+                        line.and_then(|line| line.exec(session, ctx, &stream, *line_number, text));
+                    let Some(result) = known else {
+                        return exec_stream_statement(session, &stream, ctx, *line_number, text);
+                    };
+                    failed_command::note_statement(session, text, &result);
+                    result
+                })
             }
             Ok(None) => break,
             Err(err) => Err(err.clone()),
@@ -172,10 +184,11 @@ fn execute_lines(
             break;
         }
     }
-    if depth == 0
-        && let Err(err) = session.end_run_logs()
-    {
-        return fail(session, err);
+    if depth == 0 {
+        let files = session.end_run_files();
+        if let Err(err) = session.end_run_logs().and(files) {
+            return fail(session, err);
+        }
     }
     Ok((executed_commands, exited_early))
 }
@@ -390,6 +403,23 @@ fn full_setting(rest: &str) -> Result<Option<String>, SessionError> {
         return Ok(None);
     }
     Err(SessionError::syntax(format!("set {word}: invalid value")))
+}
+
+fn exec_set_command(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
+    match full_setting(rest)? {
+        Some(setting) => exec_full_setting(session, &setting),
+        None => Ok(()),
+    }
+}
+
+/// `set` with a text from [`full_setting`].
+fn exec_full_setting(session: &mut StataSession, setting: &str) -> Result<(), SessionError> {
+    if crate::commands::data_glue::exec_set_option(session, setting)?
+        || ado_support::exec_set(session, setting)?
+    {
+        return Ok(());
+    }
+    crate::commands::data::exec_set(session, setting)
 }
 
 /// Run a command that Stata does not count as a change of the data: `c(changed)` keeps its value,
@@ -678,7 +708,9 @@ fn with_fit_as_regress_cmd<T>(
     session: &mut StataSession,
     f: impl FnOnce(&mut StataSession) -> Result<T, SessionError>,
 ) -> Result<T, SessionError> {
-    let was_fit = session.e_returns().get_macro("cmd") == Some("fit");
+    // A program may also post results with this name.
+    let was_fit = session.active_estimation().is_some()
+        && session.e_returns().get_macro("cmd") == Some("fit");
     if was_fit {
         session.e_returns_mut().set_macro("cmd", "regress");
     }
@@ -1025,6 +1057,16 @@ fn dispatch_with_by_prefix(
     {
         return Err(SessionError::runtime(190, "in may not be combined with by"));
     }
+    // The panels that `xtsum, i()` declares would be lost: each group runs on a copy of its rows.
+    if cmd_lower == "xtsum"
+        && class == ByClass::PerGroup
+        && let Ok(clauses) = relocate_clauses(rest, &cmd_lower)
+        && let Ok(given) =
+            crate::commands::parse_options(crate::commands::split_options(&clauses).1)
+        && given.iter().any(|option| option.raw_name == "i")
+    {
+        return Err(SessionError::not_implemented("by ...: xtsum, i()"));
+    }
     match class {
         ByClass::OneCall => {
             let previous = session.set_by_group_context(Some(context));
@@ -1197,6 +1239,7 @@ fn run_by_recall(
     }
     let previous_ctx = session.set_by_group_context(None);
     session.enter_by_recall();
+    let _positions = KeptPositions::new();
     let mut outcome = Ok(Flow::Normal);
     for (index, (start, end)) in bounds.into_iter().enumerate() {
         if !noheader && session.output_enabled() {
@@ -1440,12 +1483,12 @@ fn run_by_masked(
     }
     let previous_ctx = session.set_by_group_context(None);
     // Defer full-length `e(sample)` boolean-mask materialization until loop exit when running
-    // native `regress` (unless the command itself references `e(sample)`), eliminating the last
-    // `O(G × N)` allocation while preserving exact `e(sample)` on normal exit, `r(2000)`/`r(2001)`,
-    // `rc0`, and early-error exit.
+    // native `regress` or `xtreg` (unless the command itself references `e(sample)`), eliminating
+    // the last `O(G × N)` allocation while preserving exact `e(sample)` on normal exit,
+    // `r(2000)`/`r(2001)`, `rc0`, and early-error exit.
     let defer = matches!(
         cmd_lower,
-        "reg" | "regr" | "regre" | "regres" | "regress" | "_regress"
+        "reg" | "regr" | "regre" | "regres" | "regress" | "_regress" | "xtreg"
     ) && !mentions_returns(inner_body, b'e');
     let previous_defer = session.set_defer_esample(defer);
     let mut outcome = Ok(Flow::Normal);
@@ -1474,7 +1517,10 @@ fn run_by_masked(
         let result = if let Some(rest) = eststo_rest {
             exec_eststo_command(session, ctx, line_number, rest, by_title)
         } else {
-            dispatch_command(session, ctx, line_number, inner_body)
+            let outer = std::mem::replace(&mut session.in_by_group, true);
+            let result = dispatch_command(session, ctx, line_number, inner_body);
+            session.in_by_group = outer;
+            result
         };
         session.set_row_restriction(previous);
         match result {
@@ -1502,7 +1548,7 @@ fn run_by_masked(
 
 /// Execute `f` with TS-operated varlist tokens (`d.x`, `L(1/2).x`, `L.x*`, `L.(x y)`, `d.abbr`)
 /// rewritten to canonical temporary columns materialized for the duration of the command.
-fn run_with_ts_varlist(
+pub(crate) fn run_with_ts_varlist(
     session: &mut StataSession,
     rest: &str,
     data_unchanged: bool,
@@ -1722,6 +1768,50 @@ fn dispatch_command(
     result
 }
 
+/// Runs a command with the text behind its name.
+type BuiltIn = fn(&mut StataSession, &str) -> Result<(), SessionError>;
+
+/// The function of `word`, if it is one of the small commands that programs repeat most. All of them
+/// are built into Stata, so no program takes their place, and need nothing but their text: a loop
+/// looks for them once.
+fn built_in(word: &str) -> Option<BuiltIn> {
+    let is = |full: &str, shortest: usize| word.len() >= shortest && full.starts_with(word);
+    let run: BuiltIn = match word.as_bytes().first()? {
+        b'a' if is("assert", 2) => crate::commands::data::exec_assert,
+        b'c' if word == "cd" => exec_cd,
+        b'c' if word == "char" => crate::commands::data::exec_char,
+        b'c' if is("confirm", 4) => ado_loader::exec_confirm,
+        b'd' if is("display", 2) => exec_display_command,
+        b'e' if is("ereturn", 4) => {
+            |session, rest| exec_return_command(session, ReturnTarget::E, rest)
+        }
+        b'f' if word == "file" => exec_file_command,
+        b'g' if is("global", 2) => {
+            |session, rest| exec_macro_assignment_to(session, MacroTarget::Global, rest)
+        }
+        b'g' if word == "gettoken" => ado_loader::exec_gettoken,
+        b'm' if is("matrix", 3) => crate::estimation::postest::exec_matrix,
+        b'p' if word == "post" => crate::commands::data_glue::exec_post,
+        b'r' if is("return", 3) => {
+            |session, rest| exec_return_command(session, ReturnTarget::R, rest)
+        }
+        b's' if word == "set" => exec_set_command,
+        b't' if word == "tempfile" => {
+            |session, rest| macros::exec_temp_command(session, macros::TempKind::File, rest)
+        }
+        b't' if word == "tempname" => {
+            |session, rest| macros::exec_temp_command(session, macros::TempKind::Name, rest)
+        }
+        b't' if word == "tempvar" => {
+            |session, rest| macros::exec_temp_command(session, macros::TempKind::Var, rest)
+        }
+        b't' if word == "timer" => crate::mata_host::exec_timer,
+        b't' if is("tokenize", 5) => ado_loader::exec_tokenize,
+        _ => return None,
+    };
+    Some(run)
+}
+
 fn run_command(
     session: &mut StataSession,
     ctx: ExecCtx<'_>,
@@ -1745,6 +1835,7 @@ fn run_command(
         lower_owned.as_str()
     };
     crate::commands::set_thread_varabbrev(session.varabbrev());
+    crate::estimation::factor::set_thread_user_version(session.user_version_num());
 
     // Programs run before weight-clause stripping and native dispatch, so they see an unmodified
     // `` `0' `` on their first call. Community commands honor `CommunityDispatchPolicy`. Stata
@@ -1829,21 +1920,22 @@ fn run_command(
         && let Some(call) =
             crate::estimation::bootstrap::vce_bootstrap(session, cmd_lower, rest, program_args)?
     {
-        let mut run = |session: &mut StataSession, cmd: &str| {
+        let run = |session: &mut StataSession, cmd: &str| {
             session.in_vce_bootstrap = true;
             let result = execute_expanded(session, ctx, line_number, cmd);
             session.in_vce_bootstrap = false;
             result.map(|_| ())
         };
-        crate::estimation::bootstrap::run_bootstrap(session, call, &mut run)?;
+        crate::estimation::bootstrap::run_bootstrap(session, call, &run)?;
         return Ok(Flow::Normal);
     }
 
+    if let Some(run) = built_in(cmd_lower) {
+        run(session, rest)?;
+        return Ok(Flow::Normal);
+    }
     match cmd_lower {
         "loc" | "loca" | "local" => exec_macro_assignment_to(session, MacroTarget::Local, rest)?,
-        "gl" | "glo" | "glob" | "globa" | "global" => {
-            exec_macro_assignment_to(session, MacroTarget::Global, rest)?
-        }
         "ma" | "mac" | "macr" | "macro" => {
             let trimmed = rest.trim();
             let (sub, args) = trimmed
@@ -1866,15 +1958,8 @@ fn run_command(
             }
         }
         "sca" | "scal" | "scala" | "scalar" => exec_scalar_command(session, rest)?,
-        "ret" | "retu" | "retur" | "return" => exec_return_command(session, ReturnTarget::R, rest)?,
-        "eret" | "eretu" | "eretur" | "ereturn" => {
-            exec_return_command(session, ReturnTarget::E, rest)?
-        }
         "sret" | "sretu" | "sretur" | "sreturn" => {
             exec_return_command(session, ReturnTarget::S, rest)?
-        }
-        "di" | "dis" | "disp" | "displ" | "displa" | "display" => {
-            exec_display_command(session, rest)?
         }
         "pr" | "pro" | "prog" | "progr" | "progra" | "program" if cmd_word == cmd_lower => {
             exec_program_command(session, ctx, rest)?
@@ -1908,18 +1993,8 @@ fn run_command(
             crate::commands::data::exec_clear(session, rest)?;
             if matches!(rest.trim().to_ascii_lowercase().as_str(), "all" | "*") {
                 session.ado_spine_mut().clear_all();
-            }
-        }
-        "set" => {
-            let Some(rest) = full_setting(rest)? else {
-                return Ok(Flow::Normal);
-            };
-            let rest = &rest;
-            if crate::commands::data_glue::exec_set_option(session, rest)? {
-                return Ok(Flow::Normal);
-            }
-            if !ado_support::exec_set(session, rest)? {
-                crate::commands::data::exec_set(session, rest)?;
+                // Black-box Stata 19.5: of the forms of `clear` only this one closes files.
+                session.close_all_file_handles();
             }
         }
         "log" => crate::commands::io::exec_log(session, rest)?,
@@ -2014,13 +2089,7 @@ fn run_command(
         "xtset" => crate::commands::panel::exec_xtset(session, rest)?,
         "iis" => crate::commands::panel::exec_iis(session, rest)?,
         "tis" => crate::commands::panel::exec_tis(session, rest)?,
-        "xtsum" => run_with_ts_varlist(
-            session,
-            rest,
-            true,
-            true,
-            crate::commands::panel::exec_xtsum,
-        )?,
+        "xtsum" => crate::commands::panel::exec_xtsum(session, rest)?,
         "xtdes" | "xtdesc" | "xtdescr" | "xtdescri" | "xtdescrib" | "xtdescribe" => {
             crate::commands::panel::exec_xtdescribe(session, rest)?
         }
@@ -2090,7 +2159,6 @@ fn run_command(
         "prop" | "propo" | "propor" | "proport" | "proporti" | "proportio" | "proportion" => {
             crate::estimation::mean::exec_proportion(session, rest)?
         }
-        "char" => crate::commands::data::exec_char(session, rest)?,
         "pca" if session.program("pca").is_none() => {
             crate::estimation::pca::exec_pca(session, rest)?
         }
@@ -2132,9 +2200,6 @@ fn run_command(
                 false,
                 crate::commands::inspect::exec_list,
             )?;
-        }
-        "as" | "ass" | "asse" | "asser" | "assert" => {
-            crate::commands::data::exec_assert(session, rest)?
         }
         "reg" | "regr" | "regre" | "regres" | "regress" | "_regress" => {
             // Black-box Stata 19.5: under `by:`/`bysort:`, top-level `(...)` in `regress` is a
@@ -2380,8 +2445,6 @@ fn run_command(
             crate::commands::pkg_mirror::exec_adoupdate(session, rest)?
         }
         "syntax" => exec_syntax(session, rest)?,
-        "gettoken" => ado_loader::exec_gettoken(session, rest)?,
-        "token" | "tokeni" | "tokeniz" | "tokenize" => ado_loader::exec_tokenize(session, rest)?,
         "parse" => ado_loader::exec_parse_legacy(session, rest)?,
         "marksample" => ado_loader::exec_marksample(session, rest)?,
         "_parsewt" => ado_loader::exec_parsewt(session, rest)?,
@@ -2390,7 +2453,6 @@ fn run_command(
         }
         "markout" => ado_loader::exec_markout(session, rest)?,
         "mark" => ado_loader::exec_mark(session, rest)?,
-        "conf" | "confi" | "confir" | "confirm" => ado_loader::exec_confirm(session, rest)?,
         "c_local" => exec_macro_assignment_to(session, MacroTarget::CallerLocal, rest)?,
         other
             if cmd_word == other
@@ -2401,9 +2463,6 @@ fn run_command(
                     || other.starts_with("m{")) =>
         {
             mata_runtime::exec_line(session, ctx, body)?
-        }
-        "mat" | "matr" | "matri" | "matrix" => {
-            crate::estimation::postest::exec_matrix(session, rest)?
         }
         "matlist" if session.program("matlist").is_none() => {
             crate::estimation::postest::exec_matlist(session, rest)?
@@ -2572,12 +2631,12 @@ fn run_command(
             crate::estimation::bootstrap::exec_bsample(session, rest)?
         }
         "bs" | "bootstrap" | "bstrap" if session.program("bootstrap").is_none() => {
-            crate::estimation::bootstrap::exec_bootstrap(session, rest, &mut |session, cmd| {
+            crate::estimation::bootstrap::exec_bootstrap(session, rest, &|session, cmd| {
                 execute_expanded(session, ctx, line_number, cmd).map(|_| ())
             })?
         }
         "jackknife" | "jknife" if !has_upper && session.program("jackknife").is_none() => {
-            crate::estimation::jackknife::exec_jackknife(session, rest, &mut |session, cmd| {
+            crate::estimation::jackknife::exec_jackknife(session, rest, &|session, cmd| {
                 execute_expanded(session, ctx, line_number, cmd).map(|_| ())
             })?
         }
@@ -2602,7 +2661,7 @@ fn run_command(
             })?
         }
         "mi" if session.program("mi").is_none() => {
-            crate::estimation::mi::exec_mi(session, rest, &mut |session, cmd| {
+            crate::estimation::mi::exec_mi(session, rest, &|session, cmd| {
                 execute_expanded(session, ctx, line_number, cmd).map(|_| ())
             })?
         }
@@ -2627,7 +2686,6 @@ fn run_command(
         "esizei" => crate::estimation::postest::exec_esizei(session, rest)?,
         "esize" => crate::estimation::postest::exec_esize(session, rest)?,
         "discard" => ado_loader::exec_discard(session, rest)?,
-        "timer" => crate::mata_host::exec_timer(session, rest)?,
         "numlist" => ado_loader::exec_numlist_command(session, rest)?,
         // Command names are case-sensitive: `IF 1 ...` / `IF(1) ...` are r(199).
         "if" if cmd_word == "if" => {
@@ -2657,11 +2715,6 @@ fn run_command(
         "err" | "erro" | "error" => control_flow::exec_error(session, rest)?,
         "preserve" => control_flow::exec_preserve(session, rest)?,
         "restore" => control_flow::exec_restore(session, rest)?,
-        "tempvar" => macros::exec_temp_command(session, macros::TempKind::Var, rest)?,
-        "tempname" => macros::exec_temp_command(session, macros::TempKind::Name, rest)?,
-        "tempfile" => macros::exec_temp_command(session, macros::TempKind::File, rest)?,
-        "file" => exec_file_command(session, rest)?,
-        "cd" => exec_cd(session, rest)?,
         "pwd" => {
             let text = absolute_directory(session.working_directory())
                 .display()
@@ -2914,7 +2967,9 @@ fn run_command(
                 exec_program_body(session, &program, program_args, ctx.depth, file_key)?;
                 return Ok(Flow::Normal);
             }
-            if crate::commands::data_glue::windows::exec_window_command(session, cmd_word, rest)? {
+            if crate::commands::data_glue::windows::exec_window_command(session, cmd_word, rest)?
+                || crate::commands::help::exec_help(session, cmd_word, rest)
+            {
                 return Ok(Flow::Normal);
             }
 
@@ -4154,24 +4209,68 @@ fn program_byable(program: &UserProgram) -> Option<ByableMode> {
 pub(crate) struct SortPreserve {
     /// Frame tempvar holding each observation's original position (`1..=N`).
     pub(crate) position_var: String,
+    /// The state of that variable, which any change or move of its values renews.
+    cells: u64,
     sort_keys: Vec<String>,
+}
+
+thread_local! {
+    /// The numbers `1..=N` of the last `sortpreserve` program, while some [`KeptPositions`] live.
+    static POSITIONS: RefCell<(usize, Option<Arc<crate::dataset::ColumnData>>)> =
+        const { RefCell::new((0, None)) };
+}
+
+/// While it lives, the `sortpreserve` programs called one after the other share the positions of
+/// the observations, instead of writing them down for each call.
+pub(crate) struct KeptPositions;
+
+impl KeptPositions {
+    pub(crate) fn new() -> Self {
+        POSITIONS.with_borrow_mut(|(users, _)| *users += 1);
+        Self
+    }
+}
+
+impl Drop for KeptPositions {
+    fn drop(&mut self) {
+        POSITIONS.with_borrow_mut(|(users, positions)| {
+            *users -= 1;
+            if *users == 0 {
+                *positions = None;
+            }
+        });
+    }
+}
+
+/// The numbers `1..=rows` as a variable.
+fn row_positions(rows: usize) -> Arc<crate::dataset::ColumnData> {
+    use crate::dataset::{ColumnData, PackedCol, PackedDouble};
+    POSITIONS.with_borrow_mut(|(users, kept)| {
+        if let Some(positions) = kept.as_ref().filter(|kept| kept.len() == rows) {
+            return Arc::clone(positions);
+        }
+        *kept = None;
+        let positions: PackedCol<PackedDouble> =
+            (1..=rows).map(|i| PackedDouble::finite(i as f64)).collect();
+        let positions = Arc::new(ColumnData::Double(positions));
+        *kept = (*users > 0).then(|| Arc::clone(&positions));
+        positions
+    })
 }
 
 /// Enter a `sortpreserve` program: like Stata 19.5, record each observation's position in a
 /// temporary variable (visible to the program: `c(k)` grows by one) and the declared sort order.
 pub(crate) fn begin_sortpreserve(session: &mut StataSession) -> Result<SortPreserve, SessionError> {
-    use crate::dataset::{ColumnData, PackedCol, PackedDouble, StataVariable};
     let sort_keys = session.dataset().sort_keys().to_vec();
     let position_var = session.allocate_tempvar();
-    let positions: PackedCol<PackedDouble> = (1..=session.dataset().n_obs())
-        .map(|i| PackedDouble::finite(i as f64))
-        .collect();
-    session.dataset_mut().add_variable(StataVariable::new(
-        position_var.clone(),
-        ColumnData::Double(positions),
-    ))?;
+    let positions = row_positions(session.dataset().n_obs());
+    let variable = crate::dataset::StataVariable::with_arc(position_var.clone(), positions);
+    let data = session.dataset_mut();
+    data.add_variable_unchecked_valid(variable)?;
+    let cells = data.variables().last().map(|var| var.cells_epoch());
     Ok(SortPreserve {
         position_var,
+        cells: cells.unwrap_or_default(),
         sort_keys,
     })
 }
@@ -4201,6 +4300,15 @@ pub(crate) fn end_sortpreserve(session: &mut StataSession, saved: SortPreserve) 
         return;
     };
     let threads = session.processors();
+    // Every row is where it was, and the keys are in order, so the old place has no work to do.
+    let data = session.dataset();
+    if data.variables()[position].cells_epoch() == saved.cells && data.rows_in_order(&keys, threads)
+    {
+        debug_assert!(rows_at_old_places(data.variables()[position].data()).is_none());
+        let _ = session.dataset_mut().remove_variable(&saved.position_var);
+        session.dataset_mut().set_sort_keys(saved.sort_keys);
+        return;
+    }
     if let Some(order) = rows_at_old_places(session.dataset().variables()[position].data()) {
         session
             .dataset_mut()
@@ -4941,101 +5049,6 @@ fn parse_eq_pairs(text: &str) -> Result<Vec<(String, Option<String>)>, SessionEr
     Ok(out)
 }
 
-/// Encode a single row's match-key tuple (preserving missing numeric values `.`, `.a`..`.z`
-/// as distinct matching keys, matching Stata `frlink`).
-fn frlink_row_key(
-    ds: &crate::dataset::StataDataset,
-    vars: &[String],
-    row: usize,
-) -> Result<Vec<String>, SessionError> {
-    let mut out = Vec::with_capacity(vars.len());
-    for vn in vars {
-        let v = ds
-            .variable(vn)
-            .ok_or_else(|| SessionError::runtime(111, format!("variable {vn} not found")))?;
-        match v.data().get(row) {
-            Some(crate::dataset::StataValue::Numeric(crate::dataset::StataNum::Finite(x))) => {
-                let norm = if x == 0.0 { 0.0 } else { x };
-                out.push(format!("N:{:016x}", norm.to_bits()));
-            }
-            Some(crate::dataset::StataValue::Numeric(crate::dataset::StataNum::Missing(m))) => {
-                out.push(format!("M:{m:?}"));
-            }
-            Some(crate::dataset::StataValue::Str(s)) => out.push(format!("S:{s}")),
-            Some(crate::dataset::StataValue::StrBytes(b)) => {
-                // Use pure ASCII hex for non-UTF-8 bytes so `frlink_target_keys` JSON
-                // characteristics never leak private-use `byte_text` escapes into `.dta` files.
-                let mut hex = String::with_capacity(2 + b.len() * 2);
-                hex.push_str("B:");
-                for byte in b {
-                    use std::fmt::Write;
-                    let _ = write!(&mut hex, "{byte:02x}");
-                }
-                out.push(hex);
-            }
-            Some(crate::dataset::StataValue::StrL(l)) => {
-                if let Ok(s) = std::str::from_utf8(l.as_bytes()) {
-                    out.push(format!("S:{s}"));
-                } else {
-                    let b = l.as_bytes();
-                    let mut hex = String::with_capacity(2 + b.len() * 2);
-                    hex.push_str("B:");
-                    for &byte in b {
-                        use std::fmt::Write;
-                        let _ = write!(&mut hex, "{byte:02x}");
-                    }
-                    out.push(hex);
-                }
-            }
-            None => out.push("M:Dot".to_string()),
-        }
-    }
-    Ok(out)
-}
-
-/// Deterministic, row-order-independent signature of a target frame's observation count and
-/// sorted key multiset. Re-sorting the target frame or editing non-key variables preserves
-/// this signature, whereas adding/dropping rows or modifying/duplicating keys invalidates it.
-fn frlink_target_signature(
-    ds: &crate::dataset::StataDataset,
-    tgt_keys: &[String],
-) -> Result<(String, std::collections::HashMap<Vec<String>, usize>), SessionError> {
-    let mut keys: Vec<Vec<String>> = Vec::with_capacity(ds.n_obs());
-    let mut index: std::collections::HashMap<Vec<String>, usize> =
-        std::collections::HashMap::with_capacity(ds.n_obs());
-    for r in 0..ds.n_obs() {
-        let k = frlink_row_key(ds, tgt_keys, r)?;
-        if index.insert(k.clone(), r).is_some() {
-            return Err(SessionError::runtime(
-                459,
-                "variables do not uniquely identify observations in linked frame",
-            ));
-        }
-        keys.push(k);
-    }
-    keys.sort();
-    // FNV-1a 128-bit split (two 64-bit hashes) over observation count + sorted key tuples.
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-    let mix = |h1: &mut u64, h2: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *h1 ^= u64::from(b);
-            *h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-            *h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
-            *h2 ^= u64::from(b).wrapping_add(0x9e);
-        }
-    };
-    mix(&mut h1, &mut h2, &(ds.n_obs() as u64).to_le_bytes());
-    for k in &keys {
-        for part in k {
-            mix(&mut h1, &mut h2, part.as_bytes());
-            mix(&mut h1, &mut h2, &[0x1f]);
-        }
-        mix(&mut h1, &mut h2, &[0x1e]);
-    }
-    Ok((format!("{}:{h1:016x}:{h2:016x}", ds.n_obs()), index))
-}
-
 /// Execute `frlink 1:1|m:1 varlist, frame(framename) [generate(newvar)]`.
 fn exec_frlink(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
     let (main, opts_raw) = crate::commands::split_options(rest);
@@ -5130,31 +5143,33 @@ fn exec_frlink(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
     session.inner_sort_by_names(&cur_keys);
     let target_columns = tgt_keys.iter().map(|key| target_ds.variable_index(key));
     session.inner_sort_of(&target_ds, &target_columns.flatten().collect::<Vec<_>>());
-    let (target_sig, target_index) = frlink_target_signature(&target_ds, &tgt_keys)?;
-    let mut target_keys_by_row: Vec<Vec<String>> = vec![Vec::new(); target_ds.n_obs()];
-    for (k, &r0) in &target_index {
-        target_keys_by_row[r0] = k.clone();
-    }
-    let target_keys_json = serde_json::to_string(&target_keys_by_row).unwrap_or_default();
-    let mut seen_cur: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
-    let n_cur = cur_ds.n_obs();
-    let mut link_vals = vec![crate::dataset::PackedLong::MISSING_DOT; n_cur];
+    let target = frame_links::FrameKeys::of(&target_ds, &tgt_keys)?;
+    let columns_of = |ds: &crate::dataset::StataDataset, names: &[String]| -> Vec<usize> {
+        names.iter().filter_map(|n| ds.variable_index(n)).collect()
+    };
+    let rows: Vec<usize> = (0..cur_ds.n_obs()).filter(|&row| mask[row]).collect();
+    let matches = frame_links::matches(
+        (cur_ds, &columns_of(cur_ds, &cur_keys)),
+        &rows,
+        one_to_one,
+        (&target_ds, &columns_of(&target_ds, &tgt_keys)),
+        session.processors(),
+    )
+    .ok_or_else(|| {
+        SessionError::runtime(
+            459,
+            "variables do not uniquely identify observations in current frame",
+        )
+    })?;
+    let mut link_vals = vec![crate::dataset::PackedLong::MISSING_DOT; cur_ds.n_obs()];
     let mut unmatched = 0usize;
-    for r in 0..n_cur {
-        if !mask[r] {
-            continue;
-        }
-        let k = frlink_row_key(cur_ds, &cur_keys, r)?;
-        if one_to_one && !seen_cur.insert(k.clone()) {
-            return Err(SessionError::runtime(
-                459,
-                "variables do not uniquely identify observations in current frame",
-            ));
-        }
-        if let Some(&trow0) = target_index.get(&k) {
-            link_vals[r] = crate::dataset::StataNum::Finite((trow0 + 1) as f64).to_packed_long();
-        } else {
-            unmatched += 1;
+    for (row, found) in matches {
+        match found {
+            Some(found) => {
+                let number = crate::dataset::StataNum::Finite((found + 1) as f64);
+                link_vals[row] = number.to_packed_long();
+            }
+            None => unmatched += 1,
         }
     }
     let var = crate::dataset::StataVariable::new(
@@ -5174,11 +5189,11 @@ fn exec_frlink(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
     );
     chars.insert(
         (link_var.clone(), "frlink_target_sig".to_string()),
-        target_sig,
+        target.signature,
     );
     chars.insert(
         (link_var.clone(), "frlink_target_keys".to_string()),
-        target_keys_json,
+        target.texts,
     );
     session.r_returns_mut().clear();
     session.r_returns_mut().set_scalar(
@@ -5236,72 +5251,36 @@ fn exec_frget(session: &mut StataSession, rest: &str) -> Result<(), SessionError
         .split_whitespace()
         .map(str::to_string)
         .collect();
-    let saved_sig = session
-        .dataset()
-        .characteristic(&link_var, "frlink_target_sig")
-        .map(str::to_string);
-    let saved_target_keys: Option<Vec<Vec<String>>> = session
-        .dataset()
-        .characteristic(&link_var, "frlink_target_keys")
-        .and_then(|j| serde_json::from_str(j).ok());
     let target_ds = session.frame_dataset_mut(&target_frame)?.clone();
-    let n_cur = session.dataset().n_obs();
 
     // Verify target frame link integrity and resolve live row positions from each row's
     // established link key (stored at `frlink` time) so that:
     // - re-sorting or editing non-key variables in the target frame retrieves live updated rows;
     // - editing match variables in the current frame preserves the established link;
     // - adding/dropping rows or modifying/duplicating keys in the target frame fails closed (`r(459)`).
-    let link_rows: Vec<Option<usize>> =
-        if !cur_keys.is_empty() && cur_keys.len() == tgt_keys.len() {
-            let (live_sig, live_index) = frlink_target_signature(&target_ds, &tgt_keys)?;
-            if saved_sig.as_deref() != Some(live_sig.as_str()) {
-                return Err(SessionError::runtime(
-                    459,
-                    format!("frame {target_frame} changed since frlink; rebuild the link"),
-                ));
-            }
-            let cur_ds = session.dataset();
-            let lv = cur_ds.variable(&link_var).ok_or_else(|| {
-                SessionError::runtime(111, format!("variable {link_var} not found"))
-            })?;
-            let mut rows = Vec::with_capacity(n_cur);
-            for r in 0..n_cur {
-                let Some(link_id_f) = lv.data().get_num(r).and_then(|n| n.finite()) else {
-                    rows.push(None);
-                    continue;
-                };
-                let orig_idx = (link_id_f.round() as usize).saturating_sub(1);
-                let live_tr = if let Some(ref saved_keys) = saved_target_keys
-                    && let Some(orig_key) = saved_keys.get(orig_idx)
-                    && let Some(&tr) = live_index.get(orig_key)
-                {
-                    tr
-                } else {
-                    let k = frlink_row_key(cur_ds, &cur_keys, r)?;
-                    *live_index.get(&k).ok_or_else(|| {
-                        SessionError::runtime(
-                            459,
-                            "frame link is invalid; rebuild the link with frlink rebuild",
-                        )
-                    })?
-                };
-                rows.push(Some(live_tr));
-            }
-            rows
-        } else {
-            let lv = session.dataset().variable(&link_var).ok_or_else(|| {
-                SessionError::runtime(111, format!("variable {link_var} not found"))
-            })?;
-            (0..n_cur)
-                .map(|r| {
-                    lv.data()
-                        .get_num(r)
-                        .and_then(|n| n.finite())
-                        .map(|v| (v.round() as usize).saturating_sub(1))
-                })
-                .collect()
-        };
+    let cur_ds = session.dataset();
+    let link = cur_ds
+        .variable(&link_var)
+        .ok_or_else(|| SessionError::runtime(111, format!("variable {link_var} not found")))?;
+    let at_the_link = frame_links::rows_at_the_link(link.data());
+    let link_rows = if !cur_keys.is_empty() && cur_keys.len() == tgt_keys.len() {
+        frame_links::rows_now(
+            at_the_link,
+            (cur_ds, &cur_keys),
+            (&target_ds, &tgt_keys),
+            cur_ds.characteristic(&link_var, "frlink_target_sig"),
+            cur_ds.characteristic(&link_var, "frlink_target_keys"),
+        )?
+        .ok_or_else(|| {
+            SessionError::runtime(
+                459,
+                format!("frame {target_frame} changed since frlink; rebuild the link"),
+            )
+        })?
+    } else {
+        let is_there = |row: &usize| *row < target_ds.n_obs();
+        (at_the_link.into_iter().map(|row| row.filter(is_there))).collect()
+    };
 
     let excluded: std::collections::HashSet<String> = match exclude_raw.as_deref() {
         Some(s) if !s.is_empty() => crate::commands::resolve_varlist(&target_ds, s, false)?
@@ -5349,14 +5328,7 @@ fn exec_frget(session: &mut StataSession, rest: &str) -> Result<(), SessionError
         let src_var = target_ds
             .variable(&src_name)
             .ok_or_else(|| SessionError::runtime(111, format!("variable {src_name} not found")))?;
-        let mut col = crate::dataset::ColumnData::empty_of_type(src_var.storage_type(), n_cur);
-        for (r, &tidx) in link_rows.iter().enumerate() {
-            if let Some(tr) = tidx
-                && let Some(val) = src_var.data().get(tr)
-            {
-                col.set_value(r, val)?;
-            }
-        }
+        let col = crate::dataset::gather_column(src_var.data(), &link_rows);
         let mut v = crate::dataset::StataVariable::new(dst_name.clone(), col);
         v.copy_label_from(src_var);
         v.display_format.clone_from(&src_var.display_format);
@@ -5522,6 +5494,17 @@ enum ReturnTarget {
     R,
     E,
     S,
+}
+
+impl ReturnTarget {
+    /// The command that writes there, and the class of the programs that may use it.
+    fn command(self) -> (&'static str, ProgramClass) {
+        match self {
+            Self::R => ("return", ProgramClass::RClass),
+            Self::E => ("ereturn", ProgramClass::EClass),
+            Self::S => ("sreturn", ProgramClass::SClass),
+        }
+    }
 }
 
 fn require_program_class(
@@ -5892,16 +5875,7 @@ fn exec_return_command(
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
-    let cmd_name = match target {
-        ReturnTarget::R => "return",
-        ReturnTarget::E => "ereturn",
-        ReturnTarget::S => "sreturn",
-    };
-    let required_class = match target {
-        ReturnTarget::R => ProgramClass::RClass,
-        ReturnTarget::E => ProgramClass::EClass,
-        ReturnTarget::S => ProgramClass::SClass,
-    };
+    let (cmd_name, required_class) = target.command();
     // `return|ereturn hidden|visible|historical[(#)] scalar|local|matrix ...` store an ordinary
     // result (hidden ones are only omitted from a plain `return list`).
     let abbreviates = |word: &str, full: &str, min| word.len() >= min && full.starts_with(word);
@@ -6109,6 +6083,20 @@ fn require_store_class(
     Ok(())
 }
 
+/// `return scalar name = value` with a name that is valid.
+fn return_scalar(
+    session: &mut StataSession,
+    target: ReturnTarget,
+    name: &str,
+    value: impl FnOnce(&StataSession) -> Result<StataScalar, SessionError>,
+) -> Result<(), SessionError> {
+    let (cmd_name, required_class) = target.command();
+    require_store_class(session, target, required_class, cmd_name)?;
+    let value = value(session)?;
+    return_store_mut(session, target).set_scalar(name, value);
+    Ok(())
+}
+
 /// The name that begins the text behind `return scalar` or `return local`, and what follows it.
 /// Black-box Stata 19.5: the name ends at the first ASCII character that is no letter, digit, `_`
 /// or `.` (`return local excluded(foo) "bar"`, `return local a"hello"` and `return local a+1`
@@ -6211,7 +6199,13 @@ fn exec_display_command(session: &mut StataSession, rest: &str) -> Result<(), Se
     } else {
         rest
     };
-    let mut shown = display_items(session, rest, DisplayTarget::Screen)?;
+    let shown = display_items(session, rest, DisplayTarget::Screen)?;
+    show_on_screen(session, shown);
+    Ok(())
+}
+
+/// Print what `display` has rendered.
+fn show_on_screen(session: &mut StataSession, mut shown: DisplayText) {
     if !shown.continued {
         shown.text.push('\n');
     }
@@ -6222,7 +6216,6 @@ fn exec_display_command(session: &mut StataSession, rest: &str) -> Result<(), Se
         session.write_smcl(&piece, as_is);
         (from, as_is) = (at, !as_is);
     }
-    Ok(())
 }
 
 /// Where rendered `display` / `file write` items go: `_tab` is a literal tab in files, and only
@@ -6258,49 +6251,102 @@ fn render_display_items(
     display_items(session, text, target).map(|shown| (shown.text, shown.continued))
 }
 
-/// Render `display`-style items: quoted strings, expressions (numbers in `%10.0g` unless an
-/// explicit `%fmt` precedes them), `as style` / `in style` (ignored except `smcl`), and the
-/// directives `_n`, `_newline(#)`, `_skip(#)`, `_column(#)`, `_dup(#)`, `_char(#)`, `_tab(#)`,
-/// `_continue`, `_asis`.
+/// Render `display`-style items ([`read_display_items`], [`show_items`]).
 fn display_items(
     session: &StataSession,
     text: &str,
     target: DisplayTarget,
 ) -> Result<DisplayText, SessionError> {
+    let items = read_display_items(text, target);
+    // Matrix functions (`rowsof(A)`, `el(A,i,j)`, `A[i,j]`) resolve as in a statement.
+    show_items(session, &items, target, |value: &String| {
+        crate::runtime::expr::eval_inline_expr(session, value).map(Shown::Value)
+    })
+}
+
+/// An item of `display`, with its expression as an `E`.
+#[derive(Debug, Clone, PartialEq)]
+enum DisplayItem<E> {
+    /// `as smcl`, which ends `_asis`.
+    Smcl,
+    /// `_n`, `_skip(3)`, ... under the name that [`parse_display_directive`] gives it.
+    Directive(&'static str, Option<Count>),
+    /// The format of the next value.
+    Format(expr_ext::DisplayFormat),
+    Value(E),
+}
+
+/// The number of a directive.
+#[derive(Debug, Clone, PartialEq)]
+enum Count {
+    Is(usize),
+    /// An expression.
+    Of(String),
+}
+
+impl Count {
+    fn read(text: &str) -> Self {
+        let digits = text.trim();
+        let is_number = digits.len() <= 9 && digits.bytes().all(|b| b.is_ascii_digit());
+        match digits.parse() {
+            Ok(count) if is_number => Self::Is(count),
+            _ => Self::Of(text.to_string()),
+        }
+    }
+}
+
+/// The value of an item.
+enum Shown<'a> {
+    /// Text without a zero byte.
+    Text(&'a str),
+    Value(StataScalar),
+}
+
+/// Read `display`-style items: quoted strings, expressions, a `%fmt` for the value behind it,
+/// `as style` / `in style` (ignored except `smcl`), and the directives `_n`, `_newline(#)`,
+/// `_skip(#)`, `_column(#)`, `_dup(#)`, `_char(#)`, `_tab(#)`, `_continue`, `_asis`. A wrong item is
+/// the last one: Stata finds it only after the values of those before it.
+fn read_display_items(
+    text: &str,
+    target: DisplayTarget,
+) -> Vec<Result<DisplayItem<String>, SessionError>> {
+    let mut items = Vec::new();
+    if let Err(err) = push_display_items(text, target, &mut items) {
+        items.push(Err(err));
+    }
+    items
+}
+
+fn push_display_items(
+    text: &str,
+    target: DisplayTarget,
+    out: &mut Vec<Result<DisplayItem<String>, SessionError>>,
+) -> Result<(), SessionError> {
     let trimmed = text.trim();
-    let mut out = String::new();
-    let mut switches = Vec::new();
-    let mut continued = false;
     if trimmed.is_empty() {
-        return Ok(DisplayText::default());
+        return Ok(());
     }
     let items = split_display_items(trimmed)?;
-    let mut pending_format: Option<String> = None;
-    let mut pending_dup: Option<usize> = None;
+    out.reserve(items.len());
+    let after_eq = || SessionError::syntax("expression required after =");
     let mut expect_expr_after_eq = false;
-    let mut idx = 0usize;
-    while idx < items.len() {
-        let item = items[idx].as_str();
-        idx += 1;
+    let mut items = items.into_iter().peekable();
+    while let Some(item) = items.next() {
         // `as style` / `in style` (black-box Stata 19.5: keywords and styles are case-sensitive;
         // `in` / `as` without a valid style is r(198)).
         if item == "as" || item == "in" {
             if expect_expr_after_eq {
-                return Err(SessionError::syntax("expression required after ="));
+                return Err(after_eq());
             }
-            if items
-                .get(idx)
-                .is_some_and(|next| is_display_style_word(next))
-            {
-                if items[idx].starts_with("sm") && switches.len() % 2 == 1 {
-                    switches.push(out.len());
-                }
-                idx += 1;
-                continue;
+            let Some(style) = items.next_if(|next| is_display_style_word(next)) else {
+                return Err(SessionError::syntax(format!(
+                    "{item}: invalid display style"
+                )));
+            };
+            if style.starts_with("sm") {
+                out.push(Ok(DisplayItem::Smcl));
             }
-            return Err(SessionError::syntax(format!(
-                "{item}: invalid display style"
-            )));
+            continue;
         }
         if let Some(head) = item
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -6311,81 +6357,25 @@ fn display_items(
                 "{item}: invalid display style"
             )));
         }
-        if let Some((name, arg)) = parse_display_directive(item) {
+        if let Some((name, arg)) = parse_display_directive(&item) {
             if expect_expr_after_eq {
-                return Err(SessionError::syntax("expression required after ="));
+                return Err(after_eq());
             }
-            let count = |default: usize| -> Result<usize, SessionError> {
-                match arg {
-                    None => Ok(default),
-                    Some(arg) => directive_count(session, name, arg),
-                }
-            };
-            match name {
-                "_n" | "_newline" => out.push_str(&"\n".repeat(count(1)?)),
-                "_s" | "_skip" => out.push_str(&" ".repeat(count(1)?)),
-                "_col" | "_column" => {
-                    let col = count(1)?.max(1);
-                    // Black-box: `: display` keeps `{col #}`, and on the screen the column counts
-                    // what is printed, also by an earlier `_continue`d call.
-                    let as_is = switches.len() % 2 == 1;
-                    if target == DisplayTarget::Screen || target == DisplayTarget::Macro && !as_is {
-                        switches.extend(as_is.then_some(out.len()));
-                        out.push_str(&format!("{{col {col}}}"));
-                        switches.extend(as_is.then_some(out.len()));
-                        continue;
-                    }
-                    let line_len = out
-                        .rsplit('\n')
-                        .next()
-                        .map_or(0, |line| line.chars().count());
-                    if line_len + 1 < col {
-                        out.push_str(&" ".repeat(col - 1 - line_len));
-                    }
-                }
-                "_tab" => {
-                    let fill = if target == DisplayTarget::File {
-                        "\t"
-                    } else {
-                        " "
-                    };
-                    out.push_str(&fill.repeat(count(1)?));
-                }
-                "_char" => {
-                    let code = count(0)?;
-                    let ch = u32::try_from(code)
-                        .ok()
-                        .and_then(char::from_u32)
-                        .ok_or_else(|| SessionError::syntax(format!("invalid _char({code})")))?;
-                    let mut buf = [0u8; 4];
-                    out.push_str(&crate::byte_text::bytes_to_text(
-                        ch.encode_utf8(&mut buf).as_bytes(),
-                    ));
-                }
-                "_dup" => pending_dup = Some(count(1)?),
-                "_c" | "_continue" => continued = true,
-                "_asis" if target == DisplayTarget::File => {
-                    return Err(SessionError::syntax("_asis not allowed"));
-                }
-                "_asis" if switches.len() % 2 == 0 => switches.push(out.len()),
-                "_asis" => {}
-                _ => unreachable!("parse_display_directive only returns known names"),
+            if name == "_asis" && target == DisplayTarget::File {
+                return Err(SessionError::syntax("_asis not allowed"));
             }
+            out.push(Ok(DisplayItem::Directive(name, arg.map(Count::read))));
             continue;
         }
         // In Stata `display` / `file write`, any top-level token beginning with `%` is a display
         // format specifier (returning r(120) when invalid, never evaluated as an expression).
         if item.starts_with('%') {
             if expect_expr_after_eq {
-                return Err(SessionError::syntax("expression required after ="));
+                return Err(after_eq());
             }
-            if expr_ext::parse_display_format(item).is_none() {
-                return Err(SessionError::runtime(
-                    120,
-                    format!("invalid %format `{item}`"),
-                ));
-            }
-            pending_format = Some(item.to_string());
+            let format = expr_ext::parse_display_format(&item)
+                .ok_or_else(|| SessionError::runtime(120, format!("invalid %format `{item}`")))?;
+            out.push(Ok(DisplayItem::Format(format)));
             continue;
         }
         // Stata allows a leading `=` before an expression in `display` / `: display`
@@ -6396,30 +6386,125 @@ fn display_items(
             continue;
         }
         expect_expr_after_eq = false;
-        let expr_item = item
+        let behind_eq = item
             .strip_prefix('=')
             .filter(|rest| !rest.starts_with('='))
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(item);
-
-        // Matrix functions (`rowsof(A)`, `el(A,i,j)`, `A[i,j]`) resolve as in a statement.
-        let value = crate::runtime::expr::eval_inline_expr(session, expr_item)?;
-        let fmt = pending_format.take();
-        let value = match value {
-            // A file gets the text up to a zero byte; everywhere else the byte shows as `\0`.
-            StataScalar::String(text) if text.contains('\0') => StataScalar::String(match target {
-                DisplayTarget::File => StataScalar::String(text).to_macro_string(),
-                DisplayTarget::Screen | DisplayTarget::Macro => text.replace('\0', "\\0"),
-            }),
-            value => value,
-        };
-        let rendered = render_display_value(&value, fmt.as_deref())?;
-        let times = pending_dup.take().unwrap_or(1);
-        out.push_str(&rendered.repeat(times));
+            .map(str::to_string);
+        out.push(Ok(DisplayItem::Value(behind_eq.unwrap_or(item))));
     }
     if expect_expr_after_eq {
-        return Err(SessionError::syntax("expression required after ="));
+        return Err(after_eq());
+    }
+    Ok(())
+}
+
+/// Render `items`, with their expressions evaluated by `evaluate`, one after the other.
+fn show_items<'a, E>(
+    session: &StataSession,
+    items: &[Result<DisplayItem<E>, SessionError>],
+    target: DisplayTarget,
+    evaluate: impl Fn(&E) -> Result<Shown<'a>, SessionError>,
+) -> Result<DisplayText, SessionError> {
+    let mut out = String::with_capacity(64);
+    let mut switches = Vec::new();
+    let mut continued = false;
+    let mut pending_format: Option<&expr_ext::DisplayFormat> = None;
+    let mut pending_dup: Option<usize> = None;
+    for item in items {
+        let value = match item.as_ref().map_err(Clone::clone)? {
+            DisplayItem::Smcl => {
+                if switches.len() % 2 == 1 {
+                    switches.push(out.len());
+                }
+                continue;
+            }
+            DisplayItem::Format(format) => {
+                pending_format = Some(format);
+                continue;
+            }
+            DisplayItem::Directive(name, number) => {
+                let count = |default: usize| match number {
+                    None => Ok(default),
+                    Some(Count::Is(count)) => Ok(*count),
+                    Some(Count::Of(arg)) => directive_count(session, name, arg),
+                };
+                match *name {
+                    "_n" | "_newline" => out.push_str(&"\n".repeat(count(1)?)),
+                    "_s" | "_skip" => out.push_str(&" ".repeat(count(1)?)),
+                    "_col" | "_column" => {
+                        let col = count(1)?.max(1);
+                        // Black-box: `: display` keeps `{col #}`, and on the screen the column
+                        // counts what is printed, also by an earlier `_continue`d call.
+                        let as_is = switches.len() % 2 == 1;
+                        if target == DisplayTarget::Screen
+                            || target == DisplayTarget::Macro && !as_is
+                        {
+                            switches.extend(as_is.then_some(out.len()));
+                            out.push_str(&format!("{{col {col}}}"));
+                            switches.extend(as_is.then_some(out.len()));
+                            continue;
+                        }
+                        let line_len = out
+                            .rsplit('\n')
+                            .next()
+                            .map_or(0, |line| line.chars().count());
+                        if line_len + 1 < col {
+                            out.push_str(&" ".repeat(col - 1 - line_len));
+                        }
+                    }
+                    "_tab" => {
+                        let fill = if target == DisplayTarget::File {
+                            "\t"
+                        } else {
+                            " "
+                        };
+                        out.push_str(&fill.repeat(count(1)?));
+                    }
+                    "_char" => {
+                        let code = count(0)?;
+                        let ch = u32::try_from(code)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .ok_or_else(|| {
+                                SessionError::syntax(format!("invalid _char({code})"))
+                            })?;
+                        let mut buf = [0u8; 4];
+                        out.push_str(&crate::byte_text::bytes_to_text(
+                            ch.encode_utf8(&mut buf).as_bytes(),
+                        ));
+                    }
+                    "_dup" => pending_dup = Some(count(1)?),
+                    "_c" | "_continue" => continued = true,
+                    "_asis" if switches.len() % 2 == 0 => switches.push(out.len()),
+                    "_asis" => {}
+                    _ => unreachable!("parse_display_directive only returns known names"),
+                }
+                continue;
+            }
+            DisplayItem::Value(value) => evaluate(value)?,
+        };
+        let format = pending_format.take();
+        let rendered = match &value {
+            Shown::Text(text) => display_text_in(text, format),
+            // A file gets the text up to a zero byte; everywhere else the byte shows as `\0`.
+            Shown::Value(StataScalar::String(text)) if text.contains('\0') => {
+                let text = match target {
+                    DisplayTarget::File => Cow::Borrowed(crate::byte_text::text_before_nul(text)),
+                    DisplayTarget::Screen | DisplayTarget::Macro => {
+                        Cow::Owned(text.replace('\0', "\\0"))
+                    }
+                };
+                Cow::Owned(display_text_in(&text, format).into_owned())
+            }
+            Shown::Value(StataScalar::String(text)) => display_text_in(text, format),
+            Shown::Value(value) => Cow::Owned(display_number(value, format)),
+        };
+        match pending_dup.take() {
+            None => out.push_str(&rendered),
+            Some(times) => out.push_str(&rendered.repeat(times)),
+        }
     }
     Ok(DisplayText {
         text: out,
@@ -6428,36 +6513,44 @@ fn display_items(
     })
 }
 
-fn render_display_value(value: &StataScalar, fmt: Option<&str>) -> Result<String, SessionError> {
-    let parsed_fmt = fmt.and_then(expr_ext::parse_display_format);
-    let num = match value {
-        StataScalar::String(text) => {
-            return Ok(match parsed_fmt {
-                Some(expr_ext::DisplayFormat::Str {
-                    width,
-                    left,
-                    center,
-                }) => pad_display(text, width, left, center),
-                _ => text.clone(),
-            });
-        }
+/// `text` as `display` shows it in `format`. One for numbers is ignored.
+fn display_text_in<'a>(text: &'a str, format: Option<&expr_ext::DisplayFormat>) -> Cow<'a, str> {
+    match format {
+        Some(&expr_ext::DisplayFormat::Str {
+            width,
+            left,
+            center,
+        }) => Cow::Owned(pad_display(text, width, left, center)),
+        _ => Cow::Borrowed(text),
+    }
+}
+
+/// `value`, a number, as `display` shows it in `format`.
+fn display_number(value: &StataScalar, format: Option<&expr_ext::DisplayFormat>) -> String {
+    use expr_ext::DisplayFormat;
+
+    static GENERAL: LazyLock<Option<DisplayFormat>> =
+        LazyLock::new(|| expr_ext::parse_display_format("%10.0g"));
+    let number = match value {
         StataScalar::Float(v) => crate::dataset::StataNum::from_f64(*v),
         StataScalar::Missing(tag) => crate::dataset::StataNum::Missing(*tag),
+        StataScalar::String(text) => return text.clone(),
     };
-    match (fmt, parsed_fmt) {
+    let text = match format {
         // A string format (`%-12s`, `%~9s`) in front of a number is ignored: the number displays
         // as without a format (black-box verified against Stata 19.5).
-        (None, _) | (Some(_), Some(expr_ext::DisplayFormat::Str { .. })) => {
-            Ok(expr_ext::format_display(num, "%10.0g").unwrap_or_else(|| value.to_macro_string()))
+        None | Some(DisplayFormat::Str { .. }) => {
+            let general = GENERAL.as_ref();
+            general.and_then(|format| expr_ext::format_parsed(number, format))
         }
-        (Some(fmt), Some(expr_ext::DisplayFormat::Numeric { left: true, .. }))
-        | (Some(fmt), Some(expr_ext::DisplayFormat::Time { left: true, .. })) => {
-            expr_ext::format_display(num, fmt)
-                .ok_or_else(|| SessionError::runtime(120, format!("invalid %format `{fmt}`")))
-        }
-        (Some(fmt), _) => expr_ext::format_display_padded(num, fmt)
-            .ok_or_else(|| SessionError::runtime(120, format!("invalid %format `{fmt}`"))),
-    }
+        Some(
+            format @ (DisplayFormat::Numeric { left: true, .. }
+            | DisplayFormat::Time { left: true, .. }),
+        ) => expr_ext::format_parsed(number, format),
+        Some(format) => expr_ext::format_parsed_padded(number, format),
+    };
+    // Only a string format, which is none of these, has no text for a number.
+    text.unwrap_or_else(|| value.to_macro_string())
 }
 
 fn pad_display(text: &str, width: usize, left: bool, center: bool) -> String {
@@ -7088,6 +7181,7 @@ fn exec_shell(session: &mut StataSession, rest: &str) -> Result<(), SessionError
         })?;
     session.check_cancelled()?;
     session.sync_logs();
+    session.sync_written_files();
     let cmd_str = rest.trim();
     if cmd_str.is_empty() {
         // In non-interactive/batch sessions, bare `shell` is a no-op rather than blocking stdin.
@@ -7160,6 +7254,7 @@ fn exec_shell(session: &mut StataSession, rest: &str) -> Result<(), SessionError
             .take()
             .map(|r| std::thread::spawn(move || read_bounded_stream(r)));
 
+        let started = std::time::Instant::now();
         loop {
             if session.cancel_token().is_cancelled() {
                 kill_tree(&mut child);
@@ -7170,7 +7265,12 @@ fn exec_shell(session: &mut StataSession, rest: &str) -> Result<(), SessionError
             }
             match child.try_wait() {
                 Ok(Some(_status)) => break,
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) => {
+                    // Most commands end within a few milliseconds, so the first pauses are short.
+                    let pause = started.elapsed() / 4;
+                    let (least, most) = (Duration::from_micros(100), Duration::from_millis(10));
+                    std::thread::sleep(pause.clamp(least, most));
+                }
                 Err(err) => {
                     kill_tree(&mut child);
                     drop(stdout_handle);
@@ -7239,6 +7339,8 @@ fn exec_file_command(session: &mut StataSession, rest: &str) -> Result<(), Sessi
 }
 
 fn exec_file_open(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
+    use crate::session::write_file::Place;
+
     let (main, options) = crate::commands::split_options(rest);
     let (handle, after) = split_first_word(main.trim());
     if !is_valid_stata_name(handle) {
@@ -7350,7 +7452,7 @@ fn exec_file_open(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         ));
     }
 
-    if let Some(mem_fs) = session.memory_fs() {
+    if let Some(mem_fs) = session.memory_fs().cloned() {
         let access = if read {
             crate::session::PathAccess::Read
         } else {
@@ -7395,13 +7497,8 @@ fn exec_file_open(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         if replace && !exists {
             session.write_output_line(&format!("(file {display_name} not found)"));
         }
-        let file_handle = crate::session::FileHandle {
-            path: resolved,
-            mode: crate::session::FileHandleMode::Write,
-            contents: Vec::new(),
-            position: 0,
-        };
-        return session.open_file_handle(handle, file_handle);
+        let place = Place::Memory(mem_fs);
+        return session.open_written_file(handle, resolved, place);
     }
 
     // The file is authorised AND opened here, by descriptor (no symbolic link is followed below
@@ -7458,13 +7555,7 @@ fn exec_file_open(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     if replace && !exists {
         session.write_output_line(&format!("(file {display_name} not found)"));
     }
-    let file_handle = crate::session::FileHandle {
-        path: opened.path,
-        mode: crate::session::FileHandleMode::Write,
-        contents: Vec::new(),
-        position: 0,
-    };
-    session.open_file_handle_with_descriptor(handle, file_handle, opened.file)
+    session.open_written_file(handle, opened.path, Place::Disk(opened.file))
 }
 
 fn exec_file_read(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
@@ -7511,7 +7602,7 @@ fn exec_file_read(session: &mut StataSession, rest: &str) -> Result<(), SessionE
 
 fn exec_file_write(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
     let (handle, items) = split_first_word(rest.trim());
-    let path = match session.file_handle(handle) {
+    match session.file_handle(handle) {
         None => {
             return Err(SessionError::runtime(
                 111,
@@ -7523,42 +7614,23 @@ fn exec_file_write(session: &mut StataSession, rest: &str) -> Result<(), Session
                 "file handle {handle} not open for writing"
             )));
         }
-        Some(file) => file.path.clone(),
-    };
+        Some(_) => {}
+    }
     let (text, _) = render_display_items(session, items, DisplayTarget::File)?;
-    let bytes = crate::byte_text::text_to_bytes(&text);
-    if let Some(mem_fs) = session.memory_fs() {
-        return mem_fs.append_bytes(&path, &bytes).map_err(|err| {
-            SessionError::runtime(
-                693,
-                format!("file {} could not be written: {err}", path.display()),
-            )
-        });
-    }
-    use std::io::Write as _;
-    if crate::outside::can_be_of_a_command(&path) {
-        // Its text is another one from now on.
-        session
-            .fs_may_change_file(&path)
-            .map_err(|err| SessionError::runtime(693, err.to_string()))?;
-    }
-    // Write through the descriptor `file open` authorised and opened; the path is never
-    // reopened, so swapping it (or a directory above it) cannot redirect the write.
-    let out = session.file_handle_descriptor(handle).ok_or_else(|| {
+    write_to_handle(session, handle, &text)
+}
+
+/// Add `text` to the file behind `handle`, which is open for writing.
+fn write_to_handle(session: &StataSession, handle: &str, text: &str) -> Result<(), SessionError> {
+    // A copy of the session for repetitions goes without the open files.
+    let file = session.written_file(handle).ok_or_else(|| {
         SessionError::runtime(
             603,
-            format!(
-                "file {} could not be written: it is not open",
-                path.display()
-            ),
+            format!("file handle {handle} could not be written: it is not open"),
         )
     })?;
-    (&*out).write_all(&bytes).map_err(|err| {
-        SessionError::runtime(
-            693,
-            format!("file {} could not be written: {err}", path.display()),
-        )
-    })
+    file.append(&crate::byte_text::text_to_bytes(text))
+        .map_err(crate::session::write_failed)
 }
 
 #[cfg(test)]

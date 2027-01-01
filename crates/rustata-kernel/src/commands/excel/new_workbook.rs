@@ -25,8 +25,6 @@ use super::{
 use crate::parallel::for_each_task;
 use crate::session::{SessionError, StataSession};
 
-/// Smaller exports take less time with all cells in a workbook of the library.
-pub(super) const MIN_CELLS: usize = 1000;
 const SHEET_PART: &str = "xl/worksheets/sheet1.xml";
 const STRINGS_PART: &str = "xl/sharedStrings.xml";
 const MAX_ROWS: usize = 1_048_576;
@@ -86,9 +84,8 @@ pub(super) fn export_new_workbook(
 /// A column and what one look at all of its cells has shown.
 struct Column<'a> {
     source: ExportColumn<'a>,
-    /// The rows of the first and the last cell that is not blank, counted from the first
-    /// observation.
-    rows: Option<(usize, usize)>,
+    /// The number of rows.
+    rows: usize,
     /// The row of the first number that has the number format of the column.
     first_formatted: Option<usize>,
     /// Its place among the columns with texts.
@@ -106,11 +103,11 @@ impl<'a> Column<'a> {
         kept: impl Iterator<Item = usize>,
         text_columns: &mut usize,
     ) -> Result<Self, SessionError> {
-        let (mut rows, mut first_formatted) = (None, None);
+        let (mut rows, mut first_formatted) = (0, None);
         let (mut has_text, mut has_shared_text) = (false, false);
         for (row, obs) in kept.enumerate() {
             match source.cell(obs)? {
-                ExportCell::Blank => continue,
+                ExportCell::Blank => {}
                 ExportCell::Number { formatted, .. } => {
                     if formatted && first_formatted.is_none() {
                         first_formatted = Some(row);
@@ -121,7 +118,7 @@ impl<'a> Column<'a> {
                     has_shared_text |= !text.is_empty();
                 }
             }
-            rows = Some((rows.map_or(row, |(first, _)| first), row));
+            rows = row + 1;
         }
         let text_slot = has_text.then_some(*text_columns);
         *text_columns += usize::from(has_text);
@@ -238,24 +235,17 @@ impl<'a> Sheet<'a> {
     }
 
     fn last_row(&self) -> Option<usize> {
-        let last = self.columns.iter().filter_map(|column| column.rows);
-        let last = last.map(|(_, last)| self.first_data_row() + last).max();
-        last.or(self.header.is_some().then_some(self.origin_row))
+        let rows = self.columns.first().map_or(0, |column| column.rows);
+        (self.first_data_row() + rows)
+            .checked_sub(1)
+            .filter(|&last| last >= self.origin_row)
     }
 
-    /// The range of the cells that are not blank.
+    /// The range of the cells.
     fn dimension(&self, last_row: usize) -> String {
-        let used = (self.columns.iter())
-            .filter(|column| self.header.is_some() || column.rows.is_some())
-            .map(|column| u32::from(column.source.col));
-        let first_row = if self.header.is_some() {
-            self.origin_row
-        } else {
-            let first = self.columns.iter().filter_map(|column| column.rows);
-            self.origin_row + first.map(|(first, _)| first).min().unwrap_or(0)
-        };
-        let first = cell_ref(first_row as u32, used.clone().min().unwrap_or(0));
-        let last = cell_ref(last_row as u32, used.max().unwrap_or(0));
+        let column = |column: Option<&Column>| column.map_or(0, |c| u32::from(c.source.col));
+        let first = cell_ref(self.origin_row as u32, column(self.columns.first()));
+        let last = cell_ref(last_row as u32, column(self.columns.last()));
         if first == last {
             first
         } else {
@@ -343,6 +333,9 @@ impl<'a> Sheet<'a> {
         xml.reserve(rows * width * 40);
         let mut cells = vec![Cell::Blank; SPAN_ROWS * width];
         let mut row_text = Vec::new();
+        let number = |column: Option<&Column>| column.map_or(0, |c| u32::from(c.source.col) + 1);
+        let (first, last) = (number(self.columns.first()), number(self.columns.last()));
+        let spans = format!("\" spans=\"{first}:{last}\">");
         let mut start = 0;
         while start < rows {
             let end = rows.min(start + SPAN_ROWS - (block.first_row + start) % SPAN_ROWS);
@@ -355,29 +348,16 @@ impl<'a> Sheet<'a> {
                 }
             }
             let cells = &cells[..(end - start) * width];
-            let used = |index: &usize| {
-                let mut column = cells[*index..].iter().step_by(width);
-                column.any(|cell| !matches!(cell, Cell::Blank))
-            };
-            let first = (0..width).find(used);
-            let last = (0..width).rfind(used);
-            if let (Some(first), Some(last)) = (first, last) {
-                let number = |index: usize| u32::from(self.columns[index].source.col) + 1;
-                let spans = format!("\" spans=\"{}:{}\">", number(first), number(last));
-                for (row, cells) in (block.first_row + start + 1..).zip(cells.chunks_exact(width)) {
-                    if cells.iter().all(|cell| matches!(cell, Cell::Blank)) {
-                        continue;
-                    }
-                    row_text.clear();
-                    push_number(&mut row_text, row as f64);
-                    xml.extend_from_slice(b"<row r=\"");
-                    xml.extend_from_slice(&row_text);
-                    xml.extend_from_slice(spans.as_bytes());
-                    for (column, cell) in self.columns.iter().zip(cells) {
-                        write_cell(xml, column, &row_text, *cell);
-                    }
-                    xml.extend_from_slice(b"</row>");
+            for (row, cells) in (block.first_row + start + 1..).zip(cells.chunks_exact(width)) {
+                row_text.clear();
+                push_number(&mut row_text, row as f64);
+                xml.extend_from_slice(b"<row r=\"");
+                xml.extend_from_slice(&row_text);
+                xml.extend_from_slice(spans.as_bytes());
+                for (column, cell) in self.columns.iter().zip(cells) {
+                    write_cell(xml, column, &row_text, *cell);
                 }
+                xml.extend_from_slice(b"</row>");
             }
             start = end;
         }
@@ -400,7 +380,7 @@ impl<'a> Sheet<'a> {
 
 fn write_cell(xml: &mut Vec<u8>, column: &Column, row: &[u8], cell: Cell) {
     let middle = match cell {
-        Cell::Blank => return,
+        Cell::Blank => "\"/>",
         Cell::Number(_, true) => &column.formatted,
         Cell::Number(_, false) => "\"><v>",
         Cell::Text(EMPTY_TEXT) => "\" t=\"str\"><f>\"\"</f><v>",
@@ -412,6 +392,7 @@ fn write_cell(xml: &mut Vec<u8>, column: &Column, row: &[u8], cell: Cell) {
     match cell {
         Cell::Number(value, _) => push_number(xml, value),
         Cell::Text(number) if number != EMPTY_TEXT => push_number(xml, f64::from(number)),
+        Cell::Blank => return,
         _ => {}
     }
     xml.extend_from_slice(b"</v></c>");
@@ -731,8 +712,20 @@ mod tests {
         let names = session.dataset().variables().iter();
         let names: Vec<_> = names.map(|var| var.name.clone()).collect();
         let mask: Vec<bool> = (0..session.dataset().n_obs()).map(keep).collect();
-        let cells = export_cells(session, &names, &mask, &opts, false).unwrap();
-        let expected = parts(&write_workbook(&[("A & b".to_string(), cells)]).unwrap());
+        let mut cells = export_cells(session, &names, &mask, &opts, false).unwrap();
+        // The library leaves out cells without a value, so it gets a number for them.
+        for cell in cells.values_mut() {
+            if matches!(cell, OutCell::Empty) {
+                *cell = OutCell::Number {
+                    value: 987_654_321.0,
+                    num_fmt: None,
+                };
+            }
+        }
+        let mut expected = parts(&write_workbook(&[("A & b".to_string(), cells)]).unwrap());
+        for (_, text) in &mut expected {
+            *text = text.replace("><v>987654321</v></c>", "/>");
+        }
         let mut export = |threads| {
             session.set_processors(threads).unwrap();
             let name = "A & b".to_string();
@@ -802,9 +795,10 @@ label variable x "a & b"
             export_new_workbook(&session, "S".into(), &names, &[true; 3], &opts)
         };
         export(&["x"], "cell(A1048574)").unwrap();
-        // Blank cells need no place.
-        export(&["y"], "cell(A1048576)").unwrap();
-        assert_eq!(export(&["x"], "cell(A1048575)").unwrap_err().rc(), 603);
+        // So do cells without a value.
+        for name in ["x", "y"] {
+            assert_eq!(export(&[name], "cell(A1048575)").unwrap_err().rc(), 603);
+        }
     }
 
     #[test]

@@ -10,6 +10,8 @@
 #[global_allocator]
 static GLOBAL_ALLOC: rustata_kernel::EvictingSystemAlloc = rustata_kernel::EvictingSystemAlloc;
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 #[cfg(target_arch = "wasm32")]
 use std::sync::Arc;
 
@@ -133,7 +135,11 @@ save "iv_panel.dta", replace
 
 /// Core browser workbench state shared between native tests and the `wasm-bindgen` wrapper.
 pub struct WorkbenchCore {
+    /// What can change the session goes through [`Self::changing`].
     protocol: DirectProtocolSession,
+    /// The parts of the last checkpoint, until something can change the session. A host asks for
+    /// both after each command, and naming large results reads all of them.
+    parts: RefCell<Option<BTreeSet<String>>>,
 }
 
 impl WorkbenchCore {
@@ -141,11 +147,19 @@ impl WorkbenchCore {
     pub fn new(on_event: Option<EventCallback>) -> Self {
         let fs = MemoryFs::new();
         let protocol = DirectProtocolSession::new("wasm-1", fs, on_event);
-        Self { protocol }
+        Self {
+            protocol,
+            parts: RefCell::default(),
+        }
+    }
+
+    fn changing(&mut self) -> &mut DirectProtocolSession {
+        self.parts.take();
+        &mut self.protocol
     }
 
     pub fn handle_request(&mut self, request_json: &str) -> String {
-        self.protocol.handle_json(request_json)
+        self.changing().handle_json(request_json)
     }
 
     pub fn upload_file(&self, rel_path: &str, bytes: &[u8]) -> Result<String, String> {
@@ -240,12 +254,16 @@ impl WorkbenchCore {
     }
 
     pub fn export_checkpoint(&self) -> Result<String, String> {
-        self.protocol.export_checkpoint_json()
+        let (state, parts) = self.protocol.export_checkpoint_json()?;
+        self.parts.replace(Some(parts));
+        Ok(state)
     }
 
-    #[must_use]
-    pub fn checkpoint_parts(&self) -> Vec<String> {
-        self.protocol.checkpoint_parts().into_iter().collect()
+    pub fn checkpoint_parts(&self) -> Result<Vec<String>, String> {
+        if self.parts.borrow().is_none() {
+            self.export_checkpoint()?;
+        }
+        Ok(self.parts.borrow().iter().flatten().cloned().collect())
     }
 
     pub fn export_checkpoint_part(&self, part: &str) -> Result<Vec<u8>, String> {
@@ -265,13 +283,13 @@ impl WorkbenchCore {
             _ => None,
         };
         let summary =
-            self.protocol
+            self.changing()
                 .restore_checkpoint_json(checkpoint_json, load_part, cancelled_id)?;
         serde_json::to_string(&summary).map_err(|err| err.to_string())
     }
 
     pub fn import_data_file(&mut self, rel_path: &str) -> Result<String, String> {
-        let summary = self.protocol.import_workspace_data_file(rel_path)?;
+        let summary = self.changing().import_workspace_data_file(rel_path)?;
         serde_json::to_string(&summary).map_err(|err| err.to_string())
     }
 }
@@ -390,17 +408,20 @@ mod wasm_api {
         }
 
         /// Export committed session state + event sequence cursor as JSON for Cancel recovery.
-        /// The datasets are not in it: see `checkpoint_parts`.
+        /// The datasets and large results are not in it: see `checkpoint_parts`.
         pub fn export_checkpoint(&self) -> Result<String, JsValue> {
             self.core
                 .export_checkpoint()
                 .map_err(|err| JsValue::from_str(&err))
         }
 
-        /// Names of the datasets a checkpoint exported now refers to. A name always stands for
-        /// the same bytes, in this engine and in any other, so the page keeps them by name.
-        pub fn checkpoint_parts(&self) -> Vec<String> {
-            self.core.checkpoint_parts()
+        /// Names of the datasets and large results a checkpoint exported now refers to. A name
+        /// always stands for the same contents, in this engine and in any other, so the page keeps
+        /// them by name.
+        pub fn checkpoint_parts(&self) -> Result<Vec<String>, JsValue> {
+            self.core
+                .checkpoint_parts()
+                .map_err(|err| JsValue::from_str(&err))
         }
 
         /// The bytes of one of `checkpoint_parts`.
@@ -730,6 +751,47 @@ mod tests {
             serde_json::from_str(&wb.take_workspace_delta_meta_json()).unwrap();
         assert!(del_delta["upserted"].as_array().unwrap().is_empty());
         assert_eq!(del_delta["deleted"], json!(["small_out.csv"]));
+    }
+
+    /// The names of the parts are kept until something can change the session.
+    #[test]
+    fn names_of_parts_follow_every_change() {
+        let mut live = WorkbenchCore::new(None);
+        let mut seen = Vec::new();
+        for (id, code) in [
+            "set obs 3",
+            "gen x = _n",
+            "display 1",
+            "matrix a = J(40, 40, 1)",
+            "matrix a[1, 1] = 2",
+            "matrix drop a",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let made = rpc(&mut live, id as u64, "session.eval", json!({ "code": code }));
+            assert_eq!(made["result"]["ok"], true, "{made}");
+            let before = live.checkpoint_parts().unwrap();
+            let state = live.export_checkpoint().unwrap();
+            assert_eq!(live.checkpoint_parts().unwrap(), before, "{code}");
+            let mut copy = WorkbenchCore::new(None);
+            copy.checkpoint_parts().unwrap();
+            let mut asked = 0;
+            let load = |part: &str| {
+                asked += 1;
+                assert!(before.iter().any(|name| name == part), "{code}: {part}");
+                live.export_checkpoint_part(part)
+            };
+            copy.restore_checkpoint(&state, load, None).unwrap();
+            assert_eq!(asked, before.len(), "{code}");
+            assert_eq!(copy.checkpoint_parts().unwrap().len(), before.len(), "{code}");
+            seen.push(before);
+        }
+        live.upload_file("three.csv", b"x\n1\n2\n3\n").unwrap();
+        live.import_data_file("three.csv").unwrap();
+        seen.push(live.checkpoint_parts().unwrap());
+        let same: Vec<bool> = seen.windows(2).map(|two| two[0] == two[1]).collect();
+        assert_eq!(same, [false, true, false, false, false, false]);
     }
 
     /// Without `float_roundtrip`, `serde_json` reads about one number in ten one bit off.

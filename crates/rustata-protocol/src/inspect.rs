@@ -91,8 +91,15 @@ fn matrices_json(matrices: &BTreeMap<String, StataMatrix>) -> Value {
 /// JSON for an `r()` / `e()` / `s()` namespace.
 #[must_use]
 pub fn return_store_json(store: &ReturnStore) -> Value {
+    // It may take long to work out a number that no command has read yet.
+    let number = |value: Option<&StataScalar>| {
+        let later = || json!({ "missing": "(worked out when used)" });
+        value.map_or_else(later, scalar_json)
+    };
+    let scalars = store.scalars.iter_known();
+    let scalars = scalars.map(|(name, value)| (name.clone(), number(value)));
     json!({
-        "scalars": scalars_json(&store.scalars),
+        "scalars": Value::Object(scalars.collect()),
         "macros": store.macros,
         "matrices": matrices_json(&store.matrices),
     })

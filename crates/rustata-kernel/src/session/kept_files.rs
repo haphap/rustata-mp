@@ -91,26 +91,38 @@ fn most_held_bytes() -> u64 {
 }
 
 /// The memory of the machine, or of the container if that is less.
-fn memory_of_machine() -> Option<u64> {
+pub(crate) fn memory_of_machine() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = text.lines().find_map(|line| line.strip_prefix("MemTotal:"));
     let kilobytes: u64 = line?.trim().strip_suffix("kB")?.trim().parse().ok()?;
-    let mut memory = kilobytes * 1024;
+    let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let root = Path::new("/sys/fs/cgroup");
+    Some(memory_within(root, &groups, kilobytes * 1024))
+}
+
+/// The least of `memory` and the limits under `root` of this process, whose control groups are
+/// `groups`. With version 1 of them there is no line that starts with `0::/`, or no limit there. In
+/// a container the folders of its own group may be missing, and `root` is then that group.
+fn memory_within(root: &Path, groups: &str, mut memory: u64) -> u64 {
     let limit = |path: &Path| -> Option<u64> {
         let text = std::fs::read_to_string(path).ok()?;
         text.trim().parse().ok()
     };
-    let root = Path::new("/sys/fs/cgroup");
-    let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    let group = groups.lines().find_map(|line| line.strip_prefix("0::/"));
-    for folder in root.join(group.unwrap_or_default()).ancestors() {
-        if !folder.starts_with(root) {
-            break;
+    let mut look = |root: &Path, group: Option<&str>, file: &str| {
+        let folders = root.join(group.unwrap_or_default());
+        for folder in folders.ancestors().take_while(|f| f.starts_with(root)) {
+            memory = memory.min(limit(&folder.join(file)).unwrap_or(u64::MAX));
         }
-        memory = memory.min(limit(&folder.join("memory.max")).unwrap_or(u64::MAX));
-    }
-    let of_version_1 = limit(&root.join("memory/memory.limit_in_bytes"));
-    Some(memory.min(of_version_1.unwrap_or(u64::MAX)))
+    };
+    let group = groups.lines().find_map(|line| line.strip_prefix("0::/"));
+    look(root, group, "memory.max");
+    let of_version_1 = groups.lines().find_map(|line| {
+        let (kinds, path) = line.split_once(':')?.1.split_once(':')?;
+        let is_memory = kinds.split(',').any(|kind| kind == "memory");
+        is_memory.then_some(path.trim_start_matches('/'))
+    });
+    look(&root.join("memory"), of_version_1, "memory.limit_in_bytes");
+    memory
 }
 
 /// Whether a read of some observations may copy them out of columns of this size. These cannot be
@@ -1063,6 +1075,35 @@ mod tests {
 
     fn wait_until_settled() {
         std::thread::sleep(SETTLED + Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_container_of_either_version_has_its_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let limit = |file: &str, text: &str| {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        // Version 1 has many lines, and none with `0::/`.
+        let version_1 = "12:memory:/docker/ab\n3:cpu,cpuacct:/docker/ab\n";
+        assert_eq!(memory_within(root, version_1, 5000), 5000);
+        limit("memory/memory.limit_in_bytes", "3000\n");
+        assert_eq!(memory_within(root, version_1, 5000), 3000);
+        assert_eq!(memory_within(root, version_1, 2000), 2000);
+        limit("memory/docker/memory.limit_in_bytes", "2500\n");
+        assert_eq!(memory_within(root, version_1, 5000), 2500);
+        limit("memory/docker/ab/memory.limit_in_bytes", "1500\n");
+        assert_eq!(memory_within(root, version_1, 5000), 1500);
+        assert_eq!(memory_within(root, "4:cpu,memory:/docker\n", 5000), 2500);
+        assert_eq!(memory_within(root, "4:cpu:/docker\n", 5000), 3000);
+        std::fs::remove_dir_all(root.join("memory")).unwrap();
+        // With version 2 the groups around it count, too.
+        limit("a/memory.max", "4000\n");
+        limit("a/b/memory.max", "max\n");
+        assert_eq!(memory_within(root, "0::/a/b\n", 5000), 4000);
+        assert_eq!(memory_within(root, "0::/\n", 5000), 5000);
     }
 
     #[test]

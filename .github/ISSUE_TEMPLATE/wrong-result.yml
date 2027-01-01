@@ -1,0 +1,43 @@
+name: Wrong result
+description: Rustata runs the do-file but gives a different number than Stata, or one that looks wrong.
+labels: ["wrong-result"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please don't upload your own data, a raw Stata log, or StataCorp files. Make the data inside the do-file, and paste the numbers, not the log. [Report a gap](https://github.com/AIEconomist/rustata/blob/HEAD/CONTRIBUTING.md#report-a-gap) shows how.
+  - type: textarea
+    id: do-file
+    attributes:
+      label: Do-file
+      description: The shortest do-file that shows the problem on made-up data. Delete lines until removing one more makes the problem go away.
+      placeholder: |
+        clear all
+        set obs 40
+        gen double x = mod(_n * 7, 11) + 0.25
+        summarize x
+      render: stata
+    validations:
+      required: true
+  - type: textarea
+    id: rustata-result
+    attributes:
+      label: What Rustata gives
+      description: The few numbers that matter. `display %21.0g e(rmse)` shows enough digits to compare.
+    validations:
+      required: true
+  - type: textarea
+    id: expected-result
+    attributes:
+      label: What Stata gives
+      description: The same numbers from Stata, and your Stata version from `display c(stata_version)`. If you don't have Stata, say so and tell us why the result looks wrong.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Rustata version, and how you run it
+      description: Desktop app, command line or browser. `rustata --version` prints the version, and the desktop app shows it in its settings.
+      placeholder: 0.2.0-beta.11, desktop app on macOS
+    validations:
+      required: true

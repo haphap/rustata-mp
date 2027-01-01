@@ -3514,13 +3514,17 @@ scalar rc_psy_rot_noest = _rc
         .run_script("twoway (scatteri 1 2 4 6 3 5, mcolor(red), recast(line)), nodraw\n")
         .expect("scatteri 2nd comma must succeed");
     let plot = session.latest_plot().expect("plot");
+    // The kernel draws a graph with given colors and keeps its layers in the metadata.
+    let kept = |plot: &rustata_kernel::plot::PlotSpec| -> Vec<rustata_kernel::plot::PlotLayer> {
+        serde_json::from_value(plot.metadata["kernel_layers"].clone()).unwrap()
+    };
+    let layers = kept(plot);
     assert!(
         matches!(
-            plot.layers.as_slice(),
+            layers.as_slice(),
             [rustata_kernel::plot::PlotLayer::Scatter { points, .. }] if points.len() == 3
         ),
-        "expected PlotLayer::Scatter (recast in 2nd comma discarded), got {:?}",
-        plot.layers
+        "expected PlotLayer::Scatter (recast in 2nd comma discarded), got {layers:?}"
     );
 
     // 3. `pci ..., recast(pcarrow)` keeps paired line segments with `subpath_starts`.
@@ -3552,12 +3556,13 @@ scalar rc_psy_rot_noest = _rc
         .expect("twoway reference line must succeed");
     let p_ref = session.latest_plot().expect("plot");
     assert_eq!(
-        p_cont.layers.len(),
+        kept(&p_cont).len(),
         2,
         "expected 2 line layers (y vs z, x vs z)"
     );
     assert_eq!(
-        p_cont.layers, p_ref.layers,
+        kept(&p_cont),
+        kept(p_ref),
         "line y x, lcolor(red), z must match line y x z, lcolor(red)"
     );
 
@@ -3654,17 +3659,16 @@ scalar rc_psy_rot_noest = _rc
              twoway (scatter y x, mcolor(red) , if g == 1) (scatter z x, mcolor(blue)), nodraw\n",
         )
         .expect("plot-local GraphTail if must succeed");
-    let p_if_scope = session.latest_plot().expect("plot").clone();
+    let p_if_scope = kept(session.latest_plot().expect("plot"));
     assert!(
         matches!(
-            p_if_scope.layers.as_slice(),
+            p_if_scope.as_slice(),
             [
                 rustata_kernel::plot::PlotLayer::Scatter { points: p1, .. },
                 rustata_kernel::plot::PlotLayer::Scatter { points: p2, .. }
             ] if p1.len() == 3 && p2.len() == 6
         ),
-        "expected plot-local if (3 pts vs 6 pts), got {:?}",
-        p_if_scope.layers
+        "expected plot-local if (3 pts vs 6 pts), got {p_if_scope:?}"
     );
     session
         .run_script("twoway scatter y x in 1/2, recast(dot) horizontal nodraw\n")

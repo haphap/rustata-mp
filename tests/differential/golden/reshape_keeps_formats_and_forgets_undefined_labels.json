@@ -1,0 +1,243 @@
+{
+  "schema_version": 1,
+  "case_id": "reshape_keeps_formats_and_forgets_undefined_labels",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 6,
+      "variables": [
+        {
+          "name": "id",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": null,
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 3.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 3.0
+              }
+            }
+          ]
+        },
+        {
+          "name": "t",
+          "storage_type": {
+            "kind": "byte"
+          },
+          "label": "Label of t",
+          "display_format": "%15.0g",
+          "value_label_name": "T",
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            }
+          ]
+        },
+        {
+          "name": "漢漢漢漢漢漢abc",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": "Label of y",
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 4.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 3.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 6.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 5.0
+              }
+            }
+          ]
+        }
+      ],
+      "value_labels": {
+        "T": {
+          "-3": "negative",
+          "1": "one",
+          "2": "a \"quoted\" text"
+        }
+      },
+      "characteristics": [
+        {
+          "target": "_dta",
+          "name": "ReS_Xij",
+          "value": "漢漢漢漢漢漢abc"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_Xij_long1",
+          "value": "漢漢漢漢漢漢abc"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_Xij_n",
+          "value": "1"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_Xij_wide1",
+          "value": "漢漢漢漢漢漢abc1 漢漢漢漢漢漢abc2"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_favor",
+          "value": "speed"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_i",
+          "value": "id"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_j",
+          "value": "t"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_str",
+          "value": "0"
+        },
+        {
+          "target": "_dta",
+          "name": "ReS_ver",
+          "value": "v.2"
+        },
+        {
+          "target": "_dta",
+          "name": "__XijVarLabTotal",
+          "value": "1"
+        }
+      ],
+      "sort_keys": [
+        "id",
+        "t"
+      ],
+      "unordered_tie_keys": null
+    },
+    "stdout": "reshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(t)\n  rc 0, labels: T\n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape long\n  rc 0, labels: T\n  _dta[__XijVarLabTotal] = 2\n  id %9.0g [] \n  t %15.0g [T] Label of t\n  y %9.0g [] Label of y\n  abcdefghijklmnopqrstu %9.0g [] Label of u\n  abcdefghijklmnopqrstuvwxyz1 %9.0g [] Label of z1\n  abcdefghijklmnopqrstuvwxyz2 %9.0g [] \n  narrow %4.0g [T] \n  wide %15.0g [T] \n  none %9.0g [nosuch] \nreshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(t)\n  rc 0, labels: T\n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape long\n  rc 0, labels: T\n  _dta[__XijVarLabTotal] = 2\n  id %9.0g [] \n  t %15.0g [T] Label of t\n  y %9.0g [] Label of y\n  abcdefghijklmnopqrstu %9.0g [] Label of u\n  abcdefghijklmnopqrstuvwxyz1 %9.0g [] Label of z1\n  abcdefghijklmnopqrstuvwxyz2 %9.0g [] \n  narrow %15.0g [T] \n  wide %15.0g [T] \n  none %9.0g [nosuch] \nreshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(t)\n  rc 0, labels: T\n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape long\n  rc 0, labels: T\n  _dta[__XijVarLabTotal] = 2\n  id %9.0g [] \n  t %29.0g [T] Label of t\n  y %9.0g [] Label of y\n  abcdefghijklmnopqrstu %9.0g [] Label of u\n  abcdefghijklmnopqrstuvwxyz1 %9.0g [] Label of z1\n  abcdefghijklmnopqrstuvwxyz2 %9.0g [] \n  narrow %29.0g [T] \n  wide %29.0g [T] \n  none %9.0g [nosuch] \nreshape wide é234567890123456789, i(id) j(t)\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLabé234567890123456789] = Label of y\nreshape long\n  rc 0, labels: T\n  Label of y\nreshape wide é2345678901234567890, i(id) j(t)\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = é2345678901234567890 Label of y\n  _dta[__XijVarLabTotal] = 1\nreshape long\n  rc 0, labels: T\n  _dta[__XijVarLabTotal] = 1\n  Label of y\nreshape wide 漢漢漢漢漢漢ab, i(id) j(t)\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab漢漢漢漢漢漢ab] = Label of y\nreshape long\n  rc 0, labels: T\n  Label of y\nreshape wide 漢漢漢漢漢漢abc, i(id) j(t)\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = 漢漢漢漢漢漢abc Label of y\n  _dta[__XijVarLabTotal] = 1\nreshape long\n  rc 0, labels: T\n  _dta[__XijVarLabTotal] = 1\n  Label of y\nreshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(t)\n  rc 0, labels: T\n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape long\n  rc 0, labels: T\n  _dta[__XijVarLabTotal] = 2\n  id %9.0g [] \n  t %15.0g [T] Label of t\n  y %9.0g [] Label of y\n  abcdefghijklmnopqrstuvwxyz1 %9.0g [] Label of z1\n  abcdefghijklmnopqrstuvwxyz2 %9.0g [] \n  abcdefghijklmnopqrstu %9.0g [] Label of u\n  narrow %4.0g [T] \n  wide %15.0g [T] \n  none %9.0g [] \nreshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(t)\n  rc 0, labels: T\n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape long\n  rc 0, labels: T\n  _dta[__XijVarLabTotal] = 2\n  id %9.0g [] \n  t %15.0g [T] Label of t\n  y %9.0g [] Label of y\n  abcdefghijklmnopqrstuvwxyz1 %9.0g [] Label of z1\n  abcdefghijklmnopqrstuvwxyz2 %9.0g [] \n  abcdefghijklmnopqrstu %9.0g [] Label of u\n  narrow %4.0g [] \n  wide %15.0g [] \n  none %9.0g [] \nreshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(t)\n  rc 0, labels: T\n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape long\n  rc 0, labels: T\n  _dta[__XijVarLabTotal] = 2\n  id %9.0g [] \n  t %29.0g [T] Label of t\n  y %9.0g [] Label of y\n  abcdefghijklmnopqrstuvwxyz1 %9.0g [] Label of z1\n  abcdefghijklmnopqrstuvwxyz2 %9.0g [] \n  abcdefghijklmnopqrstu %9.0g [] Label of u\n  narrow %29.0g [T] \n  wide %29.0g [T] \n  none %9.0g [] \nreshape wide é234567890123456789, i(id) j(t)\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLabé234567890123456789] = Label of y\nreshape long\n  rc 0, labels: T\n  Label of y\nreshape wide é2345678901234567890, i(id) j(t)\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = é2345678901234567890 Label of y\n  _dta[__XijVarLabTotal] = 1\nreshape long\n  rc 0, labels: T\n  _dta[__XijVarLabTotal] = 1\n  Label of y\nreshape wide 漢漢漢漢漢漢ab, i(id) j(t)\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab漢漢漢漢漢漢ab] = Label of y\nreshape long\n  rc 0, labels: T\n  Label of y\nreshape wide 漢漢漢漢漢漢abc, i(id) j(t)\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = 漢漢漢漢漢漢abc Label of y\n  _dta[__XijVarLabTotal] = 1\nreshape long\n  rc 0, labels: T\n  _dta[__XijVarLabTotal] = 1\n  Label of y\n",
+    "output_files": {},
+    "completed": true
+  }
+}

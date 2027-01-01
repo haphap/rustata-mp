@@ -164,6 +164,8 @@ impl Seek for FileBacking {
 pub(crate) struct OpenFile {
     file: Arc<Mutex<FileBacking>>,
     status: i32,
+    /// Not opened with `"r"`.
+    is_writable: bool,
 }
 
 /// Open files (handle = index) and the VM's own timers.
@@ -199,6 +201,10 @@ fn open(c: &mut Call<'_>) -> MataResult<Result<usize, i32>> {
         Ok(p) => p,
         Err(_) => return Ok(Err(603)),
     };
+    let is_writable = mode != "r";
+    if is_writable {
+        c.host_mut().write_waiting_text();
+    }
     let backing = if let Some(bytes) = c.host_mut().builtin_virtual_file(&path) {
         match mode.as_str() {
             "r" => FileBacking::Memory {
@@ -339,6 +345,7 @@ fn open(c: &mut Call<'_>) -> MataResult<Result<usize, i32>> {
     let entry = OpenFile {
         file: Arc::new(Mutex::new(backing)),
         status: 0,
+        is_writable,
     };
     let table = &mut c.vm.runtime.files.files;
     let idx = match table.iter().position(Option::is_none) {
@@ -365,6 +372,16 @@ fn handle(c: &Call<'_>, i: usize) -> MataResult<OpenFile> {
         3601,
         format!("{}: invalid file handle", c.what()),
     ))
+}
+
+/// [`handle`] of a file that is about to be read, written or searched. One that Mata can write to must
+/// hold all text that came before: the place of the next write depends on it.
+fn handle_in_use(c: &mut Call<'_>, i: usize) -> MataResult<OpenFile> {
+    let f = handle(c, i)?;
+    if f.is_writable {
+        c.host_mut().write_waiting_text();
+    }
+    Ok(f)
 }
 
 fn set_status(c: &mut Call<'_>, i: usize, status: i32) -> MataResult<()> {
@@ -641,7 +658,7 @@ pub(super) fn register(
         },
         "fget" | "_fget" | "fgetnl" | "_fgetnl" [M::readonly(E::READS_HOST.union(E::STATEFUL_RUNTIME))] => |c| {
             c.arity(1, 2)?;
-            let f = handle(c, 0)?;
+            let f = handle_in_use(c, 0)?;
             let keep = c.name.ends_with("nl");
             let mut alloc_err: Option<MataError> = None;
             match with_file(&f, |file| read_line(file, keep, &mut alloc_err)) {
@@ -672,7 +689,7 @@ pub(super) fn register(
         },
         "fread" | "_fread" [M::readonly(E::READS_HOST.union(E::STATEFUL_RUNTIME))] => |c| {
             c.arity(2, 2)?;
-            let f = handle(c, 0)?;
+            let f = handle_in_use(c, 0)?;
             let len = c.count(1)?;
             if len == 0 {
                 set_status(c, 0, 0)?;
@@ -712,7 +729,7 @@ pub(super) fn register(
         },
         "fput" | "_fput" | "fwrite" | "_fwrite" [M::readonly(E::WRITES_HOST.union(E::STATEFUL_RUNTIME))] => |c| {
             c.arity(2, 2)?;
-            let f = handle(c, 0)?;
+            let f = handle_in_use(c, 0)?;
             let mut bytes = c.str_bytes(1)?.as_bytes().to_vec();
             if c.name.contains("put") {
                 bytes.push(b'\n');
@@ -772,7 +789,7 @@ pub(super) fn register(
         },
         "fseek" | "_fseek" [M::readonly(E::READS_HOST.union(E::STATEFUL_RUNTIME))] => |c| {
             c.arity(3, 3)?;
-            let f = handle(c, 0)?;
+            let f = handle_in_use(c, 0)?;
             let off = c.real_scalar(1)?.value().unwrap_or(0.0) as i64;
             let whence = c.real_scalar(2)?.value().unwrap_or(-1.0);
             let pos = if whence < 0.0 {

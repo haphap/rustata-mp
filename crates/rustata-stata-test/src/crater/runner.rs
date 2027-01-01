@@ -10802,7 +10802,8 @@ fn is_stata_gph(bytes: &[u8]) -> bool {
 /// A whole graph that Rustata saved, one that `graph use` can read.
 fn is_rustata_gph(bytes: &[u8]) -> bool {
     let body = bytes.strip_prefix(b"RUSTATA-GPH 1\n");
-    body.is_some_and(|body| serde_json::from_slice::<rustata_kernel::PlotSpec>(body).is_ok())
+    let plot = body.map(serde_json::from_slice::<rustata_kernel::PlotSpec>);
+    plot.is_some_and(|plot| plot.is_ok_and(|plot| plot.validate().is_ok()))
 }
 
 /// Compare freshly written output files between Rustata and cached `stata-se` outputs, returning

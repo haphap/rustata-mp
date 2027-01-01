@@ -4,12 +4,15 @@
 //! (`runtime::repetitions`). Some of these runs do not count, and all of them happen at another
 //! time than one after the other. So nobody outside may see anything of them: every function that
 //! changes something out there calls [`may_change`] first. A test below looks for functions that
-//! forgot it.
+//! forgot it. Text that `file write` has collected for a file is written there, before the file is
+//! changed.
 
 use std::cell::Cell;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::session::write_file::write_waiting;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Run {
@@ -44,6 +47,13 @@ pub(crate) fn may_have_changed() {
 /// be changed now. The thread has to be the one that runs the command: another thread that helps
 /// with it does not know of the run.
 pub(crate) fn may_change() -> io::Result<()> {
+    may_change_later()?;
+    write_waiting(None);
+    Ok(())
+}
+
+/// [`may_change`] for what runs statements or functions that each call it before they change a file.
+pub(crate) fn may_change_later() -> io::Result<()> {
     may_have_changed();
     may_change_other()
 }
@@ -71,8 +81,15 @@ fn has_another_name(path: &Path) -> bool {
 
 /// [`may_change`] for one file that is no folder. Only that of a command is one of [`changes`].
 pub(crate) fn may_change_file(path: &Path) -> io::Result<()> {
+    may_change_open_file(path)?;
+    write_waiting(Some(path));
+    Ok(())
+}
+
+/// [`may_change_file`] for the text that has waited for it.
+pub(crate) fn may_change_open_file(path: &Path) -> io::Result<()> {
     if can_be_of_a_command(path) || has_another_name(path) {
-        return may_change();
+        may_have_changed();
     }
     may_change_other()
 }

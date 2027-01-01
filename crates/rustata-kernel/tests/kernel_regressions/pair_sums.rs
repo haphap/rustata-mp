@@ -198,9 +198,11 @@ replace x11 = . if mod(_n, 11) == 0",
     for k in 2..=COLUMNS {
         let command = format!("alpha x1-x{k}, asis");
         run(&mut session, &command);
+        // Stata leaves the constant `x3` out of the scale.
+        let items: Vec<usize> = (0..k).filter(|&item| item != 2).collect();
         let (mut total, mut count) = (0.0, 0.0);
-        for a in 0..k {
-            for b in a + 1..k {
+        for (place, &a) in items.iter().enumerate() {
+            for &b in &items[place + 1..] {
                 let pairs: Vec<(f64, f64)> = (x[a].iter().zip(&x[b]))
                     .filter_map(|(a, b)| Some(((*a)?, (*b)?)))
                     .collect();

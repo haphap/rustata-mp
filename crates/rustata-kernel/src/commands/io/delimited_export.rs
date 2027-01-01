@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use super::WriteBytes;
+use crate::commands::SelectedRows;
 use crate::commands::vars_egen::label_key;
 use crate::dataset::{
     ColumnData, StataDataset, StataNum, StataStorageType, StataVariable, StrLValue,
@@ -138,10 +139,7 @@ impl<'a> ExportTable<'a> {
     }
 
     fn push_rows(&self, mask: &[bool], rows: Range<usize>, out: &mut Vec<u8>) {
-        for row in rows {
-            if !mask[row] {
-                continue;
-            }
+        for row in SelectedRows::Flags(&mask[..rows.end], rows.start) {
             for (i, column) in self.columns.iter().enumerate() {
                 if i > 0 {
                     out.push(self.options.delimiter);

@@ -737,7 +737,7 @@ fn runs(
     let (shuffle, strata) = Shuffle::new(session, call)?;
 
     // The values as bits, which are the same for the same missing ones.
-    let again = |session: &mut StataSession| {
+    let again = |session: &mut StataSession, _| {
         let good = match execute(session, &call.again) {
             Err(error) if error.is_interrupted() => return Err(error),
             result => result.is_ok() && !rejected(session).unwrap_or(true),
@@ -755,16 +755,11 @@ fn runs(
         reads: &shuffle.reads(),
     };
     shuffle.next(session)?;
-    let (first, first_run) = watched_run(session, again);
+    let (first, first_run) = watched_run(session, |session| again(session, 0));
     let first_run = first_run.filter(|_| !noisily);
     let mut calls: Vec<Vec<u64>> = vec![first?];
-    calls.extend(repeat(
-        session,
-        first_run,
-        o.reps - 1,
-        Some(shuffled),
-        again,
-    )?);
+    let shuffled = Some(shuffled);
+    repeat(session, first_run, o.reps, shuffled, again, &mut calls)?;
 
     let mut found: Vec<Vec<f64>> = vec![Vec::new(); stats.len()];
     let mut marks = String::new();

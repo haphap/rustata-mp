@@ -22,6 +22,10 @@ use faer::linalg::solvers::{DenseSolveCore, Solve};
 use faer::{Mat, MatRef, Side, c64 as Complex64};
 
 use crate::error::{MataError, MataResult};
+use crate::row_loops::{
+    lanes_dot, reflect, reflect_first_row_last, solve_lower, solve_upper, sweep_symmetric,
+    transposed,
+};
 use crate::value::{ComplexMatrix, MataComplex, MataReal, Matrix, RealMatrix};
 
 /// Relative pivot tolerance of [`invsym`]: a pivot must exceed this times its column's
@@ -132,92 +136,60 @@ pub fn invsym(a: &RealMatrix, order: Option<&[usize]>) -> MataResult<RealMatrix>
         return missing_matrix(n, n);
     }
     // Symmetric input: use the lower triangle.
-    let mut m = crate::value::alloc_filled(n, n, 0.0f64)?;
-    let src = dense(a)?;
-    for i in 0..n {
-        for j in 0..=i {
-            m[i * n + j] = src[i * n + j];
-            m[j * n + i] = src[i * n + j];
-        }
-    }
+    let mut m = dense(a)?;
+    // For each column its first diagonal, and whether it is swept or dropped.
     let mut orig = crate::value::alloc_elements(1, n)?;
-    for k in 0..n {
-        orig.push(m[k * n + k]);
-    }
-    let mut swept = crate::value::alloc_filled(1, n, false)?;
-    let mut dropped = crate::value::alloc_filled(1, n, false)?;
-    let mut col_buf = crate::value::alloc_filled(1, n, 0.0f64)?;
+    orig.extend((0..n).map(|k| m[k * n + k]));
+    let mut state = crate::value::alloc_filled(1, n, Column::Left)?;
     let pivot_ok = |k: usize, cur: f64| cur >= INVSYM_ABS_TOL && cur > INVSYM_REL_TOL * orig[k];
     let mut forced = order.unwrap_or(&[]).iter().copied();
-    loop {
-        let candidate = if let Some(k) = forced.next() {
-            if k >= n || swept[k] || dropped[k] {
-                continue;
-            }
-            Some(k)
-        } else {
-            let mut best: Option<usize> = None;
-            for k in 0..n {
-                if swept[k] || dropped[k] {
+    sweep_symmetric(&mut m, n, |diagonal| {
+        loop {
+            let k = if let Some(k) = forced.next() {
+                if state.get(k) != Some(&Column::Left) {
                     continue;
                 }
-                if best.is_none_or(|b| m[k * n + k] > m[b * n + b]) {
-                    best = Some(k);
-                }
+                k
+            } else {
+                let left = (0..n).filter(|&k| state[k] == Column::Left);
+                left.reduce(|best, k| {
+                    if diagonal[k] > diagonal[best] {
+                        k
+                    } else {
+                        best
+                    }
+                })?
+            };
+            if pivot_ok(k, diagonal[k]) {
+                state[k] = Column::Swept;
+                return Some(k);
             }
-            best
+            state[k] = Column::Dropped;
+        }
+    })?;
+    // The rows and columns that were dropped are zero.
+    let swept = |i: usize| state[i] == Column::Swept;
+    for_each_below_diagonal(n, |i, j| {
+        let v = if swept(i) && swept(j) {
+            -m[i * n + j]
+        } else {
+            0.0
         };
-        let Some(k) = candidate else { break };
-        let d = m[k * n + k];
-        if !pivot_ok(k, d) {
-            dropped[k] = true;
-            continue;
-        }
-        sweep(&mut m, n, k, &mut col_buf);
-        swept[k] = true;
+        m[i * n + j] = v;
+        m[j * n + i] = v;
+    });
+    for k in 0..n {
+        m[k * n + k] = if swept(k) { -m[k * n + k] } else { 0.0 };
     }
-    let mut out = crate::value::alloc_filled(n, n, 0.0f64)?;
-    for i in 0..n {
-        for j in 0..n {
-            if swept[i] && swept[j] {
-                // Symmetrize from the lower triangle.
-                let (r, c) = if i >= j { (i, j) } else { (j, i) };
-                out[i * n + j] = -m[r * n + c];
-            }
-        }
-    }
-    from_dense(n, n, &out)
+    from_dense(n, n, &m)
 }
 
-/// Symmetric sweep of `m` (row-major `n x n`, kept symmetric) on pivot `k`: the lower
-/// triangle off row/column `k` gets `a[i,j] - a[i,k] * (a[j,k] / d)`, row and column `k`
-/// become `a[i,k] / d`, and the pivot becomes `-1 / d`.
-fn sweep(m: &mut [f64], n: usize, k: usize, col: &mut [f64]) {
-    let d = m[k * n + k];
-    for (i, dst) in col.iter_mut().enumerate().take(n) {
-        *dst = m[i * n + k];
-    }
-    for i in 0..n {
-        if i == k {
-            continue;
-        }
-        for j in 0..=i {
-            if j == k {
-                continue;
-            }
-            let v = m[i * n + j] - col[i] * (col[j] / d);
-            m[i * n + j] = v;
-            m[j * n + i] = v;
-        }
-    }
-    for i in 0..n {
-        if i != k {
-            let v = col[i] / d;
-            m[i * n + k] = v;
-            m[k * n + i] = v;
-        }
-    }
-    m[k * n + k] = -1.0 / d;
+/// What [`invsym`] has done with a column.
+#[derive(Clone, Copy, PartialEq)]
+enum Column {
+    Left,
+    Swept,
+    Dropped,
 }
 
 /// Number of zero diagonal elements (`diag0cnt()`).
@@ -253,7 +225,7 @@ fn cholesky_factor(mut a: Vec<f64>, n: usize) -> Option<Vec<f64>> {
     // The transposed factor has each column of `L` in one piece of memory, so that a whole column
     // is reduced at once. Wide registers give the same bits.
     for_each_below_diagonal(n, |i, j| a[j * n + i] = a[i * n + j]);
-    let positive_definite = pulp::Arch::new().dispatch(
+    let positive_definite = crate::wide::wide(
         #[inline(always)]
         || cholesky_columns(&mut a, n),
     );
@@ -446,36 +418,15 @@ pub fn cholinv(a: &RealMatrix, tol: Option<f64>) -> MataResult<RealMatrix> {
         return missing_matrix(n, n);
     };
     let mut inv = crate::value::alloc_filled(n, n, 0.0f64)?;
-    let mut e = crate::value::alloc_filled(1, n, 0.0f64)?;
-    for c in 0..n {
-        e.fill(0.0);
-        e[c] = 1.0;
-        let x = chol_solve_vec(&l, n, &e)?;
-        for r in 0..n {
-            inv[r * n + c] = x[r];
-        }
-    }
+    inv.iter_mut().step_by(n + 1).for_each(|cell| *cell = 1.0);
+    solve_cholesky(&l, n, &mut inv, n, true);
     from_dense(n, n, &inv)
 }
 
-fn chol_solve_vec(l: &[f64], n: usize, b: &[f64]) -> MataResult<Vec<f64>> {
-    let mut y = crate::value::alloc_filled(1, n, 0.0f64)?;
-    for i in 0..n {
-        let mut s = b[i];
-        for p in 0..i {
-            s -= l[i * n + p] * y[p];
-        }
-        y[i] = s / l[i * n + i];
-    }
-    let mut x = crate::value::alloc_filled(1, n, 0.0f64)?;
-    for i in (0..n).rev() {
-        let mut s = y[i];
-        for p in i + 1..n {
-            s -= l[p * n + i] * x[p];
-        }
-        x[i] = s / l[i * n + i];
-    }
-    Ok(x)
+/// Solves `LL' X = B`, where `x` has the rows of `B` and then those of `X`, of `cols` cells each.
+fn solve_cholesky(l: &[f64], n: usize, x: &mut [f64], cols: usize, is_identity: bool) {
+    solve_lower(x, cols, is_identity, |i, p| l[i * n + p]);
+    solve_upper(x, cols, |i, p| l[p * n + i]);
 }
 
 /// Householder QR with column pivoting in the exact floating-point arithmetic of Stata 19.5's
@@ -492,7 +443,7 @@ fn chol_solve_vec(l: &[f64], n: usize, b: &[f64]) -> MataResult<Vec<f64>> {
 ///   (alpha - beta))`, `tau = (beta - alpha) / beta`);
 /// - a reflector is applied by `dlarf`: `v` is trimmed to its last nonzero row and the
 ///   trailing block to its last nonzero column, `w = C'v`, then `C -= v (tau w)'`. The dot
-///   products `C'v` follow Stata's BLAS kernel bit for bit (see [`reflector_dot`]): exact-norm
+///   products `C'v` follow Stata's BLAS kernel bit for bit (see [`reflect`]): exact-norm
 ///   ties such as `(a, b, a + b)` are broken by the last bit of the downdated norms, so any other
 ///   summation order keeps a different basis column;
 /// - partial norms are downdated as `dlaqp2` does (`vn1 * sqrt(1 - (|r| / vn1)^2)`,
@@ -501,7 +452,7 @@ fn chol_solve_vec(l: &[f64], n: usize, b: &[f64]) -> MataResult<Vec<f64>> {
 struct PivotedQr {
     m: usize,
     n: usize,
-    /// `m x n` row-major; `R` on and above the diagonal.
+    /// `m x n` column by column; `R` on and above the diagonal.
     r: Vec<f64>,
     /// Householder reflectors `(first row, v (v[0] = 1), tau)` in application order.
     reflectors: Vec<(usize, Vec<f64>, f64)>,
@@ -540,114 +491,17 @@ fn lapy2(x: f64, y: f64) -> f64 {
     }
 }
 
-/// Dot product `sum v[t] * c(t)` in the order of one of Stata's BLAS kernels: the first product
-/// seeds lane 0 of accumulator 0, then `block`-element iterations deal the following products
-/// round-robin over `accs` two-lane accumulators, the accumulators are combined pairwise
-/// (`(a0 + a1) + (a2 + a3)`, lane by lane), the two lanes are summed, and the leftover products
-/// are added in order. With fewer than `block` products after the first, the sum is sequential.
-fn lanes_dot(v: &[f64], c: impl Fn(usize) -> f64, accs: usize, block: usize) -> f64 {
-    let n = v.len();
-    if n == 0 {
-        return 0.0;
-    }
-    let p = |t: usize| v[t] * c(t);
-    let mut s;
-    let mut next = 1;
-    if n - 1 < block {
-        s = p(0);
-    } else {
-        let width = 2 * accs;
-        let mut lanes = [0.0f64; 8];
-        lanes[0] = p(0);
-        next = 1 + (n - 1) / block * block;
-        for t in 1..next {
-            lanes[(t - 1) % width] += p(t);
-        }
-        let mut live = width;
-        while live > 2 {
-            for l in 0..live / 2 {
-                let (acc, lane) = (l / 2, l % 2);
-                lanes[l] = lanes[2 * (2 * acc) + lane] + lanes[2 * (2 * acc + 1) + lane];
-            }
-            live /= 2;
-        }
-        s = lanes[0] + lanes[1];
-    }
-    for t in next..n {
-        s += p(t);
-    }
-    s
-}
-
-/// `w[jj] = C[., jj]' v` for column `jj` of the `lastc` columns `dlarf` updates, in the exact
-/// order of Stata's BLAS kernel (fitted black-box from `hqrdp()` outputs of Stata 19.5): columns
-/// in full groups of four use one two-lane accumulator over pairs; the `lastc % 4` tail columns
-/// (laid out as `single`, `pair`, or `pair + single`) are sequential below 9 rows and otherwise
-/// run 8-element blocks over four (single), two (first of a pair) or one (second of a pair)
-/// two-lane accumulators.
-fn reflector_dot(v: &[f64], c: impl Fn(usize) -> f64, jj: usize, lastc: usize) -> f64 {
-    let grouped = lastc - lastc % 4;
-    if jj < grouped {
-        return lanes_dot(v, c, 1, 2);
-    }
-    let (tail, pos) = (lastc - grouped, jj - grouped);
-    let accs = match (tail, pos) {
-        (1, _) | (_, 2) => 4,
-        (_, 0) => 2,
-        _ => 1,
-    };
-    lanes_dot(v, c, accs, 8)
-}
-
-/// LAPACK `dlarf` from the left: `C = (I - tau v v') C` on the row-major block of `a` (row
-/// stride `ld`) whose top-left element is `(row0, col0)` and which has `ncols` columns. `v`
-/// (`v[0] = 1`) spans rows `row0..row0 + v.len()`.
-fn apply_reflector(
-    a: &mut [f64],
-    ld: usize,
-    (row0, col0): (usize, usize),
-    ncols: usize,
-    v: &[f64],
-    tau: f64,
-) {
-    if tau == 0.0 || ncols == 0 {
-        return;
-    }
-    // `iladlr`: trim `v` to its last nonzero element.
-    let Some(last) = v.iter().rposition(|&x| x != 0.0) else {
-        return;
-    };
-    let v = &v[..=last];
-    // `iladlc`: trim the block to its last column with a nonzero in the reflector's rows.
-    let Some(lastc) = (0..ncols)
-        .rev()
-        .find(|&jj| (0..v.len()).any(|t| a[(row0 + t) * ld + col0 + jj] != 0.0))
-    else {
-        return;
-    };
-    let lastc = lastc + 1;
-    for jj in 0..lastc {
-        let col = col0 + jj;
-        let w = reflector_dot(v, |t: usize| a[(row0 + t) * ld + col], jj, lastc);
-        if w == 0.0 {
-            continue;
-        }
-        let tw = tau * w;
-        for (t, vt) in v.iter().enumerate() {
-            a[(row0 + t) * ld + col] -= vt * tw;
-        }
-    }
-}
-
 impl PivotedQr {
-    fn new(mut r: Vec<f64>, m: usize, n: usize) -> MataResult<Self> {
+    fn new(rows: &[f64], m: usize, n: usize) -> MataResult<Self> {
+        let mut r = crate::value::alloc_filled(n, m, 0.0f64)?;
+        transposed(rows, n, &mut r);
         let mut perm = crate::value::alloc_elements(1, n)?;
         perm.extend(0..n);
         let k = m.min(n);
         let mut reflectors = crate::value::alloc_elements(1, k)?;
         let mut vn1 = crate::value::alloc_elements(1, n)?;
         for j in 0..n {
-            vn1.push(dnrm2((0..m).map(|i| r[i * n + j])));
+            vn1.push(dnrm2(r[j * m..][..m].iter().copied()));
         }
         let mut vn2 = crate::value::alloc_elements(1, n)?;
         vn2.extend_from_slice(&vn1);
@@ -661,16 +515,16 @@ impl PivotedQr {
                 }
             }
             if best != i {
-                for row in 0..m {
-                    r.swap(row * n + i, row * n + best);
-                }
+                swap_col_major(&mut r, m, i, best);
                 perm.swap(i, best);
                 vn1[best] = vn1[i];
                 vn2[best] = vn2[i];
             }
             // dlarfg on A[i.., i].
-            let alpha = r[i * n + i];
-            let xnorm = dnrm2((i + 1..m).map(|row| r[row * n + i]));
+            let (done, after) = r.split_at_mut((i + 1) * m);
+            let own = &mut done[i * m + i..];
+            let alpha = own[0];
+            let xnorm = dnrm2(own[1..].iter().copied());
             let mut v = crate::value::alloc_filled(1, m - i, 0.0f64)?;
             v[0] = 1.0;
             let tau = if xnorm == 0.0 {
@@ -678,27 +532,25 @@ impl PivotedQr {
             } else {
                 let beta = -lapy2(alpha, xnorm).copysign(alpha);
                 let scale = 1.0 / (alpha - beta);
-                for (t, row) in (i + 1..m).enumerate() {
-                    v[t + 1] = r[row * n + i] * scale;
+                for (v, x) in v.iter_mut().zip(&*own).skip(1) {
+                    *v = x * scale;
                 }
-                r[i * n + i] = beta;
+                own[0] = beta;
                 (beta - alpha) / beta
             };
-            for row in i + 1..m {
-                r[row * n + i] = 0.0;
-            }
-            apply_reflector(&mut r, n, (i, i + 1), n - i - 1, &v, tau);
+            own[1..].fill(0.0);
+            reflect(after, m, i, &v, tau);
             // dlaqp2: downdate the partial column norms (recompute after heavy cancellation).
-            for j in i + 1..n {
+            for (j, column) in (i + 1..n).zip(after.chunks_exact(m)) {
                 if vn1[j] == 0.0 {
                     continue;
                 }
-                let ratio = r[i * n + j].abs() / vn1[j];
+                let ratio = column[i].abs() / vn1[j];
                 let temp = (1.0 - ratio * ratio).max(0.0);
                 let scaled = vn1[j] / vn2[j];
                 if temp * (scaled * scaled) <= tol3z {
                     if i + 1 < m {
-                        vn1[j] = dnrm2((i + 1..m).map(|row| r[row * n + j]));
+                        vn1[j] = dnrm2(column[i + 1..].iter().copied());
                         vn2[j] = vn1[j];
                     } else {
                         vn1[j] = 0.0;
@@ -723,7 +575,7 @@ impl PivotedQr {
         let k = self.m.min(self.n);
         let mut out = crate::value::alloc_elements(1, k)?;
         for i in 0..k {
-            out.push(self.r[i * self.n + i]);
+            out.push(self.r[i * self.m + i]);
         }
         Ok(out)
     }
@@ -733,36 +585,35 @@ impl PivotedQr {
         Ok(factor_rank(&self.diag()?, self.n, tol))
     }
 
-    /// `Q'B` for `B` (`m` rows, row-major with `cols` columns), applying the reflectors as
-    /// `dlarf` does.
-    fn apply_qt(&self, b: &mut [f64], cols: usize) {
-        for (k, v, tau) in &self.reflectors {
-            apply_reflector(b, cols, (*k, 0), cols, v, *tau);
+    /// `R11^-1 Y` for the leading `rank` rows of `y`, of `cols` cells each, put into the rows of the
+    /// `n` columns of `A`. The other rows are zero.
+    fn back_substitute(&self, y: &mut [f64], cols: usize, rank: usize) -> MataResult<Vec<f64>> {
+        let mut x = crate::value::alloc_filled(self.n, cols, 0.0f64)?;
+        if cols > 0 {
+            solve_upper(y, cols, |i, j| self.r[j * self.m + i]);
+            for (z, &column) in y.chunks_exact(cols).zip(&self.perm[..rank]) {
+                x[column * cols..][..cols].copy_from_slice(z);
+            }
         }
+        Ok(x)
     }
 
     /// Basic solution of `AX = B` (`B` row-major with `cols` columns) on the leading `rank`
     /// pivoted columns; the other coefficients are zero.
     fn solve(&self, b: &[f64], cols: usize, rank: usize) -> MataResult<Vec<f64>> {
-        let n = self.n;
-        let mut y = crate::value::alloc_elements(1, b.len())?;
-        y.extend_from_slice(b);
-        self.apply_qt(&mut y, cols);
-        let mut x = crate::value::alloc_filled(n, cols, 0.0f64)?;
-        let mut z = crate::value::alloc_filled(1, rank, 0.0f64)?;
-        for c in 0..cols {
-            for i in (0..rank).rev() {
-                let mut s = y[i * cols + c];
-                for (j, &zj) in z.iter().enumerate().skip(i + 1) {
-                    s -= self.r[i * n + j] * zj;
-                }
-                z[i] = s / self.r[i * n + i];
-            }
-            for j in 0..rank {
-                x[self.perm[j] * cols + c] = z[j];
+        // `Q'B`, applying the reflectors as `dlarf` does.
+        let mut y = crate::value::alloc_filled(cols, self.m, 0.0f64)?;
+        transposed(b, cols, &mut y);
+        for (k, v, tau) in &self.reflectors {
+            reflect(&mut y, self.m, *k, v, *tau);
+        }
+        let mut leading = crate::value::alloc_filled(rank, cols, 0.0f64)?;
+        for (i, row) in leading.chunks_exact_mut(cols.max(1)).enumerate() {
+            for (cell, column) in row.iter_mut().zip(y.chunks_exact(self.m)) {
+                *cell = column[i];
             }
         }
-        Ok(x)
+        self.back_substitute(&mut leading, cols, rank)
     }
 }
 
@@ -787,31 +638,16 @@ pub fn qrinv(a: &RealMatrix, tol: Option<f64>) -> MataResult<(RealMatrix, Option
     if a.as_slice().iter().any(|v| v.is_missing()) {
         return Ok((missing_matrix(n, m)?, None));
     }
-    let qr = PivotedQr::new(dense(a)?, m, n)?;
+    let qr = PivotedQr::new(&dense(a)?, m, n)?;
     let rank = qr.rank(tol)?;
-    // Q1 = H_1 ... H_k E (first `rank` columns of Q), m x rank, row-major.
-    let mut q1 = crate::value::alloc_filled(m, rank, 0.0f64)?;
-    for j in 0..rank {
-        q1[j * rank + j] = 1.0;
-    }
+    // Q1 = H_1 ... H_k E (first `rank` columns of Q), m x rank, column by column.
+    let mut q1 = crate::value::alloc_filled(rank, m, 0.0f64)?;
+    q1.iter_mut().step_by(m + 1).for_each(|cell| *cell = 1.0);
     for (k, v, tau) in qr.reflectors.iter().rev() {
-        apply_reflector(&mut q1, rank, (*k, 0), rank, v, *tau);
+        reflect(&mut q1, m, *k, v, *tau);
     }
-    // X[perm[i], .] = (R11^-1 Q1')[i, .].
-    let mut x = crate::value::alloc_filled(n, m, 0.0f64)?;
-    let mut z = crate::value::alloc_filled(1, rank, 0.0f64)?;
-    for col in 0..m {
-        for i in (0..rank).rev() {
-            let mut s = q1[col * rank + i];
-            for (j, &zj) in z.iter().enumerate().skip(i + 1) {
-                s -= qr.r[i * n + j] * zj;
-            }
-            z[i] = s / qr.r[i * n + i];
-        }
-        for (i, &zi) in z.iter().enumerate() {
-            x[qr.perm[i] * m + col] = zi;
-        }
-    }
+    // X[perm[i], .] = (R11^-1 Q1')[i, .], where the columns of Q1 are the rows of Q1'.
+    let x = qr.back_substitute(&mut q1, m, rank)?;
     Ok((from_dense(n, m, &x)?, Some(rank)))
 }
 
@@ -900,21 +736,14 @@ pub fn cholsolve(a: &RealMatrix, b: &RealMatrix, tol: Option<f64>) -> MataResult
     };
     let k = b.cols();
     let bv = b.as_slice();
-    let mut out = crate::value::alloc_filled(n, k, MataReal::MISSING)?;
-    let mut col = crate::value::alloc_filled(1, n, 0.0f64)?;
+    let mut x = dense(b)?;
+    solve_cholesky(&l, n, &mut x, k, false);
     for c in 0..k {
-        if (0..n).any(|r| bv[r * k + c].is_missing()) {
-            continue;
-        }
-        for r in 0..n {
-            col[r] = bv[r * k + c].to_stata_double();
-        }
-        let x = chol_solve_vec(&l, n, &col)?;
-        for r in 0..n {
-            out[r * k + c] = MataReal::new(x[r]);
+        if bv.iter().skip(c).step_by(k).any(|v| v.is_missing()) {
+            x.iter_mut().skip(c).step_by(k).for_each(|v| *v = f64::NAN);
         }
     }
-    Matrix::from_vec(n, k, out)
+    from_dense(n, k, &x)
 }
 
 /// Mata `qrsolve(A, B [, rank [, tol]])`: least-squares `X` by column-pivoted QR. Columns
@@ -934,7 +763,7 @@ pub fn qrsolve(
     if a.as_slice().iter().any(|v| v.is_missing()) {
         return Ok((missing_matrix(n, k)?, None));
     }
-    let qr = PivotedQr::new(dense(a)?, m, n)?;
+    let qr = PivotedQr::new(&dense(a)?, m, n)?;
     let rank = qr.rank(tol)?;
     if b.as_slice().iter().any(|v| v.is_missing()) {
         let mut out = crate::value::alloc_filled(n, k, MataReal::ZERO)?;
@@ -1429,46 +1258,6 @@ fn apply_reflector_row_major_f64(
     }
 }
 
-/// Column-major LAPACK `dlarf` from the left preserving exact [`reflector_dot`] summation order
-/// for bit-for-bit `hqrdp()` tie-breaking without row-major stride cache misses.
-fn apply_reflector_col_major_f64(
-    h_col: &mut [f64],
-    m: usize,
-    row0: usize,
-    col0: usize,
-    ncols: usize,
-    v: &[f64],
-    tau: f64,
-) {
-    if tau == 0.0 || ncols == 0 {
-        return;
-    }
-    let Some(last) = v.iter().rposition(|&x| x != 0.0) else {
-        return;
-    };
-    let v = &v[..=last];
-    let vlen = v.len();
-    let Some(lastc) = (0..ncols).rev().find(|&jj| {
-        let base = (col0 + jj) * m + row0;
-        h_col[base..base + vlen].iter().any(|&x| x != 0.0)
-    }) else {
-        return;
-    };
-    let lastc = lastc + 1;
-    for jj in 0..lastc {
-        let base = (col0 + jj) * m + row0;
-        let col_slice = &mut h_col[base..base + vlen];
-        let w = reflector_dot(v, |t: usize| col_slice[t], jj, lastc);
-        if w == 0.0 {
-            continue;
-        }
-        let tw = tau * w;
-        for (cell, &vt) in col_slice.iter_mut().zip(v.iter()) {
-            *cell -= vt * tw;
-        }
-    }
-}
-
 /// LAPACK `dlarfg`: the reflector `v` (`v[0] = 1`) of `col`, whose cells below the first have the
 /// norm `xnorm`. It leaves `beta` and `v[1..]` in `col` and returns `tau`.
 fn householder_step_f64(
@@ -1560,7 +1349,7 @@ impl QrScalar for f64 {
         v: &[f64],
         tau: f64,
     ) {
-        apply_reflector_col_major_f64(h_col, m, row0, col0, ncols, v, tau);
+        reflect(&mut h_col[col0 * m..][..ncols * m], m, row0, v, tau);
     }
     /// LAPACK takes the pinned columns as a block, whose arithmetic differs a little from that of
     /// the free ones (fitted black-box from the outputs of `hqrdp()` with one pinned column in
@@ -1571,19 +1360,12 @@ impl QrScalar for f64 {
         let x = &first[1..];
         // Where no square can have lost bits or overflowed.
         let safe = 2.0 * f64::MIN_POSITIVE / f64::EPSILON..f64::INFINITY;
-        let xnorm = match lanes_dot(x, |t| x[t], 4, 8) {
+        let xnorm = match lanes_dot::<8>(x, x) {
             squares if m > 64 && safe.contains(&squares) => squares.sqrt(),
             _ => dnrm2(x.iter().copied()),
         };
         let tau = householder_step_f64(first, v, xnorm, m <= 20)?;
-        if tau != 0.0 {
-            for (j, col) in others.chunks_exact_mut(m).enumerate() {
-                let tw = tau * (col[0] + reflector_dot(&v[1..], |t| col[t + 1], j, n - 1));
-                for (cell, vt) in col.iter_mut().zip(v.iter()) {
-                    *cell -= vt * tw;
-                }
-            }
-        }
+        reflect_first_row_last(&mut others[..(n - 1) * m], m, v, tau);
         Ok(tau)
     }
     fn wrap(m: RealMatrix) -> QrMatrix {
@@ -1959,7 +1741,7 @@ fn hqrd_scalar<T: QrScalar>(a: &Matrix<T::Elem>) -> MataResult<QrTriple<T::Elem>
             upper_missing_scalar::<T>(k, n)?,
         ));
     }
-    // Use column-major storage with `apply_left_col_major` (`reflector_dot` on f64) so unpivoted
+    // Use column-major storage with `apply_left_col_major` ([`reflect`] on f64) so unpivoted
     // `hqrd()` stays bit-exact with Stata's BLAS kernel on rank-deficient designs while eliminating
     // row-major stride cache misses.
     let mut h = dense_col_major::<T>(a)?;
@@ -3690,21 +3472,5 @@ mod tests {
             q.add(v);
         }
         assert_eq!(q.value(), 1.0);
-    }
-
-    /// The reflector dot products follow Stata's summation orders. Grouped
-    /// columns alternate pairs between two lanes after peeling the first product (so the
-    /// cancelling `1e16` terms meet only at the end), and a lone tail column of fewer than
-    /// nine rows sums in order.
-    #[test]
-    fn reflector_dots_follow_stata_lane_orders() {
-        let v = [1e16, 1.0, -1e16, 1.0, 1.0];
-        let c = |_: usize| 1.0;
-        // lanes: (1e16 + 1 + 1) + (-1e16 + 1) == 0; in order: 1e16 + 1 - 1e16 + 1 + 1 == 2.
-        assert_eq!(reflector_dot(&v, c, 0, 4), 0.0);
-        assert_eq!(reflector_dot(&v, c, 0, 1), 2.0);
-        assert_eq!(lanes_dot(&v, c, 1, 2), 0.0);
-        assert_eq!(lanes_dot(&v, c, 4, 8), 2.0);
-        assert_eq!(lanes_dot(&[], c, 1, 2), 0.0);
     }
 }

@@ -4,15 +4,22 @@
 //! The random numbers are drawn in the order of black-box Stata 19.5, so the same seed gives the same
 //! imputations. Other methods and options are r(199).
 
+use super::super::bootstrap::{bits, from_bits};
 use super::super::ivregress::cholesky;
-use super::super::ml_common::{invert_sym, matmul, sym_eigen, sym_invsym_pivoted, transpose};
+use super::super::ml_common::sym_invsym_pivoted;
+use super::super::postest::{read_numbers, score_rows};
 use super::super::rolling::f64_to_column;
 use super::*;
 use crate::dataset::cast_column;
-use crate::runtime::expr::{Expr, expr_mentions_ident, parse_expr};
+use crate::runtime::expr::{Expr, checked_draw, expr_mentions_ident, parse_expr};
 use StataStorageType::{Byte, Double, Float, Int, Long};
-use rustata_mata::stdlib::random;
-use std::collections::BTreeMap;
+use donors::Donors;
+use normal::{Normal, distinct};
+use regression::{Kept, Regression, Sample};
+
+mod donors;
+mod normal;
+mod regression;
 
 /// The variables that a run needs in its copy of the data.
 const USE: &str = "__mi_use";
@@ -80,12 +87,12 @@ struct Job {
     nested: bool,
     chained: bool,
     /// The covariates of the old imputations.
-    own: Vec<Vec<(String, ColumnData)>>,
+    own: Vec<Vec<(String, Arc<ColumnData>)>>,
     force: bool,
     augment: bool,
 }
 
-pub(super) fn impute(session: &mut StataSession, args: &str, run: &mut Run<'_>) -> Outcome {
+pub(super) fn impute(session: &mut StataSession, args: &str, run: &Repeat<'_>) -> Outcome {
     // The condition does not see the results of the command before.
     session.r_returns_mut().clear();
     let mut mi = Mi::of(session.dataset())?;
@@ -122,8 +129,11 @@ pub(super) fn impute(session: &mut StataSession, args: &str, run: &mut Run<'_>) 
     session.set_dataset(data.clone());
     let fresh = |(old, new): (&StataDataset, &StataDataset)| {
         old.variables().iter().all(|var| {
-            let new = new.variable(&var.name).map(StataVariable::data);
-            new.is_some_and(|new| (0..old.n_obs()).all(|row| new.get(row) == var.data().get(row)))
+            let (old, new) = (var.data_arc(), new.variable(&var.name));
+            // In another type the numbers can be the same.
+            let same = |new: &ColumnData| (0..old.len()).all(|row| new.get(row) == old.get(row));
+            let same = |new: Arc<ColumnData>| Arc::ptr_eq(&new, &old) || new == old || same(&new);
+            new.is_some_and(|new| same(new.data_arc()))
         })
     };
     if !sets.iter().zip(&new?).all(fresh) {
@@ -317,7 +327,7 @@ pub(super) fn impute(session: &mut StataSession, args: &str, run: &mut Run<'_>) 
     }
     // The imputations that are replaced have their own values of the covariates.
     let own = |set: &StataDataset| -> Vec<_> {
-        let column = |name: &String| Some((name.clone(), set.variable(name)?.data().clone()));
+        let column = |name: &String| Some((name.clone(), set.variable(name)?.data_arc()));
         words.iter().filter_map(column).collect()
     };
     // The first imputation of `mvn` has the covariates of the original data.
@@ -354,6 +364,7 @@ pub(super) fn impute(session: &mut StataSession, args: &str, run: &mut Run<'_>) 
     let filled = filled?;
 
     sets.resize(total + 1, sets[0].clone());
+    let uses_all = job.used.iter().all(|used| *used == 1.0);
     for (at, target) in job.targets.iter().enumerate() {
         // A complete variable keeps its type, but not beside others in `mvn`.
         let whole = target.missing.is_empty();
@@ -374,17 +385,23 @@ pub(super) fn impute(session: &mut StataSession, args: &str, run: &mut Run<'_>) 
         for (m, set) in sets.iter_mut().enumerate().skip(from) {
             // The observations that are left out keep the imputations that they have.
             let new = m.checked_sub(first).map(|new| &filled[new][at]);
-            let new = |row: usize| new.filter(|_| job.used[row] == 1.0);
-            let own = column_of(set, &target.name).into_iter().enumerate();
-            let values = own.map(|(row, x)| new(row).map_or(x, |new| new[row]));
-            let values: Vec<f64> = values.collect();
+            let mut values = column_of(set, &target.name);
+            for (row, new) in new.into_iter().flatten().enumerate() {
+                if job.used[row] == 1.0 {
+                    values[row] = *new;
+                }
+            }
             let kind = target.kinds[m];
             let kind = if whole { kind } else { kind_of(&values, kind) };
             set.replace_variable_data(&target.name, f64_to_column(kind, &values))?;
+            if new.is_some() && uses_all {
+                continue;
+            }
             // A value that this command does not draw never changes.
             let now = column_of(set, &target.name);
+            let is_new = |row: usize| new.is_some() && job.used[row] == 1.0;
             let kept = |row: usize| values[row].is_nan() || now[row] == values[row];
-            if !(0..now.len()).all(|row| new(row).is_some() || kept(row)) {
+            if !(0..now.len()).all(|row| is_new(row) || kept(row)) {
                 return Err(absent("an imputation that loses digits"));
             }
         }
@@ -455,7 +472,7 @@ pub(super) fn impute(session: &mut StataSession, args: &str, run: &mut Run<'_>) 
 /// `set` with the variable `USE`, which is 1 where the condition holds.
 fn marked(
     session: &mut StataSession,
-    run: &mut Run<'_>,
+    run: &Repeat<'_>,
     set: &StataDataset,
     condition: &str,
 ) -> Outcome<StataDataset> {
@@ -490,13 +507,18 @@ fn of_results(expr: &Expr) -> bool {
 
 /// The numbers of a variable, NaN for a missing value.
 fn column_of(data: &StataDataset, name: &str) -> Vec<f64> {
-    let value = |var: &StataVariable, row| match var.data().get_num(row) {
-        Some(StataNum::Finite(x)) => x,
-        _ => f64::NAN,
+    let Some(var) = data.variable(name) else {
+        return Vec::new();
     };
-    let rows = 0..data.n_obs();
-    data.variable(name)
-        .map_or(Vec::new(), |var| rows.map(|row| value(var, row)).collect())
+    let mut values = vec![0.0; data.n_obs()];
+    read_numbers(var.data(), None, 0, &mut values);
+    values
+}
+
+fn same_bits(a: &[Vec<f64>], b: &[Vec<f64>]) -> bool {
+    let bits = |x: &f64| x.to_bits();
+    (a.iter().map(Vec::len)).eq(b.iter().map(Vec::len))
+        && (a.iter().flatten().map(bits)).eq(b.iter().flatten().map(bits))
 }
 
 /// The smallest integer type that holds the known `values`, or `kind`.
@@ -511,296 +533,194 @@ fn kind_of(values: &[f64], kind: StataStorageType) -> StataStorageType {
     }
 }
 
-/// `x b` in all observations for each equation of `b`, NaN with a missing value. An ordered model
-/// without covariates has only cut points, and no equation.
+/// `x b` in the observations `rows` for each equation of `b`, NaN with a missing value. An ordered
+/// model without covariates has only cut points, and no equation.
 fn scores(
     session: &mut StataSession,
-    run: &mut Run<'_>,
-    b: &StataMatrix,
+    run: &Repeat<'_>,
+    names: &[(String, String)],
+    b: &[f64],
+    rows: &[usize],
 ) -> Outcome<Vec<Vec<f64>>> {
-    let mut equations: Vec<&str> = b.col_stripes.iter().map(|(name, _)| &**name).collect();
-    equations.retain(|name| *name != "/");
-    equations.dedup();
     let mut found = Vec::new();
-    for number in 1..=equations.len() {
-        session.set_matrix(SCORE, b.clone());
-        let command = format!("matrix score double {SCORE} = {SCORE}, equation(#{number})");
-        let result = run(session, &command);
-        session.remove_matrix(SCORE);
-        result?;
-        found.push(column_of(session.dataset(), SCORE));
-        session.dataset_mut().remove_variable(SCORE)?;
+    for (number, equation) in equations(names).into_iter().enumerate() {
+        let scores = score_rows(session.dataset(), names, b, equation, Some(rows));
+        found.push(match scores {
+            Some(scores) => scores,
+            None => scores_by_command(session, run, (names, b), number + 1, rows)?,
+        });
     }
     Ok(found)
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(a, b)| a * b).sum()
+fn equations(names: &[(String, String)]) -> Vec<&str> {
+    let mut equations: Vec<&str> = names.iter().map(|(name, _)| &**name).collect();
+    equations.retain(|name| *name != "/");
+    equations.dedup();
+    equations
 }
 
-/// The columns `x b`, for `b` with one row per column of `x`.
-fn mix(x: &[Vec<f64>], b: &[f64]) -> Vec<Vec<f64>> {
-    let q = b.len() / x.len();
-    let mut out = vec![vec![0.0; x[0].len()]; q];
-    for (x, b) in x.iter().zip(b.chunks(q)) {
-        for (out, b) in out.iter_mut().zip(b) {
-            (out.iter_mut().zip(x)).for_each(|(out, x)| *out += b * x);
+fn scores_by_command(
+    session: &mut StataSession,
+    run: &Repeat<'_>,
+    (names, b): (&[(String, String)], &[f64]),
+    number: usize,
+    rows: &[usize],
+) -> Outcome<Vec<f64>> {
+    let row = vec![(String::new(), "y1".to_string())];
+    let values = b.iter().map(|x| cell(*x)).collect();
+    let b = StataMatrix::new(1, b.len(), row, names.to_vec(), values);
+    session.set_matrix(SCORE, b);
+    let command = format!("matrix score double {SCORE} = {SCORE}, equation(#{number})");
+    let result = run(session, &command);
+    session.remove_matrix(SCORE);
+    result?;
+    let mut scores = vec![f64::NAN; rows.len()];
+    if let Some(var) = session.dataset().variable(SCORE) {
+        read_numbers(var.data(), Some(rows), 0, &mut scores);
+    }
+    session.dataset_mut().remove_variable(SCORE)?;
+    Ok(scores)
+}
+
+/// The probabilities of the categories up to each one but the last, from the scores of an observation
+/// by equation and the cut points.
+fn shares(model: &str, scores: &[f64], cuts: &[f64], shares: &mut Vec<f64>) {
+    let logistic = |x: f64| 1.0 / (1.0 + (-x).exp());
+    let x = scores.first().map_or(0.0, |score| *score);
+    shares.clear();
+    match model {
+        "logit" => shares.push(1.0 - logistic(x)),
+        "ologit" => shares.extend(cuts.iter().map(|cut| logistic(cut - x))),
+        _ => {
+            let mut up_to = -0.0;
+            for score in scores {
+                up_to += score.exp();
+                shares.push(up_to);
+            }
+            shares.pop();
+            shares.iter_mut().for_each(|share| *share /= up_to);
         }
     }
-    out
 }
 
-/// The regressions of `mvn`. Orthonormal covariates change no draw, if they are made from the last
-/// one, the constant, to the first.
-struct Normal {
-    x: Vec<Vec<f64>>,
-    /// The orthonormal covariates, which are `x` times `turn`.
-    z: Vec<Vec<f64>>,
-    turn: Vec<f64>,
-    y: Vec<Vec<f64>>,
-    /// The rows by which variables are missing.
-    patterns: BTreeMap<Vec<bool>, Vec<usize>>,
-    fits: Vec<Vec<f64>>,
-    /// The drawn coefficients of `z`.
+/// Puts `new` in the `rows` of a column of the same type.
+fn put_cells(column: &mut ColumnData, rows: &[usize], new: &ColumnData) -> Outcome {
+    fn put<P: PackedNum>(cells: &mut PackedCol<P>, rows: &[usize], new: &[P]) {
+        (rows.iter().zip(new)).for_each(|(row, new)| cells.set(*row, *new));
+    }
+    match (column, new) {
+        (ColumnData::Byte(cells), ColumnData::Byte(new)) => put(cells, rows, new),
+        (ColumnData::Int(cells), ColumnData::Int(new)) => put(cells, rows, new),
+        (ColumnData::Long(cells), ColumnData::Long(new)) => put(cells, rows, new),
+        (ColumnData::Float(cells), ColumnData::Float(new)) => put(cells, rows, new),
+        (ColumnData::Double(cells), ColumnData::Double(new)) => put(cells, rows, new),
+        _ => return Err(fail(109, "type mismatch")),
+    }
+    Ok(())
+}
+
+/// The model of a variable, fitted where that is known.
+struct Model {
+    /// The equations and the names of the coefficients.
+    names: Vec<(String, String)>,
     b: Vec<f64>,
-    sigma: Vec<f64>,
+    /// The degrees of freedom and the root mean squared error of a regression.
+    df: f64,
+    rmse: f64,
+    /// The places of the coefficients with a variance.
+    live: Vec<usize>,
+    /// The Cholesky factor of their variances, divided by `rmse`. None if they have none.
+    root: Option<Vec<f64>>,
+    /// The places of the cut points.
+    cuts: Vec<usize>,
+    /// The categories.
+    levels: Vec<f64>,
 }
 
-/// The Cholesky factor of a covariance matrix. None if a variable is close to a sum of the others,
-/// or if a sum of them has a variance below 1e-10.
-fn spread(sigma: &[f64], q: usize) -> Option<Vec<f64>> {
-    let inverse = invert_sym(sigma, q)?;
-    distinct(&inverse, q)?;
-    let (values, _) = sym_eigen(&inverse, q);
-    cholesky(sigma, q).filter(|_| values.iter().all(|value| *value <= 1e10))
+impl Model {
+    fn cuts(&self, b: &[f64]) -> Vec<f64> {
+        self.cuts.iter().map(|j| b[*j]).collect()
+    }
 }
 
-/// The Cholesky factor. None if a variable is close to a sum of those before it.
-fn distinct(cross: &[f64], q: usize) -> Option<Vec<f64>> {
-    let own = |root: &Vec<f64>, i: usize| root[i].powi(2) > 1e-9 * cross[i];
-    cholesky(cross, q).filter(|root| (0..q).all(|i| own(root, i * (q + 1))))
-}
-
-impl Normal {
-    /// `rows` of the columns `x` and `y`. None if the covariates are collinear there. The others of
-    /// `all`, without covariates, take draws too, which are lost.
-    fn new(x: &[Vec<f64>], y: &[Vec<f64>], rows: &[usize], all: &[usize]) -> Option<Self> {
-        let (n, p) = (rows.len(), x.len());
-        let mut patterns: BTreeMap<Vec<bool>, Vec<usize>> = BTreeMap::new();
-        for row in all {
-            let flags = y.iter().map(|y| y[*row].is_nan()).collect();
-            let place = rows.binary_search(row).unwrap_or(n);
-            patterns.entry(flags).or_default().push(place);
-        }
-        let of = |x: &Vec<f64>| rows.iter().map(|row| x[*row]).collect::<Vec<_>>();
-        let (x, y): (Vec<_>, Vec<_>) = (x.iter().map(of).collect(), y.iter().map(of).collect());
-        let mut z = x.clone();
-        for (j, z) in z.iter_mut().enumerate() {
-            // Below the columns stands the identity, which becomes `turn`.
-            z.extend((0..p).map(|i| f64::from(u8::from(i == j))));
-        }
-        for j in (0..p).rev() {
-            let (left, right) = z.split_at_mut(j + 1);
-            let own = &mut left[j];
-            let least = 1e-9 * dot(&own[..n], &own[..n]).sqrt();
-            // Twice, because rounding leaves a rest.
-            for other in right.iter().chain(right.iter()) {
-                let along = dot(&own[..n], &other[..n]);
-                (own.iter_mut().zip(other)).for_each(|(own, other)| *own -= along * other);
-            }
-            let length = dot(&own[..n], &own[..n]).sqrt();
-            if length <= least || n <= p {
-                return None;
-            }
-            own.iter_mut().for_each(|own| *own /= length);
-        }
-        let turn: Vec<f64> = z.iter_mut().flat_map(|z| z.split_off(n)).collect();
-        let turn = transpose(&turn, p, p);
-        Some(Self {
-            x,
-            z,
-            turn,
-            y,
-            patterns,
-            fits: Vec::new(),
-            b: Vec::new(),
-            sigma: Vec::new(),
-        })
-    }
-
-    /// The model with the covariates and the `rows` of another imputation. As in Stata, the inverse of
-    /// `x'x`, which `turn` has, stays that of the original data.
-    fn next(self, x: &[Vec<f64>], y: &[Vec<f64>], rows: &[usize], all: &[usize]) -> Option<Self> {
-        let mut new = Self::new(x, y, rows, all)?;
-        (new.z, new.turn, new.sigma) = (mix(&new.x, &self.turn), self.turn, self.sigma);
-        new.fits = mix(&new.z, &self.b);
-        Some(new)
-    }
-
-    /// The imputation step with random numbers. Without them the expectation step, which gives the sum
-    /// of the variances that it leaves out.
-    fn fill(&mut self, random: Option<&StataSession>) -> Option<Vec<f64>> {
-        let q = self.y.len();
-        let mut left_out = vec![0.0; q * q];
-        for (flags, rows) in &self.patterns {
-            let of = |missing| (0..q).filter(|j| flags[*j] == missing).collect::<Vec<_>>();
-            let (gone, seen) = (of(true), of(false));
-            if gone.is_empty() {
-                continue;
-            }
-            let part = |a: &[usize], b: &[usize]| -> Vec<f64> {
-                let cells = a.iter().flat_map(|i| b.iter().map(move |j| i * q + j));
-                cells.map(|at| self.sigma[at]).collect()
-            };
-            let (g, s) = (gone.len(), seen.len());
-            let inverse = invert_sym(&part(&seen, &seen), s)?;
-            let slope = matmul(&part(&gone, &seen), &inverse, g, s, s);
-            let known = matmul(&slope, &part(&seen, &gone), g, s, g);
-            let mut rest = part(&gone, &gone);
-            (rest.iter_mut().zip(known)).for_each(|(rest, known)| *rest -= known);
-            let root = cholesky(&rest, g)?;
-            for row in rows {
-                let normal = |_: &usize| random.map_or(0.0, |session| session.rng_normal());
-                let normals: Vec<f64> = gone.iter().map(normal).collect();
-                if *row == self.y[0].len() {
-                    continue;
-                }
-                let gap = |j: &usize| self.y[*j][*row] - self.fits[*j][*row];
-                let gaps: Vec<f64> = seen.iter().map(gap).collect();
-                for (i, j) in gone.iter().enumerate() {
-                    let known = dot(&slope[i * s..(i + 1) * s], &gaps);
-                    let new = dot(&root[i * g..(i + 1) * g], &normals);
-                    self.y[*j][*row] = self.fits[*j][*row] + known + new;
-                }
-            }
-            for (at, rest) in rest.iter().enumerate() {
-                left_out[gone[at / g] * q + gone[at % g]] += rows.len() as f64 * rest;
-            }
-        }
-        Some(left_out)
-    }
-
-    /// The regressions of the variables: the coefficients of `z`, and the cross products of the
-    /// residuals.
-    fn fit(&mut self) -> (Vec<f64>, Vec<f64>) {
-        let b = self.z.iter().flat_map(|z| self.y.iter().map(|y| dot(z, y)));
-        let b: Vec<f64> = b.collect();
-        self.fits = mix(&self.z, &b);
-        let mut gaps = self.y.clone();
-        for (gaps, fits) in gaps.iter_mut().zip(&self.fits) {
-            (gaps.iter_mut().zip(fits)).for_each(|(gap, fit)| *gap -= fit);
-        }
-        let cross = gaps.iter().flat_map(|a| gaps.iter().map(|b| dot(a, b)));
-        (b, cross.collect())
-    }
-
-    /// The parameter step: a draw of the variance and of the coefficients, given all values.
-    fn draw(&mut self, session: &StataSession) -> Option<()> {
-        let (p, q) = (self.z.len(), self.y.len());
-        let (b, rest) = self.fit();
-        let root = cholesky(&invert_sym(&rest, q)?, q)?;
-        let mut squares = vec![0.0; q * q];
-        for _ in 0..self.y[0].len() - p - q - 1 {
-            let normals: Vec<f64> = (0..q).map(|_| session.rng_normal()).collect();
-            for (at, square) in squares.iter_mut().enumerate() {
-                *square += normals[at / q] * normals[at % q];
-            }
-        }
-        let half = matmul(&root, &squares, q, q, q);
-        self.sigma = invert_sym(&matmul(&half, &transpose(&root, q, q), q, q, q), q)?;
-        // Stata stops at a drawn variance above 1e19.
-        if (0..q).any(|i| self.sigma[i * (q + 1)] > 1e19) {
-            return None;
-        }
-        // One equation after the other.
-        let normals: Vec<f64> = (0..p * q).map(|_| session.rng_normal()).collect();
-        let root = transpose(&spread(&self.sigma, q)?, q, q);
-        let moved = matmul(&transpose(&normals, q, p), &root, p, q, q);
-        let b: Vec<f64> = b.iter().zip(moved).map(|(b, moved)| b + moved).collect();
-        self.fits = mix(&self.z, &b);
-        self.b = b;
-        Some(())
-    }
-
-    /// The model for `rows` with the maximum of the likelihood, which the EM algorithm finds from
-    /// separate regressions as closely as in Stata.
-    fn start(x: &[Vec<f64>], y: &[Vec<f64>], rows: &[usize], all: &[usize]) -> Option<Self> {
-        let (p, q) = (x.len(), y.len());
-        let (mut b, mut sigma) = (vec![0.0; p * q], vec![0.0; q * q]);
-        let known = |y: &[Vec<f64>]| -> Vec<usize> {
-            let any = |row: &usize| y.iter().any(|y| y[*row].is_finite());
-            rows.iter().copied().filter(any).collect()
-        };
-        for j in 0..q {
-            let own = &y[j..=j];
-            let mut one = Self::new(x, own, &known(own), &[])?;
-            let (raw, rest) = one.fit();
-            for (i, plain) in matmul(&one.turn, &raw, p, p, 1).into_iter().enumerate() {
-                b[i * q + j] = plain;
-            }
-            sigma[j * (q + 1)] = rest[0] / (one.y[0].len() - p) as f64;
-        }
-        let mut model = Self::new(x, y, &known(y), &known(y))?;
-        (model.fits, model.sigma) = (mix(&model.x, &b), sigma);
-        for _ in 0..=100 {
-            let left_out = model.fill(None)?;
-            let (raw, mut sigma) = model.fit();
-            let new = matmul(&model.turn, &raw, p, p, q);
-            for (sigma, more) in sigma.iter_mut().zip(left_out) {
-                *sigma = (*sigma + more) / model.y[0].len() as f64;
-            }
-            let mut pairs = new.iter().zip(&b).chain(sigma.iter().zip(&model.sigma));
-            // Like Stata, without a look at what is close to 0.
-            let near = |new: &f64, old: &f64| (new - old).abs() <= 1e-5 * old.abs();
-            let done = pairs.all(|(new, old)| old.abs() <= 1e-4 || near(new, old));
-            (b, model.sigma) = (new, sigma);
-            if done {
-                break;
-            }
-        }
-        spread(&model.sigma, q)?;
-        let mut all = Self::new(x, y, rows, all)?;
-        (all.fits, all.sigma) = (mix(&all.x, &b), model.sigma);
-        Some(all)
-    }
+/// What the imputation of a chain keeps from one draw to the next.
+#[derive(Default)]
+struct Chain {
+    /// By target, and by whether it is one on all others. None if it needs the command.
+    regressions: HashMap<(usize, bool), Option<Regression>>,
+    kept: Kept,
+    donors: Donors,
+    /// The targets that have the type of their imputations.
+    written: HashSet<usize>,
 }
 
 impl Job {
     /// The imputations from the data of the session, which have the variable `USE`.
-    fn fill(&self, session: &mut StataSession, run: &mut Run<'_>, joint: bool) -> Outcome<Filled> {
+    fn fill(&self, session: &mut StataSession, run: &Repeat<'_>, joint: bool) -> Outcome<Filled> {
         if joint && self.count > 0 {
             return self.augmentation(session, run);
         }
-        let work = session.dataset().clone();
-        let mut filled = Vec::new();
-        for number in 0..self.count {
-            session.set_dataset(work.clone());
+        let work = SharedData::new(session.dataset().clone());
+        // Every imputation of a single variable comes from the fit to the original data.
+        let is_single = !self.chained && self.count > 0 && !self.targets[0].missing.is_empty();
+        let single = is_single.then(|| self.model(session, run, &mut Chain::default(), 0, false));
+        let single = single.transpose()?.map(|(model, _)| model);
+        let fill = |session: &mut StataSession, number: usize| {
+            session.set_dataset(work.copy());
             if self.chained {
                 self.complete(session, number)?;
             }
+            let mut chain = Chain::default();
             // Each variable on those before it, and then in each cycle on all others.
             for cycle in 0..=self.burnin {
                 for at in 0..self.targets.len() {
                     session.check_cancelled()?;
-                    self.draw(session, run, at, cycle > 0, number)?;
+                    if self.targets[at].missing.is_empty() {
+                        continue;
+                    } else if let Some(model) = &single {
+                        self.draw(session, run, &mut chain, at, model, None, number)?;
+                        continue;
+                    }
+                    let (model, sample) = self.model(session, run, &mut chain, at, cycle > 0)?;
+                    self.draw(
+                        session,
+                        run,
+                        &mut chain,
+                        at,
+                        &model,
+                        sample.as_ref(),
+                        number,
+                    )?;
+                    // In the next cycle the regression is the same, but not after the first pass.
+                    if let Some(sample) = sample.filter(|_| cycle > 0) {
+                        chain.kept.put(at, sample, session.dataset());
+                    }
                 }
             }
             let of = |target: &Target| column_of(session.dataset(), &target.name);
-            filled.push(self.targets.iter().map(of).collect());
-        }
-        Ok(filled)
+            let columns = self
+                .targets
+                .iter()
+                .map(|target| bits(of(target).into_iter()));
+            Ok(columns.collect::<Vec<_>>())
+        };
+        let mut filled = Vec::with_capacity(self.count);
+        repeat_all(session, self.count, false, fill, &mut filled)?;
+        let set = |columns: Vec<_>| columns.into_iter().map(from_bits).collect();
+        Ok(filled.into_iter().map(set).collect())
     }
 
     /// Give the covariates the values that they have in an old imputation.
     fn complete(&self, session: &mut StataSession, number: usize) -> Outcome {
         for (name, own) in self.own.get(number).into_iter().flatten() {
-            (session.dataset_mut()).replace_variable_data(name, own.clone())?;
+            (session.dataset_mut()).replace_variable_shared(name, Arc::clone(own))?;
         }
         Ok(())
     }
 
     /// The imputations of `mvn` by data augmentation.
-    fn augmentation(&self, session: &mut StataSession, run: &mut Run<'_>) -> Outcome<Filled> {
+    fn augmentation(&self, session: &mut StataSession, run: &Repeat<'_>) -> Outcome<Filled> {
         let singular = || fail(498, "the variables or the covariates are collinear");
         run(session, &format!("generate byte {SCORE} = 1"))?;
         let used = column_of(session.dataset(), USE);
@@ -808,6 +728,8 @@ impl Job {
         let old: Vec<Vec<f64>> = self.targets.iter().map(of).collect();
         let (work, mut filled, mut kept) = (session.dataset().clone(), Vec::new(), Vec::new());
         let mut before: Option<Normal> = None;
+        // Its covariates and its rows.
+        let mut last = (Vec::new(), Vec::new());
         for number in 0..self.count {
             session.set_dataset(work.clone());
             self.complete(session, number)?;
@@ -851,7 +773,10 @@ impl Job {
                 return Err(fail(498, "too few observations"));
             }
             let model = match before {
-                Some(model) => model.next(&x, &old, &rows, &all),
+                Some(model) => {
+                    let same = last.1 == rows && same_bits(&last.0, &x);
+                    model.next(&x, &old, (&rows, &all), same)
+                }
                 None => Normal::start(&x, &old, &rows, &all),
             };
             let mut model = model.ok_or_else(singular)?;
@@ -861,205 +786,299 @@ impl Job {
                 model.draw(session).ok_or_else(singular)?;
             }
             let mut columns = old.clone();
-            for (column, y) in columns.iter_mut().zip(&model.y) {
-                (rows.iter().zip(y)).for_each(|(row, y)| column[*row] = *y);
+            for (j, column) in columns.iter_mut().enumerate() {
+                let values = rows.iter().zip(model.values(j));
+                values.for_each(|(row, y)| column[*row] = y);
             }
             filled.push(columns);
-            before = Some(model);
+            (before, last) = (Some(model), (x, rows));
         }
         Ok(filled)
     }
 
-    /// Fit the target `at` where it is known, on the targets before it or on `all` others. Then draw
-    /// the coefficients and the values that are missing in the imputation `number`.
-    fn draw(
+    /// The model of target `at` where it is known, on the targets before it or on `all` others. A
+    /// regression without a command comes with its sample.
+    fn model(
         &self,
         session: &mut StataSession,
-        run: &mut Run<'_>,
+        run: &Repeat<'_>,
+        chain: &mut Chain,
         at: usize,
         all: bool,
-        number: usize,
-    ) -> Outcome {
+    ) -> Outcome<(Model, Option<Sample>)> {
         let target = &self.targets[at];
-        if target.missing.is_empty() {
-            return Ok(());
-        }
         let is_linear = |model| ["regress", "pmm"].contains(&model);
         let linear = is_linear(target.model);
-        let command = if linear { "regress" } else { target.model };
-        let mut command = format!("{command} {}", target.name);
         let mut others: Vec<_> = self.targets.iter().enumerate().collect();
         others.retain(|(other, _)| *other < at || all && *other != at);
         if self.nested {
             others.reverse();
         }
-        for (_, target) in others {
-            command += if is_linear(target.model) { " " } else { " i." };
-            command += &target.name;
+        let mut text = target.name.clone();
+        for (_, other) in &others {
+            text += if is_linear(other.model) { " " } else { " i." };
+            text += &other.name;
         }
-        command += &format!(" {} if {USE} == 1", self.covariates);
-        let mut values = column_of(session.dataset(), &target.name);
-        if target.model == "logit" && target.known.iter().any(|row| values[*row] < 0.0) {
+        text += &format!(" {} if {USE} == 1", self.covariates);
+        let mut values = Vec::new();
+        if !linear {
+            values.resize(target.known.len(), 0.0);
+            if let Some(var) = session.dataset().variable(&target.name) {
+                read_numbers(var.data(), Some(&target.known), 0, &mut values);
+            }
+        }
+        if target.model == "logit" && values.iter().any(|x| *x < 0.0) {
             return Err(fail(2000, "outcome does not vary"));
         }
-        let mut levels = vec![0.0, 1.0];
-        let mut inside = vec![0; values.len()];
-        target.known.iter().for_each(|row| inside[*row] = 1);
-        let inside = column(Byte, &inside);
-        session.dataset_mut().replace_variable_data(USE, inside)?;
-        run(session, &command)?;
 
-        let e = session.e_returns();
-        let (b, v) = (e.get_matrix("b").cloned(), e.get_matrix("V").map(floats));
-        let none = || fail(498, "the model has no estimates");
-        let (b, v) = b.zip(v).ok_or_else(none)?;
-        let of = |name| scalar(e, name).unwrap_or(0.0);
-        let [size, df, rss, mss] = ["N", "df_r", "rss", "mss"].map(of);
-        let determined = of("N_cdf") + of("N_cds");
-        let (mut sigma, mut rmse) = (1.0, 1.0);
+        let mut used = None;
+        if linear {
+            let own = || Regression::new(session, &text, [USE, SCORE]);
+            let regression = chain.regressions.entry((at, all)).or_insert_with(own);
+            if let Some(regression) = regression {
+                let kept = chain.kept.take(at, session.dataset())?;
+                let changing = |(_, other): &(usize, &Target)| !other.missing.is_empty();
+                let changing = others.iter().copied().filter(changing);
+                let changing: Vec<(&str, &[usize])> =
+                    changing.map(|(_, x)| (&*x.name, &*x.missing)).collect();
+                let new = || Sample::new(session.dataset(), regression, &target.known, &changing);
+                let sample = kept.map_or_else(new, Ok)?;
+                used = Some((regression.estimates(session, &sample)?, sample));
+            }
+        }
+        let (names, b, v, scalars, sample);
+        if let Some((found, own)) = used {
+            let number = |x: f64| if x.is_finite() { x } else { f64::NAN };
+            let of = |name| match found.scalars.get(name) {
+                Some(StataScalar::Float(x)) if x.is_finite() => *x,
+                _ => 0.0,
+            };
+            scalars = ["N", "df_r", "rss", "mss"].map(of);
+            b = found.b.into_iter().map(number).collect::<Vec<_>>();
+            v = found.v.into_iter().map(number).collect::<Vec<_>>();
+            (names, sample) = (found.stripes, Some(own));
+        } else {
+            let mut inside = vec![0; session.dataset().n_obs()];
+            target.known.iter().for_each(|row| inside[*row] = 1);
+            let inside = column(Byte, &inside);
+            session.dataset_mut().replace_variable_data(USE, inside)?;
+            let command = if linear { "regress" } else { target.model };
+            run(session, &format!("{command} {text}"))?;
+            let e = session.e_returns();
+            let none = || fail(498, "the model has no estimates");
+            let found = e.get_matrix("b").zip(e.get_matrix("V").map(floats));
+            let (estimates, variances) = found.ok_or_else(none)?;
+            scalars = ["N", "df_r", "rss", "mss"].map(|name| scalar(e, name).unwrap_or(0.0));
+            (b, v) = (floats(estimates), variances);
+            (names, sample) = (estimates.col_stripes.clone(), None);
+        }
+        let [size, df, rss, mss] = scalars;
+        let mut rmse = 1.0;
         if linear {
             if df < 1.0 || rss <= 1e-14 * (rss + mss) {
                 return Err(fail(498, "too few observations, or a perfect fit"));
             }
             rmse = (rss / df).sqrt();
-            sigma = rmse * (df / (2.0 * gamma(session, df / 2.0)?)).sqrt();
         }
-        let k = b.cols;
+        let k = b.len();
         let cut = |(equation, name): &(String, String)| equation == "/" || name.starts_with("/cut");
-        let cuts: Vec<usize> = (0..k).filter(|j| cut(&b.col_stripes[*j])).collect();
-        // The probabilities of the categories up to each one.
-        let up_to = |scores: &[Vec<f64>], b: &[f64], row: usize| -> Vec<f64> {
-            let logistic = |x: f64| 1.0 / (1.0 + (-x).exp());
-            let x = scores.first().map_or(0.0, |score| score[row]);
-            match target.model {
-                "logit" => vec![1.0 - logistic(x)],
-                "ologit" => cuts.iter().map(|j| logistic(b[*j] - x)).collect(),
-                _ => {
-                    let powers = || scores.iter().map(|score| score[row].exp());
-                    let sum: f64 = powers().sum();
-                    let upto = |at| powers().take(at).sum::<f64>() / sum;
-                    (1..scores.len()).map(upto).collect()
-                }
-            }
-        };
-        if !linear {
-            // The variables predict perfectly if the model leaves out observations or determines all,
-            // or if a category is almost certain or almost impossible.
-            let (scores, plain) = (scores(session, run, &b)?, floats(&b));
-            let known = |row: &&usize| scores.iter().all(|score| score[**row].is_finite());
-            let known: Vec<&usize> = target.known.iter().filter(known).collect();
-            let sure = |row: &&usize| {
-                let ends = [vec![0.0], up_to(&scores, &plain, **row), vec![1.0]].concat();
-                ends.windows(2).any(|pair| match target.model {
-                    "ologit" => pair[1] - pair[0] > 1.0 - 1e-6,
-                    "mlogit" => pair[1] - pair[0] < 1e-7,
-                    _ => false,
-                })
-            };
-            if target.model != "logit" {
-                levels = known.iter().map(|row| values[**row]).collect();
-                levels.sort_by(f64::total_cmp);
-                levels.dedup();
-            }
-            if known.len() as f64 != size || determined == size || known.iter().any(sure) {
-                return Err(match self.augment {
-                    true => absent("mi impute, augment with perfect predictors"),
-                    false => fail(498, format!("{}: perfect predictors", target.name)),
-                });
-            }
-        }
+        let cuts: Vec<usize> = (0..k).filter(|j| cut(&names[*j])).collect();
         let live: Vec<usize> = (0..k).filter(|j| v[j * (k + 1)] > 0.0).collect();
         let cells = (live.iter()).flat_map(|i| live.iter().map(move |j| i * k + j));
-        let root = cholesky(&cells.map(|at| v[at]).collect::<Vec<_>>(), live.len());
-        let root = root.ok_or_else(|| fail(498, "the variance of the estimates is singular"))?;
-        let normals: Vec<f64> = live.iter().map(|_| session.rng_normal()).collect();
-        let mut drawn = floats(&b);
-        // In this order of operations, on which ties between the donors of `pmm` depend.
-        let root: Vec<f64> = root.iter().map(|x| sigma * (x / rmse)).collect();
-        for (j, row) in live.iter().zip(root.chunks(live.len().max(1))) {
-            drawn[*j] += dot(row, &normals);
+        let mut model = Model {
+            root: cholesky(&cells.map(|at| v[at]).collect::<Vec<_>>(), live.len()),
+            names,
+            b,
+            df,
+            rmse,
+            live,
+            cuts,
+            levels: vec![0.0, 1.0],
+        };
+        if let Some(root) = &mut model.root {
+            root.iter_mut().for_each(|x| *x /= rmse);
         }
-        let mut new = b.clone();
-        new.values = drawn.iter().map(|x| cell(*x)).collect();
+        if !linear {
+            let e = session.e_returns();
+            let [cdf, cds] = ["N_cdf", "N_cds"].map(|name| scalar(e, name).unwrap_or(0.0));
+            self.check(session, run, target, &mut model, &values, [size, cdf + cds])?;
+        }
+        Ok((model, sample))
+    }
+
+    /// The variables of a model for categories predict perfectly if it leaves out observations or
+    /// determines all, or if a category is almost certain or almost impossible. `values` are the
+    /// known ones, `size` and `determined` are numbers of observations.
+    fn check(
+        &self,
+        session: &mut StataSession,
+        run: &Repeat<'_>,
+        target: &Target,
+        model: &mut Model,
+        values: &[f64],
+        [size, determined]: [f64; 2],
+    ) -> Outcome {
+        let scores = scores(session, run, &model.names, &model.b, &target.known)?;
+        let (cuts, mut own, mut up_to) = (model.cuts(&model.b), Vec::new(), Vec::new());
+        let (mut count, mut is_sure, mut levels) = (0, false, Vec::new());
+        for (at, value) in values.iter().enumerate() {
+            own.clear();
+            own.extend(scores.iter().map(|score| score[at]));
+            if !own.iter().all(|score: &f64| score.is_finite()) {
+                continue;
+            }
+            count += 1;
+            if target.model == "logit" {
+                continue;
+            }
+            if let Err(place) = levels.binary_search_by(|old: &f64| old.total_cmp(value)) {
+                levels.insert(place, *value);
+            }
+            shares(target.model, &own, &cuts, &mut up_to);
+            let ends = up_to.iter().copied().chain([1.0]);
+            is_sure |= ends
+                .scan(0.0, |before, end| {
+                    Some(end - std::mem::replace(before, end))
+                })
+                .any(|share| match target.model {
+                    "ologit" => share > 1.0 - 1e-6,
+                    _ => share < 1e-7,
+                });
+        }
+        if target.model != "logit" {
+            levels.dedup();
+            model.levels = levels;
+        }
+        if f64::from(count) != size || determined == size || is_sure {
+            return Err(match self.augment {
+                true => absent("mi impute, augment with perfect predictors"),
+                false => fail(498, format!("{}: perfect predictors", target.name)),
+            });
+        }
+        Ok(())
+    }
+
+    /// Draws the coefficients of the `model` of target `at`, and the values that are missing in the
+    /// imputation `number`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &self,
+        session: &mut StataSession,
+        run: &Repeat<'_>,
+        chain: &mut Chain,
+        at: usize,
+        model: &Model,
+        sample: Option<&Sample>,
+        number: usize,
+    ) -> Outcome {
+        let target = &self.targets[at];
+        let mut sigma = 1.0;
+        if ["regress", "pmm"].contains(&target.model) {
+            sigma = model.rmse * (model.df / (2.0 * gamma(session, model.df / 2.0)?)).sqrt();
+        }
+        let singular = || fail(498, "the variance of the estimates is singular");
+        let root = model.root.as_ref().ok_or_else(singular)?;
+        let mut normals = vec![0.0; model.live.len()];
+        session.rng_fill_normal(&mut normals);
+        let mut b = model.b.clone();
+        for (j, row) in model.live.iter().zip(root.chunks(normals.len().max(1))) {
+            // In this order of operations, on which ties between the donors of `pmm` depend.
+            let moves = row
+                .iter()
+                .zip(&normals)
+                .map(|(x, normal)| sigma * x * normal);
+            b[*j] += moves.sum::<f64>();
+        }
+        let b: Vec<f64> = b.iter().map(|x| matrix_cell_f64(&cell(*x))).collect();
         // The fit is that of the original data, the predictions are for this imputation.
         if !self.chained {
             self.complete(session, number)?;
         }
-        let scores = scores(session, run, &new)?;
-        let xb = |row| scores.iter().map(|score| score[row]).sum();
-        let xb: Vec<f64> = (0..values.len()).map(xb).collect();
-        if target.missing.iter().any(|row| xb[*row].is_nan()) && !self.force {
+        let missing = &target.missing;
+        let scores = self::scores(session, run, &model.names, &b, missing)?;
+        let xb = |at| scores.iter().map(|score| score[at]).sum();
+        let xb: Vec<f64> = (0..missing.len()).map(xb).collect();
+        if xb.iter().any(|x| x.is_nan()) && !self.force {
             return Err(fail(498, "missing imputed values produced"));
         }
-        let donors = (target.known.iter()).map(|row| (xb[*row], *row, values[*row]));
-        let mut donors: Vec<_> = donors.filter(|donor| !donor.0.is_nan()).collect();
-        donors.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if target.donors > donors.len() {
-            return Err(fail(198, "knn() is larger than the number of donors"));
-        }
-        for &row in &target.missing {
-            let x = xb[row];
-            values[row] = match target.model {
-                // With `force` they stay missing. Only `pmm` and `ologit` do not draw for them.
-                "pmm" | "ologit" if x.is_nan() => x,
-                "regress" => x + sigma * session.rng_normal(),
-                "pmm" => donor(session, &donors, x, target.donors),
-                model => {
-                    // One is the first category of `logit`.
-                    let u = session.rng_uniform();
-                    let u = if model == "logit" { 1.0 - u } else { u };
-                    let shares = up_to(&scores, &drawn, row);
-                    let below = shares.iter().filter(|share| u > **share).count();
-                    if x.is_nan() { x } else { levels[below] }
+        let new = match target.model {
+            "regress" => {
+                let mut new = vec![0.0; missing.len()];
+                session.rng_fill_normal(&mut new);
+                let both = new.iter_mut().zip(&xb);
+                both.for_each(|(new, x)| *new = x + sigma * *new);
+                new
+            }
+            "pmm" => {
+                let donors = &mut chain.donors;
+                // In a chain the sample has all variables of the model as they are now.
+                let sample = sample.filter(|_| self.chained);
+                let own = sample.and_then(|sample| {
+                    let data = sample.data();
+                    Some((score_rows(data, &model.names, &b, "", None)?, sample.rows()))
+                });
+                match own {
+                    Some((scores, rows)) => donors.sort(&scores, rows),
+                    None => {
+                        let known = &target.known;
+                        let scores = self::scores(session, run, &model.names, &b, known)?;
+                        let sum = |at| scores.iter().map(|score| score[at]).sum();
+                        let sums: Vec<f64> = (0..known.len()).map(sum).collect();
+                        donors.sort(&sums, known);
+                    }
                 }
-            };
-        }
-        let values = f64_to_column(target.kinds[self.first + number], &values);
-        (session.dataset_mut()).replace_variable_data(&target.name, values)
-    }
-}
+                if target.donors > donors.len() {
+                    return Err(fail(198, "knn() is larger than the number of donors"));
+                }
+                let var = session.dataset().variable(&target.name);
+                let value = |row| var.and_then(|var| var.data().get_num(row)?.finite());
+                let mut draw = |x: &f64| {
+                    // With `force` it stays missing.
+                    let row = (!x.is_nan()).then(|| donors.draw(session, *x, target.donors));
+                    row.and_then(value).unwrap_or(f64::NAN)
+                };
+                xb.iter().map(&mut draw).collect()
+            }
+            name => {
+                // With `force` they stay missing. Only `ologit` does not draw for them.
+                let draws = |x: &&f64| name != "ologit" || !x.is_nan();
+                let mut uniforms = vec![0.0; xb.iter().filter(draws).count()];
+                session.rng_fill_uniform(&mut uniforms);
+                let mut uniforms = uniforms.into_iter();
+                let (cuts, mut own, mut up_to) = (model.cuts(&b), Vec::new(), Vec::new());
+                let mut draw = |(at, x): (usize, &f64)| {
+                    let u = if draws(&x) { uniforms.next() } else { None };
+                    let Some(u) = u.filter(|_| !x.is_nan()) else {
+                        return *x;
+                    };
+                    // One is the first category of `logit`.
+                    let u = if name == "logit" { 1.0 - u } else { u };
+                    own.clear();
+                    own.extend(scores.iter().map(|score| score[at]));
+                    shares(name, &own, &cuts, &mut up_to);
+                    model.levels[up_to.iter().filter(|share| u > **share).count()]
+                };
+                xb.iter().enumerate().map(&mut draw).collect::<Vec<f64>>()
+            }
+        };
 
-/// The value of one of the `count` donors with the nearest predictions. `donors` have a prediction,
-/// their place in the data and the value, and are sorted. The smallest uniform decides, first among
-/// those that are tied at the largest distance, and then among all.
-fn donor(session: &StataSession, donors: &[(f64, usize, f64)], x: f64, count: usize) -> f64 {
-    let far = |at: usize| donors.get(at).map_or(f64::INFINITY, |d| (d.0 - x).abs());
-    let count = count.min(donors.len());
-    let mut low = donors.partition_point(|donor| donor.0 < x);
-    let (mut high, mut edge) = (low, 0.0);
-    loop {
-        let (left, right) = (far(low.wrapping_sub(1)), far(high));
-        if high - low >= count && left.min(right) > edge {
-            break;
+        let kind = target.kinds[self.first + number];
+        let data = session.dataset_mut();
+        if chain.written.insert(at) {
+            // The type can change, and with it the digits of the known values.
+            let mut values = column_of(data, &target.name);
+            (missing.iter().zip(new)).for_each(|(row, x)| values[*row] = x);
+            return data.replace_variable_data(&target.name, f64_to_column(kind, &values));
         }
-        edge = left.min(right);
-        match left <= right {
-            true => low -= 1,
-            false => high += 1,
-        }
+        let new = f64_to_column(kind, &new);
+        let index = data.variable_index(&target.name);
+        let index = index.ok_or_else(|| fail(111, format!("{} not found", target.name)))?;
+        data.mutate_column_in_place(index, |column| put_cells(column, missing, &new))
     }
-    let gap = |d: &(f64, usize, f64)| ((d.0 - x).abs(), d.1, d.2);
-    let mut near: Vec<_> = donors[low..high].iter().map(gap).collect();
-    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    let shuffled = |of: &[(f64, usize, f64)]| {
-        let mut drawn: Vec<_> = of.iter().map(|d| (session.rng_uniform(), *d)).collect();
-        drawn.sort_by(|a, b| a.0.total_cmp(&b.0));
-        drawn.into_iter().map(|(_, d)| d).collect::<Vec<_>>()
-    };
-    if near.len() > count {
-        let tied = near.split_off(near.partition_point(|d| d.0 < edge));
-        near.extend(shuffled(&tied));
-        near.truncate(count);
-        if count == 1 {
-            return near[0].2;
-        }
-    }
-    shuffled(&near)[0].2
 }
 
 /// A gamma draw as `rgamma(shape, 1)`.
-fn gamma(mut session: &StataSession, shape: f64) -> Outcome<f64> {
-    let mut x = [0.0];
-    random::fill("rgamma", &[shape, 1.0], &mut x, &mut session)?;
-    Ok(x[0])
+fn gamma(session: &StataSession, shape: f64) -> Outcome<f64> {
+    let drawn = session.rng_variate("rgamma", &[shape, 1.0]);
+    drawn.map_or_else(|| checked_draw(f64::NAN), Ok)
 }

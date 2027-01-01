@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "case_id": "multivariate_tables_alpha_items",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {
+      "r(Alpha)": {
+        "rows": 1,
+        "cols": 3,
+        "row_stripes": [
+          [
+            "",
+            "r1"
+          ]
+        ],
+        "col_stripes": [
+          [
+            "",
+            "b1"
+          ],
+          [
+            "",
+            "b4"
+          ],
+          [
+            "",
+            "b5"
+          ]
+        ],
+        "values": [
+          {
+            "kind": "finite",
+            "value": 0.786003548367359
+          },
+          {
+            "kind": "finite",
+            "value": 0.8069511025357172
+          },
+          {
+            "kind": "finite",
+            "value": 0.8394719743310403
+          }
+        ]
+      },
+      "r(ItemRestCorr)": {
+        "rows": 1,
+        "cols": 3,
+        "row_stripes": [
+          [
+            "",
+            "r1"
+          ]
+        ],
+        "col_stripes": [
+          [
+            "",
+            "b1"
+          ],
+          [
+            "",
+            "b4"
+          ],
+          [
+            "",
+            "b5"
+          ]
+        ],
+        "values": [
+          {
+            "kind": "finite",
+            "value": 0.7725342163318123
+          },
+          {
+            "kind": "finite",
+            "value": 0.7471192050973274
+          },
+          {
+            "kind": "finite",
+            "value": 0.7135542311654575
+          }
+        ]
+      }
+    },
+    "sample": null,
+    "dataset": null,
+    "stdout": "\nTest scale = mean(unstandardized items)\nReversed items:  m1 m2\n\nAverage interitem covariance:     .9836997\nNumber of items in the scale:            4\nScale reliability coefficient:      0.8582\n\nTest scale = mean(standardized items)\nReversed items:  m1 m2\n\nAverage interitem correlation:      0.6165\nNumber of items in the scale:            4\nScale reliability coefficient:      0.8654\n\nTest scale = mean(unstandardized items)\n\n                                                            Average\n                             Item-test     Item-rest       interitem\nItem         |  Obs  Sign   correlation   correlation     covariance      alpha\n-------------+-----------------------------------------------------------------\nv1           | 1100    +       0.8771        0.7757        .9744773      0.7875\nv4           | 1100    +       0.8548        0.7283         .990204      0.8053\nm1           |  800    -       0.8057        0.6298        1.014193      0.8465\nm2           | 1100    -       0.8467        0.6786        .9491483      0.8367\n-------------+-----------------------------------------------------------------\nTest scale   |                                             .9836997      0.8582\n-------------------------------------------------------------------------------\n\nInteritem covariances (reverse applied) (obs=pairwise, see below)\n\n        v1      v4      m1      m2\nv1  1.2811\nv4  0.9809  1.4309\nm1  0.9442  0.9105  1.9140\nm2  1.0379  1.0238  0.9706  1.9861\n\nPairwise number of observations\n\n      v1    v4    m1    m2\nv1  1100\nv4  1100  1100\nm1   800   800   800\nm2  1100  1100   800  1100\n\nTest scale = mean(standardized items)\n\n                                                            Average\n                             Item-test     Item-rest       interitem\nItem         |  Obs  Sign   correlation   correlation     correlation     alpha\n-------------+-----------------------------------------------------------------\nv1           |  800    +       0.8448        0.6740          0.1881      0.4101\nv4           |  800    +       0.8302        0.6476          0.2017      0.4312\na_rather_l~e |  800    +       0.3719        0.0165          0.6303      0.8365\nm1           |  800    -       0.7581        0.5244          0.2692      0.5249\n-------------+-----------------------------------------------------------------\nTest scale   |                                               0.3223      0.6555\n-------------------------------------------------------------------------------\n\nInteritem correlations (reverse applied) (obs=800 in all pairs)\n\n                                                      v1\n                         v1                       1.0000\n                         v4                       0.7334\na_rather_long_variable_name                       0.0330\n                         m1                       0.6031\n\n                                                      v4\n                         v4                       1.0000\na_rather_long_variable_name                       0.0411\n                         m1                       0.5543\n\n                             a_rather_long_variable_name\na_rather_long_variable_name                       1.0000\n                         m1                      -0.0310\n\n                                                      m1\n                         m1                       1.0000\n\nTest scale = mean(unstandardized items)\n\n                                                            Average\n                             Item-test     Item-rest       interitem\nItem         |  Obs  Sign   correlation   correlation     covariance      alpha\n-------------+-----------------------------------------------------------------\nv1           | 1100    +       0.7458        0.2997       -.9104811           .\nv4           | 1100    +       0.7815        0.3182       -.9442025           .\nm1           |  800    +       0.0253       -0.6210        .9808668      0.8395\n-------------+-----------------------------------------------------------------\nTest scale   |                                            -.1499235           .\n-------------------------------------------------------------------------------\nnote: variables c1, c2 are constant in the estimation sample and have been\n      dropped\nnote: option item ignored with 2 variables\n\nTest scale = mean(unstandardized items)\n\nAverage interitem covariance:     .9808668\nNumber of items in the scale:            2\nScale reliability coefficient:      0.8395\n102\n\nTest scale = mean(unstandardized items)\nReversed items:  v6 m2\n\nAverage interitem covariance:     .4521753\nNumber of items in the scale:           10\nScale reliability coefficient:      0.7954\n\nInteritem covariances (reverse applied) (obs=1100 in all pairs)\n\n         v1       v2       v3       v4       v5       v6       v7       v8\nv1   1.2811\nv2   0.9844   1.3495\nv3   0.0324   0.0236   1.4179\nv4   0.9809   0.9950   0.0374   1.4309\nv5   0.9402   0.9457   0.0423   0.9485   1.4991\nv6  -0.0007   0.0408  -0.9381   0.0436   0.0222   1.5832\nv7   0.9733   0.9909  -0.0201   0.9434   0.9550   0.0489   1.7298\nv8   0.9974   1.0305   0.0107   0.9946   0.9448   0.0524   0.9742   1.7998\nv9   0.0068  -0.0264   1.0658  -0.0109   0.0470  -1.0212   0.0025  -0.0651\nm2   1.0379   1.0487   0.0433   1.0238   1.0086   0.0260   1.0464   1.0373\n\n         v9       m2\nv9   2.0779\nm2   0.0832   1.9861\n\nTest scale = mean(unstandardized items)\n\nAverage interitem covariance:     640372.3\nNumber of items in the scale:            3\nScale reliability coefficient:      0.0000\n\nInteritem covariances (obs=1100 in all pairs)\n\n          b1        v4        v5\nb1  1.28e+12\nv4  9.81e+05    1.4309\nv5  9.40e+05    0.9485    1.4991\n\nTest scale = mean(unstandardized items)\n\n                                                            Average\n                             Item-test     Item-rest       interitem\nItem         |  Obs  Sign   correlation   correlation     covariance      alpha\n-------------+-----------------------------------------------------------------\nb1           | 1100    +       0.8969        0.7725        9.49e+11      0.7860\nb4           | 1100    +       0.8905        0.7471        9.40e+11      0.8070\nb5           | 1100    +       0.8772        0.7136        9.81e+11      0.8395\n-------------+-----------------------------------------------------------------\nTest scale   |                                             9.57e+11      0.8652\n-------------------------------------------------------------------------------\n",
+    "output_files": {},
+    "completed": true
+  }
+}

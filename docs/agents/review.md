@@ -6,17 +6,20 @@ For anyone who reviews a change, person or agent. Paths under "Where" start at t
 
 - [AGENTS.md](../../AGENTS.md): architecture, the clean-room rule, pushing.
 - [CONTRIBUTING.md](../../CONTRIBUTING.md): how a test is written, tolerances, and "Try to break your own fix".
-- [GLOSSARY.md](../../GLOSSARY.md) for corpus words, and [docs/adr](../adr/) for numeric, threading and desktop decisions.
+- [GLOSSARY.md](../../GLOSSARY.md) for the project's terms, and [docs/adr](../adr/) for numeric, threading and desktop decisions.
 
 ## Already checked
 
-`.githooks/pre-push` runs the clean-room guard, format, clippy with warnings denied, every workspace test offline, and a WASM compile where that target is installed. GitHub runs no tests on a pull request, so this is the only gate, and only in a clone where `git config core.hooksPath` prints `.githooks`. The guard runs on every push; the other gates are not repeated when the same inputs passed them on this clone in the last 7 days (`scripts/pre-push-receipt.sh`).
+`.githooks/pre-push` runs the clean-room guard, format, clippy with warnings denied, every workspace test offline, and a WASM compile where that target is installed. It runs only in a clone where `git config core.hooksPath` prints `.githooks`. The guard runs on every push; the other gates are not repeated when the same inputs passed them on this clone in the last 7 days (`scripts/pre-push-receipt.sh`).
+
+A pull request from a fork is also checked on GitHub: the guard inspects every commit, and a second check, which a maintainer has to start, builds the branch and runs tests offline. That check can cover less than the hook, so read what it ran. Changes pushed by maintainers are not tested on GitHub, and there the hook is the only gate.
 
 A test marked `// Good test, <date>: ...` has stopped a real mistake; the comment says which one. Treat a change that deletes or loosens such a test as a finding unless the same mistake still fails another test. List them with `git grep 'Good test, '`.
 
-It does not cover:
+The hook does not cover:
 
 - `ui/` and `crates/rustata-app`. `scripts/verify-workbench-release.sh` tests both.
+- A case listed in `tests/differential/pending_goldens.txt`. It runs in Rustata and is compared with nothing, and it passes even if Rustata stopped with an error. Only the `assert!` lines in the test check it. Ask where each asserted number comes from: Rustata's own output doesn't count.
 - Whatever a golden case does not name. A case compares only its required scalars and matrices, and the sample, dataset, output files or printed text it asks for. Few compare printed text.
 - More than one thread. Goldens run on one.
 
@@ -38,7 +41,7 @@ The expected value must come from one of these, never from memory:
 2. **Two forms Stata treats as one**: a short and a full option name, `by g:` and `if g == 2`, a fit and its replay, the same rows in another order.
 3. **The build before the change**, for anything the change should not alter. Build it in a second worktree and run the same do-file on both. This is how a fit that silently became OLS was caught.
 4. **The published manual or paper** behind the command.
-5. **One run of live Stata**, when the first four do not settle it and the machine has Stata. In a scratch copy, add a small case on made-up data and run only that case with `RUSTATA_STATA_MODE=live`. It compares Rustata with Stata directly and writes no golden. Report the numbers, never the log.
+5. **One run of live Stata**, when the first four do not settle it and the machine has Stata. Without Linux and `bubblewrap`, run the do-file in Stata yourself and compare the numbers. With them, in a scratch copy, add a small case on made-up data and run only that case with `RUSTATA_STATA_MODE=live`. It compares Rustata with Stata directly and writes no golden. Report the numbers, never the log.
 
 With none of them, call the finding unproven and give the do-file that live Stata would settle.
 

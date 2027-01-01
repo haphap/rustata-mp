@@ -248,3 +248,76 @@ fn hac_with_times_closer_than_delta_parity() {
     lines.extend(models);
     check("iv_estat_hac_delta", &lines);
 }
+
+/// `center` of `gmm` takes the mean of the moments away: the weighted mean in the weight matrix, the plain
+/// one in the VCE. The unadjusted matrix and the tests after the fit, but for Hansen's J, stay as they are.
+#[test]
+fn centered_moments() {
+    let calls = [
+        "y (x1 = z1 z2)|",
+        "y (x1 = z1 z2)|center",
+        "y (x1 = z1 z2)|c",
+        "y (x1 = z1 z2)|nocent",
+        "y (x1 = z1 z2)|wmatrix(unadjusted) c",
+        "y (x1 = z1 z2)|wmatrix(unadjusted) vce(robust) center",
+        "y (x1 = z1 z2)|wmatrix(robust) vce(unadjusted) cent",
+        "y (x1 = z1 z2)|wmatrix(cluster t) center",
+        "y c (x1 = z1 z2 z3)|wmatrix(cluster t) vce(cluster few) center",
+        "y c (x1 x2 = z1 z2 z3 z4) if t > 5|wmatrix(hac bartlett 3) center",
+        "y c (x1 x2 = z1 z2 z3 z4)|wmatrix(robust) vce(hac parzen 2) center small",
+        "y c (x1 x2 = z1 z2 z3 z4)|noconstant center",
+        "y c (x1 x2 = z1 z2 z3)|noconstant wmatrix(cluster t) vce(robust) ce",
+        "y (x1 = z1 z2) [fw = n]|center",
+        "y (x1 = z1 z2) [fw = n]|wmatrix(cluster t) vce(cluster t) center",
+        "y (x1 = z1 z2) [aw = w]|center",
+        "y (x1 = z1 z2) [aw = w]|wmatrix(hac bartlett 2) center",
+        "y (x1 = z1 z2) [pw = w]|center",
+        "y (x1 = z1 z2) [pw = w]|wmatrix(cluster t) center",
+        "y (x1 = z1 z2) [iw = n]|wmatrix(unadjusted) center",
+        "y (x1 = z1 z2) [iw = n]|wmatrix(robust) center",
+        "y (x1 = z1)|center",
+        "y c x1|center",
+        "y (x1 = z1 z2)|co",
+        "y (x1 = z1 z2)|Center",
+        "y (x1 = z1 z2)|center(1)",
+        "y (x1 = z1 z2)|center c",
+        "y (x1 = z1 z2)|center nocenter",
+    ];
+    let calls = calls.map(|c| format!("centered {c}\n")).concat();
+    let others = "capture ivregress 2sls y (x1 = z1 z2), center\ndisplay _rc\n\
+                  capture ivregress liml y (x1 = z1 z2), c\ndisplay _rc\n";
+    let show = format!("{HEAD}{CENTERED}program show\nset linesize 80\n{calls}{others}end\n");
+    let case = DiffCase::new(
+        "ivregress_centered_moments",
+        "run show.do\nshow\n* @OBSERVE\n",
+    )
+    .with_input_file("show.do", show.into_bytes())
+    .compare_stdout(true);
+    run_case_from_env(&case, &GoldenStore::workspace_default())
+        .unwrap_or_else(|e| panic!("centered moments: {e}"));
+}
+
+const CENTERED: &str = r#"program centered
+    gettoken model options : 0, parse("|")
+    gettoken bar options : options, parse("|")
+    display _n "`model', `options'"
+    capture ivregress gmm `model', `options'
+    if _rc display "r(" _rc ")"
+    if _rc exit
+    matrix b = e(b)
+    matrix V = e(V)
+    forvalues j = 1/`=colsof(b)' {
+        display %11.0g b[1, `j'] " " %11.0g sqrt(V[`j', `j'])
+    }
+    display "J " %11.0g round(e(J), 1e-12) " `e(moments)'"
+    foreach name in W S {
+        capture confirm matrix e(`name')
+        if !_rc matrix M = e(`name')
+        if !_rc display "`name' " %11.0g M[1, 1] " " %11.0g M[2, 1] " " %11.0g M[2, 2]
+    }
+    capture estat overid
+    display _rc " " %11.0g r(HansenJ) " " %11.0g r(p_HansenJ)
+    capture estat endogenous
+    display _rc " " %11.0g r(C) " " %11.0g r(p_C)
+end
+"#;

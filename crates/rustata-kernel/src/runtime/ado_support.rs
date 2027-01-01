@@ -16,8 +16,8 @@ use std::sync::Arc;
 use crate::commands::graphics::histogram_weights;
 use crate::commands::inspect::{abbreviated_name, fit_cell, screen_width};
 use crate::commands::{
-    ParsedOption, eval_row_mask, extract_if_in, is_reserved_stata_name, is_valid_stata_varname,
-    parse_in_range, parse_options, split_options,
+    ParsedOption, eval_row_mask, eval_row_selection, extract_if_in, is_reserved_stata_name,
+    is_valid_stata_varname, parse_in_range, parse_options, split_options,
 };
 use crate::dataset::ts_ops::{parse_ts_varname, ts_column};
 use crate::dataset::{
@@ -3143,8 +3143,7 @@ fn falling_order(
         columns.push(data.variable_index(name).expect("added above"));
     }
     let mut order: Option<Vec<usize>> = None;
-    let mut reorder = |data: &mut StataDataset, next: Vec<usize>| {
-        data.permute_rows_unchecked_with_threads(&next, threads);
+    let mut follow = |next: Vec<usize>| {
         order = Some(match &order {
             Some(before) => next.iter().map(|&row| before[row]).collect(),
             None => next,
@@ -3153,56 +3152,29 @@ fn falling_order(
     let first = keys.iter().position(|(_, falling)| *falling).unwrap_or(0);
     for &column in &columns[first..] {
         if let Some(next) = session.sort_order_of(&data, &[column], 0, n, false) {
-            reorder(&mut data, next);
+            data.permute_rows_unchecked_with_threads(&next, threads);
+            follow(next);
         }
     }
-    let groups = data.group_all_rows_sorted_with_threads(&columns, threads);
-    let mut places: Vec<&[usize]> = groups.iter().collect();
-    let keys = keys.iter().zip(&columns);
-    let keys = keys.map(|((_, falling), &column)| (data.variables()[column].data(), *falling));
-    let keys: Vec<(&ColumnData, bool)> = keys.collect();
-    crate::parallel::sort_by(threads, &mut places, |a, b| {
-        let mut by_key = keys
-            .iter()
-            .map(|&(column, falling)| gsort_cmp(column, a[0], b[0], falling, mfirst));
-        by_key
-            .find(|order| order.is_ne())
-            .unwrap_or(Ordering::Equal)
-    });
-    let mut next = places.concat();
-    if !next.is_sorted() {
+    // The same keys, but all of them rise.
+    let mut rising = StataDataset::with_obs(n);
+    for (place, ((_, falling), &column)) in keys.iter().zip(&columns).enumerate() {
+        let name = format!("key{place}");
+        let key = if *falling {
+            StataVariable::new(name, data.falling_key(column, mfirst, threads))
+        } else {
+            let mut key = data.variables()[column].clone();
+            key.name = name;
+            key
+        };
+        rising.add_unchecked(key)?;
+    }
+    let all: Vec<usize> = (0..keys.len()).collect();
+    if let Some(mut next) = rising.sort_order_for_keys_with_threads(&all, 0, n, threads) {
         session.place_ties(&data, &mut next, &columns);
-        reorder(&mut data, next);
+        follow(next);
     }
     Ok(order)
-}
-
-fn gsort_cmp(col: &ColumnData, a: usize, b: usize, desc: bool, mfirst: bool) -> Ordering {
-    if !desc {
-        return col.cmp_rows(a, b);
-    }
-    match (col.get_num(a), col.get_num(b)) {
-        (Some(x), Some(y)) => match (x, y) {
-            (StataNum::Missing(_), StataNum::Missing(_)) => y.cmp_stata(x),
-            (StataNum::Missing(_), StataNum::Finite(_)) => {
-                if mfirst {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }
-            }
-            (StataNum::Finite(_), StataNum::Missing(_)) => {
-                if mfirst {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                }
-            }
-            (StataNum::Finite(_), StataNum::Finite(_)) => y.cmp_stata(x),
-        },
-        // Strings: reverse byte order (the empty string sorts last).
-        _ => col.cmp_rows(b, a),
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3258,7 +3230,7 @@ fn exec_unab(session: &mut StataSession, rest: &str) -> Result<(), SessionError>
 /// `_pctile exp [if] [in] [weight] [, percentiles(numlist) nquantiles(#) altdef]`:
 /// computes quantiles and stores them in `r(r1)`, `r(r2)`, ... (default: median `p50`).
 fn exec_pctile(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
-    use crate::commands::data_glue::{altdef_cuts, eval_numeric, pctile_cuts, weight_values};
+    use crate::commands::data_glue::{altdef_cuts, eval_numeric_in, pctile_cuts, weight_values};
     use crate::estimation::sample::{WeightKind, extract_weight_clause};
 
     let (main, opts_raw) = split_options(rest);
@@ -3307,7 +3279,7 @@ fn exec_pctile(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
     if expr_trimmed.is_empty() {
         return Err(SessionError::runtime(100, "_pctile takes one expression"));
     }
-    let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
+    let sample = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
     let weights = weight_values(
         session,
         weight_spec.as_ref(),
@@ -3317,24 +3289,13 @@ fn exec_pctile(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
             WeightKind::Probability,
         ],
     )?;
-    let values = eval_numeric(session, expr_trimmed)?;
     let mut pairs: Vec<(f64, f64)> = Vec::new();
-    for (row, val) in values.into_iter().enumerate() {
-        if !mask[row] {
-            continue;
+    eval_numeric_in(session, expr_trimmed, &sample)?.for_each(|row, val| {
+        let weight = weights.as_ref().map_or(Some(1.0), |ws| ws[row]);
+        if let (Some(x), Some(w)) = (val.finite(), weight.filter(|&w| w > 0.0)) {
+            pairs.push((x, w));
         }
-        let StataNum::Finite(x) = val else {
-            continue;
-        };
-        let w = match &weights {
-            Some(ws) => match ws[row] {
-                Some(w) if w > 0.0 => w,
-                _ => continue,
-            },
-            None => 1.0,
-        };
-        pairs.push((x, w));
-    }
+    });
     session.r_returns_mut().clear();
     if pairs.is_empty() {
         return Err(SessionError::runtime(2000, "no observations"));
@@ -4613,6 +4574,18 @@ fn exec_evlist(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
     Ok(())
 }
 
+/// The options of a list, whose arguments keep their blanks. A comma ends no list here.
+fn options_as_typed(text: &str) -> Result<Vec<ParsedOption>, SessionError> {
+    let mut opts = parse_options(text)?;
+    if opts.iter().any(|opt| opt.raw_name.contains(',')) {
+        return Err(SessionError::syntax("a comma is not allowed here"));
+    }
+    for opt in &mut opts {
+        opt.arg = opt.raw_arg.take();
+    }
+    Ok(opts)
+}
+
 /// An option as it was typed.
 fn option_text(opt: &ParsedOption) -> String {
     match &opt.arg {
@@ -4630,7 +4603,10 @@ fn take_wanted_options(opts: &mut Vec<ParsedOption>, wanted: &str) -> Vec<(Strin
         let shortest = if capitals == 0 { name.len() } else { capitals };
         let name = name[..capitals].to_ascii_lowercase() + &name[capitals..];
         let found = opts.iter().position(|opt| {
-            opt.arg.is_some() && opt.raw_name.len() >= shortest && name.starts_with(&opt.raw_name)
+            opt.arg.is_some()
+                && opt.raw_name.len() >= shortest
+                && name.starts_with(&opt.raw_name)
+                && (opt.raw_name != "by" || name == "by")
         });
         let arg = found.and_then(|at| opts.remove(at).arg);
         if let Some(arg) = arg.filter(|arg| !arg.is_empty()) {
@@ -4667,14 +4643,19 @@ fn take_by_option(
     if names.trim().is_empty() {
         return Err(SessionError::syntax("option by() needs a varlist"));
     }
-    if names.contains(['.', '=']) || names.split_whitespace().any(|w| matches!(w, "if" | "in")) {
+    if names.trim_start().starts_with(char::is_numeric) {
+        return Err(SessionError::syntax("by() needs names"));
+    }
+    if names.contains(['.', '=', '#', '('])
+        || names.split_whitespace().any(|w| matches!(w, "if" | "in"))
+    {
         return Err(SessionError::runtime(
             101,
             "only variables are allowed in by()",
         ));
     }
     let names = crate::commands::resolve_varlist_repeats(session.dataset(), names)?;
-    let mut by_opts = parse_options(by_opts)?;
+    let mut by_opts = options_as_typed(by_opts)?;
     let mut stored = vec![("varlist".to_string(), names.join(" "))];
     for (flag, shortest, allowed) in [
         ("missing", 4, "missingallowed"),
@@ -4708,9 +4689,131 @@ fn take_by_option(
     Ok(stored)
 }
 
+/// The options that `_get_gropts` takes once, with their shortest forms, in the order in which it
+/// returns them. All lists here are what black-box Stata 19.5 returns.
+const COMBINE_ONCE: &[(&str, usize)] = &[
+    ("rows", 1),
+    ("cols", 1),
+    ("holes", 3),
+    ("imargins", 2),
+    ("scale", 5),
+    ("iscale", 6),
+    ("scheme", 3),
+    ("name", 4),
+    ("saving", 3),
+    ("colfirst", 4),
+    ("altshrink", 9),
+    ("ycommon", 4),
+    ("xcommon", 4),
+    ("commonscheme", 3),
+    ("nodraw", 6),
+];
+const TWOWAY_ONCE: &[(&str, usize)] = &[
+    ("scale", 5),
+    ("scheme", 3),
+    ("name", 4),
+    ("saving", 3),
+    ("nodraw", 6),
+];
+/// The options that may be repeated. `graph combine` has only the first `COMBINE_REPEATED`.
+const COMBINE_REPEATED: usize = 16;
+const TWOWAY_REPEATED: &[(&str, usize)] = &[
+    ("r1title", 1),
+    ("r2title", 1),
+    ("l1title", 1),
+    ("l2title", 1),
+    ("t1title", 1),
+    ("t2title", 1),
+    ("b1title", 1),
+    ("b2title", 1),
+    ("note", 4),
+    ("caption", 3),
+    ("subtitle", 3),
+    ("title", 1),
+    ("ysize", 4),
+    ("xsize", 4),
+    ("graphregion", 6),
+    ("plotregion", 5),
+    ("aspectratio", 6),
+    ("yline", 2),
+    ("xline", 2),
+    ("tline", 2),
+    ("text", 4),
+    ("ttext", 5),
+    ("yscale", 3),
+    ("xscale", 3),
+    ("tscale", 3),
+    ("ylabel", 4),
+    ("xlabel", 4),
+    ("tlabel", 4),
+    ("ytick", 4),
+    ("xtick", 4),
+    ("ttick", 4),
+    ("ymlabel", 5),
+    ("xmlabel", 5),
+    ("tmlabel", 5),
+    ("ymtick", 5),
+    ("xmtick", 5),
+    ("tmtick", 5),
+    ("ytitle", 3),
+    ("xtitle", 3),
+    ("ttitle", 3),
+];
+
+/// Take the options of `twoway`, or else of `graph combine`, out of `opts` and return them with
+/// their full names. A second `name()` and the like stay in `opts`.
+fn take_figure_options(opts: &mut Vec<ParsedOption>, twoway: bool) -> String {
+    let mut take = |&(name, shortest): &(&str, usize)| {
+        let flag = matches!(
+            name,
+            "colfirst" | "altshrink" | "ycommon" | "xcommon" | "commonscheme" | "nodraw"
+        );
+        let at = opts.iter().position(|opt| {
+            opt.arg.is_none() == flag
+                && opt.raw_name.len() >= shortest
+                && name.starts_with(&opt.raw_name)
+        });
+        let Some(at) = at else {
+            // `noycommon` and the like are taken too, and returned nowhere.
+            let is_negated = |opt: &ParsedOption| {
+                let positive = opt.raw_name.strip_prefix("no").unwrap_or_default();
+                opt.arg.is_none() && positive.len() >= shortest && name.starts_with(positive)
+            };
+            let at = opts.iter().position(is_negated).filter(|_| flag)?;
+            opts.remove(at);
+            return None;
+        };
+        Some(match opts.remove(at).arg {
+            None => format!(" {name}"),
+            Some(arg) if arg.is_empty() => String::new(),
+            Some(arg) => format!(" {name}({arg})"),
+        })
+    };
+    let (once, repeated) = match twoway {
+        true => (TWOWAY_ONCE, TWOWAY_REPEATED),
+        false => (COMBINE_ONCE, &TWOWAY_REPEATED[..COMBINE_REPEATED]),
+    };
+    let first: String = once.iter().filter_map(&mut take).collect();
+    // A round of only empty options is the last one, whatever follows.
+    let mut rounds = String::new();
+    loop {
+        let round: String = repeated.iter().filter_map(&mut take).collect();
+        if round.is_empty() {
+            break;
+        }
+        rounds += &round;
+    }
+    let gap = if first.is_empty() || rounds.is_empty() {
+        ""
+    } else {
+        " "
+    };
+    first + gap + &rounds
+}
+
 /// `_get_gropts , graphopts(string) [getallowed(string) grbyable getbyallowed(string)
-/// missingallowed totalallowed gettwoway]`: partition graph options into `s(graphopts)`,
-/// `s(twowayopts)`, the variables and options of `by()`, and requested `s(<opt>)` macros.
+/// missingallowed totalallowed gettwoway getcombine]`: partition graph options into `s(graphopts)`,
+/// `s(twowayopts)` or `s(combineopts)`, the variables and options of `by()`, and requested `s(<opt>)` macros.
 fn exec_get_gropts(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
     let (main, opts_raw) = split_options(rest);
     if !main.trim().is_empty() {
@@ -4728,7 +4831,6 @@ fn exec_get_gropts(session: &mut StataSession, rest: &str) -> Result<(), Session
             ("getallowed", Some(arg)) => getallowed.replace(arg.clone()).is_none(),
             ("getbyallowed", Some(arg)) => getbyallowed.replace(arg.clone()).is_none(),
             (name, None) => {
-                // `getcombine` is accepted, and `s(combineopts)` not stored.
                 let known = [("gettwoway", 9), ("grbyable", 8), ("getcombine", 10)];
                 let known = known
                     .iter()
@@ -4746,8 +4848,21 @@ fn exec_get_gropts(session: &mut StataSession, rest: &str) -> Result<(), Session
             return Err(refused());
         }
     }
-    let gettwoway = flags.contains(&"gettwoway");
-    let mut parsed = parse_options(&graphopts_raw.unwrap_or_default())?;
+    let twoway = flags.contains(&"gettwoway");
+    let combine = flags.contains(&"getcombine");
+    if twoway && combine {
+        return Err(opt_err(
+            "options gettwoway and getcombine exclude each other",
+        ));
+    }
+    let is_list = |names: &Option<String>| {
+        let names = names.as_deref().unwrap_or_default();
+        !names.contains(['*', ','])
+    };
+    if !is_list(&getallowed) || !is_list(&getbyallowed) {
+        return Err(opt_err("getallowed() and getbyallowed() need names"));
+    }
+    let mut parsed = options_as_typed(&graphopts_raw.unwrap_or_default())?;
     let mut extracted = Vec::new();
     let mut allows_by = false;
     for (name, arg) in take_wanted_options(&mut parsed, &getallowed.unwrap_or_default()) {
@@ -4768,77 +4883,12 @@ fn exec_get_gropts(session: &mut StataSession, rest: &str) -> Result<(), Session
         &flags,
         &getbyallowed.unwrap_or_default(),
     )?);
-    let mut twoway_parts: Vec<String> = Vec::new();
-    let mut rem_parts: Vec<String> = Vec::new();
-    let is_twoway_opt = |n: &str| -> bool {
-        matches!(
-            n,
-            "title"
-                | "subtitle"
-                | "note"
-                | "caption"
-                | "t1title"
-                | "t2title"
-                | "b1title"
-                | "b2title"
-                | "l1title"
-                | "l2title"
-                | "r1title"
-                | "r2title"
-                | "xtitle"
-                | "ytitle"
-                | "xlabel"
-                | "xlabels"
-                | "ylabel"
-                | "ylabels"
-                | "xtick"
-                | "xticks"
-                | "ytick"
-                | "yticks"
-                | "xmtick"
-                | "ymtick"
-                | "xmlabel"
-                | "ymlabel"
-                | "xscale"
-                | "yscale"
-                | "xline"
-                | "yline"
-                | "tlabel"
-                | "tlabels"
-                | "tscale"
-                | "ttick"
-                | "tline"
-                | "legend"
-                | "scheme"
-                | "name"
-                | "saving"
-                | "nodraw"
-                | "draw"
-                | "graphregion"
-                | "plotregion"
-                | "aspect"
-                | "aspectratio"
-                | "xsize"
-                | "ysize"
-                | "fxsize"
-                | "fysize"
-                | "scale"
-                | "play"
-        )
-    };
-    for opt in parsed {
-        let l = opt.name.to_ascii_lowercase();
-        if gettwoway && is_twoway_opt(&l) {
-            twoway_parts.push(option_text(&opt));
-        } else {
-            rem_parts.push(option_text(&opt));
-        }
+    if twoway || combine {
+        let kind = if twoway { "twowayopts" } else { "combineopts" };
+        extracted.push((kind.to_string(), take_figure_options(&mut parsed, twoway)));
     }
-    extracted.push(("graphopts".to_string(), rem_parts.join(" ")));
-    if !twoway_parts.is_empty() {
-        let twoway = format!(" {}", twoway_parts.join(" "));
-        extracted.push(("twowayopts".to_string(), twoway));
-    }
+    let rest: Vec<String> = parsed.iter().map(option_text).collect();
+    extracted.push(("graphopts".to_string(), rest.join(" ")));
     let s = session.s_returns_mut();
     s.clear();
     for (name, value) in extracted.iter().filter(|(_, value)| !value.is_empty()) {
@@ -5355,6 +5405,59 @@ xtheckman xthtaylor xtintreg xtmelogit xtmepoisson xtmlogit xtologit xtoprobit x
 xttobit xtunitroot xtvar ziologit zioprobit zipfile ztnb ztp
 ";
 
+/// The full name of the command that `word` names or shortens, from the two lists above.
+fn listed_command(word: &str) -> Option<&'static str> {
+    let mut full_names = CANONICAL_COMMANDS.iter().map(|&(full, _)| full);
+    full_names
+        .find(|&full| full == word)
+        .or_else(|| {
+            let mut names = COMMANDS_BY_FULL_NAME.split_ascii_whitespace();
+            names.find(|&full| full == word)
+        })
+        .or_else(|| {
+            CANONICAL_COMMANDS
+                .iter()
+                .find(|&&(full, min_len)| word.len() >= min_len && full.starts_with(word))
+                .map(|&(full, _)| full)
+        })
+}
+
+/// What Rustata knows about a command that is not a program of the user.
+pub(crate) struct KnownCommand<'a> {
+    /// The full name, or the word as typed when no list has it.
+    pub name: &'a str,
+    /// Rustata runs it with its own code.
+    pub runs: bool,
+    /// It comes from a package and not with Stata.
+    pub community: bool,
+}
+
+/// Looks `word` up in the lists that the dispatcher and `unabcmd` go by.
+pub(crate) fn known_command<'a>(session: &StataSession, word: &'a str) -> Option<KnownCommand<'a>> {
+    let listed = listed_command(word);
+    let name = listed.unwrap_or(word);
+    let runs = super::full_command(session, word).is_some()
+        || [word, name].iter().any(|&word| {
+            super::ado_loader::runs_natively(word)
+                || word != "." && super::classify_prefix_word(word).is_some()
+                || crate::commands::data_glue::windows::opens_window(word)
+                || crate::commands::help::handles(word)
+        });
+    // `area` and `bar` are listed as plots of `twoway`, not as commands.
+    let known = runs || listed.is_some() || super::is_builtin_command(word);
+    if !known || matches!(name, "area" | "bar") {
+        return None;
+    }
+    Some(KnownCommand {
+        name,
+        // The dispatcher knows these two only to say that they are missing.
+        runs: runs && !matches!(name, "adoupdate" | "gquantiles"),
+        // Four more on the lists above are from packages.
+        community: super::is_native_community_command(name)
+            || matches!(name, "boottest" | "csdid" | "fcollapse" | "hashsort"),
+    })
+}
+
 fn resolve_command_name(session: &StataSession, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
@@ -5368,18 +5471,8 @@ fn resolve_command_name(session: &StataSession, raw: &str) -> Option<String> {
     {
         return Some(trimmed.to_string());
     }
-    let mut full_names = CANONICAL_COMMANDS.iter().map(|&(full, _)| full);
-    if full_names.any(|full| full == trimmed)
-        || COMMANDS_BY_FULL_NAME
-            .split_ascii_whitespace()
-            .any(|full| full == trimmed)
-    {
-        return Some(trimmed.to_string());
-    }
-    for &(full, min_len) in CANONICAL_COMMANDS {
-        if trimmed.len() >= min_len && full.starts_with(trimmed) {
-            return Some(full.to_string());
-        }
+    if let Some(full) = listed_command(trimmed) {
+        return Some(full.to_string());
     }
     if crate::runtime::ado_loader::has_ado_on_path(session, trimmed) {
         return Some(trimmed.to_string());
@@ -8334,6 +8427,18 @@ pub(crate) fn fit_notes(session: &StataSession, others: &[(String, String)]) -> 
     }
     // The notes of the last names count.
     find_notes(session, &[&b.col_stripes[..], &new].concat(), None)
+}
+
+/// The notes of `names` for a table on screen. They are not kept, since a look at results must not
+/// change them.
+pub(crate) fn shown_notes(session: &StataSession, names: &[(String, String)]) -> NameNotes {
+    let estimates = session.e_returns();
+    let settled = |b: &StataMatrix| !b.notes.cols.is_unknown();
+    let is_settled = estimates.get_matrix("b").is_some_and(settled);
+    match is_settled || estimates.fit_notes.get().is_some() {
+        true => fit_notes(session, names),
+        false => find_notes(session, names, None),
+    }
 }
 
 /// The notes of `names`, some of those of the matrix `whole`, which is `source` like `r(table)`.

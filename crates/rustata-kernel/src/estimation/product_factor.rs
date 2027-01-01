@@ -9,32 +9,42 @@
 //! products are collected in double-double. The factorization always works in double-double.
 //!
 //! [`exact_factor`] gives up where rounding could still show, and the caller takes the QR.
+//!
+//! The loops need the fused instructions of the processor. In the browser, which has none, [`fused`]
+//! gives the same bits with other instructions.
 
 use std::borrow::Cow;
 use std::ops::Range;
 
-use faer::Mat;
 use faer::traits::pulp::bytemuck::{cast_slice, cast_slice_mut};
 use faer::traits::pulp::{Arch, Simd, WithSimd};
+use faer::{Mat, MatMut, MatRef};
+use rustata_mata::dense;
+use rustata_mata::fused::{self, ROWS};
 
 use crate::estimation::design_column::DesignColumn;
 use crate::estimation::gram::{
-    add_cross_products, add_scaled, clear_upper_avx_state, invert_upper_triangular_row_major,
+    add_scaled, clear_upper_avx_state, invert_upper_triangular_row_major,
 };
 use crate::parallel::{CHUNK_SIZE, for_each_task};
 use crate::session::{CancelToken, SessionError};
 
 mod blocks;
+mod information;
 
 pub(super) use blocks::MIN_LISTED;
+#[cfg(test)]
+pub(crate) use information::SECOND_RUNS;
+pub(crate) use information::{
+    Decisions, Drift, SparseInverse, all_cells, doubt, has_used_blocks, is_in_doubt,
+    note_variance_rounding, reject_blocks, settle, settled, small_model, variance_rounding,
+};
 
 use blocks::BlockFactor;
 
 /// Every sum of a block goes over eight lanes, whatever the processor has, so that all give the same
 /// bits.
 const LANES: usize = 8;
-/// Rows of a block.
-const ROWS: usize = 16 * LANES;
 /// Columns whose sums stay in the cache together.
 const PANEL: usize = 48;
 /// Blocks that a pair of panels takes at once, if there is more than one panel.
@@ -170,8 +180,7 @@ impl ExactFactor {
         };
         let across = Mat::from_fn(k, k, |i, j| inverse[j * k + i]);
         let mut upper = Mat::zeros(k, k);
-        add_cross_products(&mut upper, across.as_ref());
-        clear_upper_avx_state();
+        add_products_of_rows(upper.as_mut(), across.as_ref());
         Mat::from_fn(k, k, |i, j| upper[(i.min(j), i.max(j))])
     }
 
@@ -200,12 +209,16 @@ impl ExactFactor {
 ///
 /// `None` if the products are not exact enough for the condition of the design, if a regressor is close
 /// to the `limit`, or if the processor has no fused instructions.
+///
+/// `plain` are the plain products of `cols`, less their means if `centered`, for a caller that has them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn exact_factor<'a, C: DesignColumn<'a>>(
     cols: &[C],
     regressors: usize,
     weights: Option<&[f64]>,
     centered: bool,
     limit: Option<f64>,
+    plain: Option<&[f64]>,
     threads: usize,
     cancel: &CancelToken,
 ) -> Result<Option<ExactFactor>, SessionError> {
@@ -214,10 +227,70 @@ pub(crate) fn exact_factor<'a, C: DesignColumn<'a>>(
         return Ok(None);
     }
     let design = Design::new(cols, weights, centered, threads);
+    // Where an instruction takes this long, it pays to know before that `factor` will give up.
+    if stands_in()
+        && !design.double
+        && no_weight_is_negative(weights)
+        && plain.is_some_and(|plain| is_beyond_plain(plain, regressors))
+    {
+        return Ok(None);
+    }
     let Some(sums) = design.products(threads, cancel)? else {
         return Ok(None);
     };
     Ok(design.factor(sums, regressors, limit, MIN_LISTED))
+}
+
+/// Of a negative weight, the plain products and those here make something else.
+pub(super) fn no_weight_is_negative(weights: Option<&[f64]>) -> bool {
+    weights.is_none_or(|weights| weights.iter().all(|&weight| weight >= 0.0))
+}
+
+/// Whether the condition of the regressors is certainly too large for [`PLAIN`] products. `products` are
+/// those of all columns, a square. Their own rounding is far below the factor of two that is asked for.
+pub(super) fn is_beyond_plain(products: &[f64], regressors: usize) -> bool {
+    let p = products.len().isqrt();
+    // A product is off by less than this part of the lengths of its columns.
+    let rounding = 1e-13 * p as f64;
+    // At most so much does the rounding grow in what is left of a column.
+    let mut most_growth = std::f64::consts::E;
+    let mut rows: Vec<Vec<f64>> = Vec::new();
+    let (mut kept, mut squares) = (Vec::new(), Vec::new());
+    for (i, row) in products.chunks_exact(p).take(regressors).enumerate() {
+        let square = row[i];
+        squares.push(square);
+        if square == 0.0 {
+            continue;
+        }
+        let mut row = row[i..].to_vec();
+        for above in &rows {
+            let above = &above[above.len() - row.len()..];
+            add_scaled(&mut row, -above[0], above);
+        }
+        let left = row[0] / square;
+        let error = 10.0 * most_growth * rounding;
+        // Also true for a missing value, and for a column that may be a combination of others.
+        if !(left > error && error < 1e-4) {
+            return false;
+        }
+        if left < 0.5 * PLAIN.least_left {
+            return true;
+        }
+        most_growth /= left.min(1.0);
+        let root = row[0].sqrt();
+        row.iter_mut().for_each(|v| *v /= root);
+        rows.push(row);
+        kept.push(i);
+    }
+    let k = kept.len();
+    let mut factor = vec![0.0; k * k];
+    for (a, row) in rows.iter().enumerate() {
+        for (b, &j) in kept.iter().enumerate().skip(a) {
+            factor[a * k + b] = row[j - kept[a]];
+        }
+    }
+    invert_upper_triangular_row_major(&factor, k)
+        .is_some_and(|inverse| growth(&inverse, &kept, &squares) > 2.0 * PLAIN.max_growth)
 }
 
 /// Whether at least half of the columns are zero on most rows, judged by 256 rows of each.
@@ -232,13 +305,49 @@ pub(crate) fn mostly_zero<'a, C: DesignColumn<'a>>(cols: &[C]) -> bool {
     2 * cols.iter().filter(few).count() >= cols.len()
 }
 
+/// Whether the processor has fused instructions, or [`fused`] stands in for them.
 pub(super) fn has_fused_instructions() -> bool {
     #[cfg(target_arch = "x86_64")]
     return std::arch::is_x86_feature_detected!("fma") && Arch::new().dispatch(HasVectors);
     #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "wasm32")))]
     return Arch::new().dispatch(HasVectors);
     #[cfg(target_arch = "wasm32")]
-    return false;
+    return true;
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether [`fused`] stands in here as well.
+    pub(super) static STANDS_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`fused`] takes the place of the loops here. Where it cannot, for numbers of extreme sizes,
+/// they run with a function instead of the instruction.
+#[inline(always)]
+pub(super) fn stands_in() -> bool {
+    #[cfg(test)]
+    if STANDS_IN.get() {
+        return true;
+    }
+    cfg!(target_arch = "wasm32")
+}
+
+/// `a b - product`
+#[inline(always)]
+fn lost(a: f64, b: f64, product: f64) -> f64 {
+    if stands_in() {
+        return fused::lost(a, b, product);
+    }
+    a.mul_add(b, -product)
+}
+
+/// Adds `rows' rows` to the upper triangle.
+fn add_products_of_rows(upper: MatMut<'_, f64>, rows: MatRef<'_, f64>) {
+    if stands_in() {
+        return fused::add_cross_products(upper, rows);
+    }
+    dense::add_cross_products(upper, rows);
+    clear_upper_avx_state();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -283,7 +392,7 @@ impl Double {
     #[inline(always)]
     pub(super) fn times(self, other: Self) -> Self {
         let p = self.0 * other.0;
-        let e = self.0.mul_add(other.0, -p);
+        let e = lost(self.0, other.0, p);
         Self::of(p, e + (self.0 * other.1 + self.1 * other.0))
     }
 
@@ -328,6 +437,14 @@ impl Sums {
 
     fn at(&self, i: usize, j: usize) -> Double {
         Double::of(self.hi[i * self.p + j], self.lo[i * self.p + j])
+    }
+
+    fn in_parts(&mut self) -> fused::Sums<'_> {
+        fused::Sums {
+            width: self.p,
+            hi: &mut self.hi,
+            lo: &mut self.lo,
+        }
     }
 
     fn merge(&mut self, more: &Self) {
@@ -584,7 +701,7 @@ impl<'d, 'a, C: DesignColumn<'a>> Design<'d, 'a, C> {
                 if self.weights.is_some() {
                     let weight = self.weight(row);
                     weighted = v * weight;
-                    rest = v.mul_add(weight, -weighted);
+                    rest = lost(v, weight, weighted);
                 }
                 entries.push(Entry {
                     row: (row - lo) as u32,
@@ -605,7 +722,7 @@ impl<'d, 'a, C: DesignColumn<'a>> Design<'d, 'a, C> {
                 } else {
                     for ((hi, lo), &x) in hi.iter_mut().zip(&mut *lo).zip(row) {
                         let product = entry.weighted * x;
-                        *lo += entry.weighted.mul_add(x, -product) + entry.rest * x;
+                        *lo += lost(entry.weighted, x, product) + entry.rest * x;
                         add(hi, lo, product);
                     }
                 }
@@ -627,7 +744,7 @@ impl<'d, 'a, C: DesignColumn<'a>> Design<'d, 'a, C> {
             for (a, one) in row.iter().enumerate() {
                 for other in &row[a..] {
                     let product = one.weighted * other.v;
-                    let rest = one.weighted.mul_add(other.v, -product) + one.rest * other.v;
+                    let rest = lost(one.weighted, other.v, product) + one.rest * other.v;
                     let (i, j) = (one.column as usize, other.column as usize);
                     sums.add(self.few[i].0, self.few[j].0, product, rest);
                 }
@@ -693,7 +810,7 @@ impl<'d, 'a, C: DesignColumn<'a>> Design<'d, 'a, C> {
                 .zip(means)
                 .map(|(s, mean)| s + weight * mean * mean);
             let solver = blocks::Solver {
-                sums: &sums,
+                products: &sums,
                 listed: self.few.iter().map(|&(j, _)| j).collect(),
                 full: self.dense.clone(),
                 regressors,
@@ -932,6 +1049,9 @@ impl WithSimd for Weigh<'_> {
 
     #[inline(always)]
     fn with_simd<S: Simd>(self, _: S) {
+        if stands_in() && fused::weigh(self.left, self.weights, self.right, self.rest) {
+            return;
+        }
         let rows = self.weights.len();
         let columns = self
             .right
@@ -980,6 +1100,21 @@ impl WithSimd for AddBlocks<'_> {
 
     #[inline(always)]
     fn with_simd<S: Simd>(self, simd: S) {
+        if stands_in() {
+            let blocks = fused::Blocks {
+                left: self.left,
+                right: self.right,
+                rest: self.rest,
+                double: self.double,
+                depth: self.depth,
+                blocks: self.blocks,
+                columns: self.columns,
+                panel: PANEL,
+            };
+            if blocks.add_to(&mut self.sums.in_parts()) {
+                return;
+            }
+        }
         match (self.double, self.rest.is_empty()) {
             (false, _) => self.add::<S, PLAIN_SUMS>(simd),
             (true, true) => self.add::<S, DOUBLE_SUMS>(simd),
@@ -1149,13 +1284,25 @@ impl WithSimd for Subtract<'_> {
 
     #[inline(always)]
     fn with_simd<S: Simd>(self, simd: S) {
-        let whole = self.hi.len() - self.hi.len() % S::F64_LANES;
+        // The values after the last vector are computed in another way: as many as with four lanes.
+        let lanes = if stands_in() {
+            S::F64_LANES.max(4)
+        } else {
+            S::F64_LANES
+        };
+        let whole = self.hi.len() - self.hi.len() % lanes;
         for &(factor, row_hi, row_lo) in self.rows {
+            let done = stands_in() && {
+                let own = (&mut self.hi[..whole], &mut self.lo[..whole]);
+                let other = (&row_hi[..whole], &row_lo[..whole]);
+                fused::subtract(own, (factor.0, factor.1), other)
+            };
+            let vectors = if done { 0 } else { whole };
             let (f_hi, f_lo) = (simd.splat_f64s(factor.0), simd.splat_f64s(factor.1));
-            let hi: &mut [S::f64s] = cast_slice_mut(&mut self.hi[..whole]);
-            let lo: &mut [S::f64s] = cast_slice_mut(&mut self.lo[..whole]);
-            let a_hi: &[S::f64s] = cast_slice(&row_hi[..whole]);
-            let a_lo: &[S::f64s] = cast_slice(&row_lo[..whole]);
+            let hi: &mut [S::f64s] = cast_slice_mut(&mut self.hi[..vectors]);
+            let lo: &mut [S::f64s] = cast_slice_mut(&mut self.lo[..vectors]);
+            let a_hi: &[S::f64s] = cast_slice(&row_hi[..vectors]);
+            let a_lo: &[S::f64s] = cast_slice(&row_lo[..vectors]);
             for ((hi, lo), (&a_hi, &a_lo)) in hi.iter_mut().zip(lo).zip(a_hi.iter().zip(a_lo)) {
                 let product = simd.mul_f64s(f_hi, a_hi);
                 let mut rest = simd.mul_add_f64s(f_hi, a_hi, simd.neg_f64s(product));
@@ -1361,6 +1508,94 @@ mod tests {
         assert!(
             taken > designs && with_omitted > designs / 3,
             "{taken}, {with_omitted}"
+        );
+    }
+
+    /// The browser must give the numbers of the other programs: with columns in lists or not, with
+    /// weights that are whole numbers or not, and for sizes that [`fused`] does not take.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_stand_in_gives_the_same_bits() {
+        if !has_fused_instructions() {
+            return;
+        }
+        faer::set_global_parallelism(faer::Par::Seq);
+        let cancel = CancelToken::new();
+        let designs = std::env::var("SCREEN_DESIGNS").map_or(60, |n| n.parse().expect("a number"));
+        let (mut factors, mut in_blocks, mut plain) = (0_u64, 0, 0);
+        for seed in 0..designs {
+            let (mut cols, weights, label) = grouped_design(seed);
+            // Without lists, the sums are not in double-double.
+            if seed % 4 == 1 {
+                cols.retain(|column| {
+                    column.iter().filter(|v| **v != 0.0).count() * 2 > column.len()
+                });
+                let squares = cols.concat().iter().map(|v| v * v).collect::<Vec<_>>();
+                cols.extend(squares.chunks_exact(cols[0].len()).map(<[f64]>::to_vec));
+                let last = cols.len() / 2 - 1;
+                cols.rotate_left(last + 1);
+            }
+            let sizes = [1.0, 1e-40, 1e-90, 1e95];
+            for (j, column) in cols.iter_mut().enumerate().filter(|_| seed % 4 == 2) {
+                column.iter_mut().for_each(|v| *v *= sizes[j % sizes.len()]);
+            }
+            // Single rows that `fused` does not take, among others that it does.
+            for column in cols.iter_mut().filter(|_| seed % 4 == 3) {
+                column
+                    .iter_mut()
+                    .skip(300)
+                    .step_by(997)
+                    .for_each(|v| *v *= 1e-140);
+            }
+            let cols: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+            let m = cols.len() - 1;
+            for setting in 0..8 {
+                let label = format!("{label}, setting {setting}");
+                let weights = weights.as_deref().filter(|_| setting & 2 == 0);
+                let design = Design::new(&cols, weights, setting & 1 == 0, 1);
+                type Numbers = (Vec<f64>, Option<(Vec<usize>, Vec<f64>)>);
+                let mut numbers = |stands_in: bool| -> Numbers {
+                    STANDS_IN.set(stands_in);
+                    let sums = design.products(1, &cancel).expect("not cancelled");
+                    let sums = sums.expect("products");
+                    // The loops here also fill some places below the diagonal.
+                    let above = |at: &usize| at / sums.p <= at % sums.p;
+                    let products = (0..sums.p * sums.p).filter(above);
+                    let products: Vec<f64> =
+                        products.flat_map(|at| [sums.hi[at], sums.lo[at]]).collect();
+                    let min_listed = if setting & 4 == 0 { 0 } else { usize::MAX };
+                    let factor = design
+                        .factor(sums, m, Some(1e-8), min_listed)
+                        .map(|factor| {
+                            in_blocks += u64::from(factor.triangle().is_none());
+                            let inverse = factor.inverse_products();
+                            let mut all: Vec<f64> =
+                                inverse.col_iter().flat_map(|c| c.iter()).copied().collect();
+                            all.extend(factor.coefficients(m));
+                            all.extend(factor.left());
+                            all.extend(factor.means());
+                            all.extend(factor.rest(m));
+                            (factor.kept, all)
+                        });
+                    STANDS_IN.set(false);
+                    (products, factor)
+                };
+                let (want, got) = (numbers(false), numbers(true));
+                let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert!(bits(&want.0) == bits(&got.0), "{label}: other products");
+                factors += u64::from(want.1.is_some());
+                plain += u64::from(want.1.is_some() && !design.double);
+                let bits = |(kept, all): (Vec<usize>, Vec<f64>)| (kept, bits(&all));
+                assert!(
+                    want.1.map(bits) == got.1.map(bits),
+                    "{label}: another factor"
+                );
+            }
+        }
+        println!("{factors} factors, {in_blocks} in blocks, {plain} with plain sums");
+        assert!(
+            in_blocks > designs && plain > designs / 4,
+            "{in_blocks}, {plain}"
         );
     }
 

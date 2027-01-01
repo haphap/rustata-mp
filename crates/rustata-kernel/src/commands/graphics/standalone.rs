@@ -19,9 +19,12 @@ use std::fmt::Write as _;
 
 use super::smooth::{self, Kernel, LowessOptions};
 use super::*;
+use crate::commands::SelectedRows;
 use crate::dataset::{ColumnData, PackedCol, PackedDouble, StataVariable};
+use crate::estimation::autocorrelation::{LagSums, Series};
 use crate::session::StataMissing;
 use crate::session::inner_sorts::Run;
+use std::cell::LazyCell;
 
 /// Default `n()` / grid cap of `lpoly` and `kdensity`: `min(_N, 50)`.
 const GRID_CAP: usize = 50;
@@ -45,24 +48,38 @@ pub(super) type WeightedLpolySample = (Vec<(usize, f64, f64, f64)>, f64);
 /// or missing weights from the estimation sample, checks `rows >= 2` (even when one row has
 /// `fw > 1`), scales `[aweight]` to sum to `rows.len()`, and leaves `[fweight]` unscaled so
 /// `N_eff = sum(fw)`.
-pub(super) fn build_lpoly_weighted_sample(
+fn build_lpoly_weighted_sample(
     session: &StataSession,
     y: &str,
     x: &str,
     mask: &[bool],
     weight: Option<&(String, String)>,
 ) -> Result<WeightedLpolySample, SessionError> {
-    let (wkind, wcol): (LpolyWeight, Option<Vec<Option<f64>>>) = match weight {
-        None => (LpolyWeight::Unweighted, None),
-        Some((kind, exp)) => match kind.as_str() {
-            "aw" | "aweight" => (
-                LpolyWeight::Aweight,
-                Some(eval_weight_column(session, exp)?),
-            ),
-            "fw" | "fweight" | "w" | "weight" => (
-                LpolyWeight::Fweight,
-                Some(eval_weight_column(session, exp)?),
-            ),
+    let rows = SelectedRows::Flags(mask, 0);
+    let weights = LpolyWeights::new(session, weight)?;
+    weights.check(rows.clone())?;
+    let (x, y) = (numeric_column(session, x)?, numeric_column(session, y)?);
+    Ok(weights.sample(&x, &y, rows))
+}
+
+/// The weights of `lpoly`, one for each row of the data.
+pub(super) struct LpolyWeights {
+    kind: LpolyWeight,
+    values: Option<Vec<Option<f64>>>,
+}
+
+impl LpolyWeights {
+    pub(super) fn new(
+        session: &StataSession,
+        weight: Option<&(String, String)>,
+    ) -> Result<Self, SessionError> {
+        let Some((kind, exp)) = weight else {
+            let (kind, values) = (LpolyWeight::Unweighted, None);
+            return Ok(Self { kind, values });
+        };
+        let kind = match kind.as_str() {
+            "aw" | "aweight" => LpolyWeight::Aweight,
+            "fw" | "fweight" | "w" | "weight" => LpolyWeight::Fweight,
             "pw" | "pweight" => {
                 return Err(SessionError::runtime(101, "pweights not allowed"));
             }
@@ -72,60 +89,68 @@ pub(super) fn build_lpoly_weighted_sample(
             _ => {
                 return Err(SessionError::runtime(101, "weights not allowed"));
             }
-        },
-    };
-    if let Some(ref wc) = wcol {
-        for (r, &on) in mask.iter().enumerate() {
-            if !on {
+        };
+        let values = Some(eval_weight_column(session, exp)?);
+        Ok(Self { kind, values })
+    }
+
+    /// The weights of `rows` have to be allowed.
+    pub(super) fn check(&self, rows: impl Iterator<Item = usize>) -> Result<(), SessionError> {
+        let Some(values) = &self.values else {
+            return Ok(());
+        };
+        for w in rows.filter_map(|r| values.get(r).copied().flatten()) {
+            if w < 0.0 {
+                return Err(SessionError::runtime(402, "negative weights encountered"));
+            }
+            if self.kind == LpolyWeight::Fweight && w.fract() != 0.0 {
+                return Err(SessionError::runtime(
+                    401,
+                    "may not use noninteger frequency weights",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The sample in `rows`, which are in the order of the data.
+    pub(super) fn sample(
+        &self,
+        x: &[Option<f64>],
+        y: &[Option<f64>],
+        rows: impl Iterator<Item = usize>,
+    ) -> WeightedLpolySample {
+        let mut raw: Vec<(usize, f64, f64, f64)> = Vec::new();
+        let mut sum_w = 0.0f64;
+        for r in rows {
+            let (Some(xv), Some(yv)) = (x[r], y[r]) else {
                 continue;
-            }
-            if let Some(w) = wc.get(r).copied().flatten() {
-                if w < 0.0 {
-                    return Err(SessionError::runtime(402, "negative weights encountered"));
-                }
-                if wkind == LpolyWeight::Fweight && w.fract() != 0.0 {
-                    return Err(SessionError::runtime(
-                        401,
-                        "may not use noninteger frequency weights",
-                    ));
-                }
-            }
+            };
+            let w = match &self.values {
+                None => 1.0,
+                Some(values) => match values.get(r).copied().flatten() {
+                    Some(v) if v > 0.0 => v,
+                    _ => continue,
+                },
+            };
+            sum_w += w;
+            raw.push((r, xv, yv, w));
         }
-    }
-    let (xc, yc) = (numeric_column(session, x)?, numeric_column(session, y)?);
-    let mut raw: Vec<(usize, f64, f64, f64)> = Vec::new();
-    let mut sum_w = 0.0f64;
-    for (r, &on) in mask.iter().enumerate() {
-        if !on {
-            continue;
-        }
-        let (Some(xv), Some(yv)) = (xc[r], yc[r]) else {
-            continue;
+        let n_eff = match self.kind {
+            LpolyWeight::Unweighted => raw.len() as f64,
+            LpolyWeight::Fweight => sum_w,
+            LpolyWeight::Aweight => {
+                if !raw.is_empty() && sum_w > 0.0 {
+                    let scale = raw.len() as f64 / sum_w;
+                    for row in &mut raw {
+                        row.3 *= scale;
+                    }
+                }
+                raw.len() as f64
+            }
         };
-        let w = match &wcol {
-            None => 1.0,
-            Some(wc) => match wc.get(r).copied().flatten() {
-                Some(v) if v > 0.0 => v,
-                _ => continue,
-            },
-        };
-        sum_w += w;
-        raw.push((r, xv, yv, w));
+        (raw, n_eff)
     }
-    let n_eff = match wkind {
-        LpolyWeight::Unweighted => raw.len() as f64,
-        LpolyWeight::Fweight => sum_w,
-        LpolyWeight::Aweight => {
-            if !raw.is_empty() && sum_w > 0.0 {
-                let scale = raw.len() as f64 / sum_w;
-                for row in &mut raw {
-                    row.3 *= scale;
-                }
-            }
-            raw.len() as f64
-        }
-    };
-    Ok((raw, n_eff))
 }
 
 /// `varlist [if] [in]` of an unweighted smoother (`lowess`): rejects any weights with `r(101)`.
@@ -357,7 +382,7 @@ pub fn exec_lowess(session: &mut StataSession, rest: &str) -> Result<(), Session
     }
     sample.sort_by(|a, b| a.1.total_cmp(&b.1));
     let sorted: Vec<(f64, f64)> = sample.iter().map(|&(_, x, y)| (x, y)).collect();
-    let smoothed = smooth::lowess(&sorted, opts);
+    let smoothed = smooth::lowess(&sorted, opts, session.processors());
     if !nograph {
         (gopts.axis_vars).extend([(0, Some(x.clone())), (1, Some(y.clone()))]);
         gopts.draw_added(session, 2)?;
@@ -531,8 +556,9 @@ pub fn exec_lpoly(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         session.skip_sort((1 + usize::from(ci)) * ((points - 1) / 2));
     }
     let pts: Vec<(f64, f64, f64)> = sample.iter().map(|&(_, x, y, w)| (x, y, w)).collect();
-    let h_opt: Option<f64> =
-        bwidth.or_else(|| smooth::lpoly_rot_bandwidth_weighted(&pts, degree, kernel));
+    let rule_of_thumb =
+        LazyCell::new(|| smooth::lpoly_rot_bandwidth_weighted(&pts, degree, kernel));
+    let h_opt: Option<f64> = bwidth.or_else(|| *rule_of_thumb);
     let h = h_opt.unwrap_or(f64::NAN);
     let n_obs = session.dataset().n_obs();
     // Evaluation points: `(row to store at, x0)`.
@@ -554,25 +580,15 @@ pub fn exec_lpoly(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     };
     let want_se = se_name.is_some() || ci;
     let pw_opt: Option<f64> = if want_se {
-        pwidth.or_else(|| smooth::default_pilot_width_weighted(&pts, degree, kernel))
+        pwidth.or_else(|| rule_of_thumb.map(smooth::default_pilot_width))
     } else {
         None
     };
-    let pw = pw_opt.unwrap_or(f64::NAN);
-    let estimates: Vec<Option<f64>> = grid
-        .iter()
-        .map(|&(_, x0)| smooth::lpoly_at_weighted(&pts, x0, h, degree, kernel))
-        .collect();
-    let ses: Vec<Option<f64>> = if want_se {
-        grid.iter()
-            .zip(&estimates)
-            .map(|(&(_, x0), est)| {
-                est.and_then(|_| smooth::lpoly_se_at_weighted(&pts, x0, h, pw, degree, kernel))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let pilot = want_se.then(|| pw_opt.unwrap_or(f64::NAN));
+    let xs: Vec<f64> = grid.iter().map(|&(_, x0)| x0).collect();
+    let threads = session.processors();
+    let fits = smooth::lpoly_at_all(&pts, &xs, (h, pilot), degree, kernel, threads);
+    let (estimates, ses): (Vec<Option<f64>>, Vec<Option<f64>>) = fits.into_iter().unzip();
     let ngrid = estimates.iter().filter(|e| e.is_some()).count();
     if !nograph {
         // Black-box Stata 19.5: without the points as the first plot, the numbers are computed.
@@ -828,6 +844,7 @@ pub fn exec_kdensity_graph(session: &mut StataSession, rest: &str) -> Result<(),
     let mut nograph = false;
     let mut normal = false;
     let mut gopts = GraphOptions::default();
+    let [mut own, mut of_normal] = [(); 2].map(|()| colors::ColorOptions::default());
     for opt in graph_options(opts_raw)? {
         let n = opt.name.as_str();
         // There are no markers.
@@ -870,7 +887,11 @@ pub fn exec_kdensity_graph(session: &mut StataSession, rest: &str) -> Result<(),
             kernel = Kernel::Rectangle;
         } else if opt_is(n, "triangle", 3) && opt.arg.is_none() {
             kernel = Kernel::Triangle;
-        } else if opt_is(n, "normopts", 5) || opt_is(n, "lineopts", 5) || opt_is(n, "stopts", 4) {
+        } else if opt_is(n, "normopts", 5) {
+            for opt in graph_options(opt.arg.as_deref().unwrap_or(""))? {
+                of_normal.take(&opt);
+            }
+        } else if opt_is(n, "lineopts", 5) || opt_is(n, "stopts", 4) || own.take(&opt) {
         } else {
             take_graph_option(&mut gopts, &opt)?;
         }
@@ -979,17 +1000,18 @@ pub fn exec_kdensity_graph(session: &mut StataSession, rest: &str) -> Result<(),
         }
     };
     let xs: Vec<f64> = grid.iter().map(|&(_, x)| x).collect();
+    let threads = session.processors();
     let density: Vec<f64> = match wkind {
         KdensityWeight::Unweighted => {
             let vals: Vec<f64> = sample.iter().map(|p| p.0).collect();
-            smooth::kdensity_eval_grid(&vals, &xs, h, kernel)
+            smooth::kdensity_eval_grid(&vals, &xs, h, kernel, threads)
         }
         KdensityWeight::Aweight | KdensityWeight::Fweight => {
-            smooth::kdensity_eval_grid_weighted(&sample, sum_w, &xs, h, kernel)
+            smooth::kdensity_eval_grid_weighted(&sample, sum_w, &xs, h, kernel, threads)
         }
         // Black-box Stata 19.5: `iweight` sums `w_i K((x0 - x_i)/h) / h` without dividing by `sum_w`.
         KdensityWeight::Iweight => {
-            smooth::kdensity_eval_grid_weighted(&sample, 1.0, &xs, h, kernel)
+            smooth::kdensity_eval_grid_weighted(&sample, 1.0, &xs, h, kernel, threads)
         }
     };
     let total: f64 = density.iter().sum();
@@ -1044,6 +1066,7 @@ pub fn exec_kdensity_graph(session: &mut StataSession, rest: &str) -> Result<(),
         "Kernel density estimate".to_string(),
         0,
     ));
+    own.paint(0, &mut spec.layers[0], "", false, 1.0);
     if normal {
         let (mean, sd) = smooth::mean_sd_weighted(&sample, is_fweight);
         let curve: Vec<(f64, f64)> = points
@@ -1057,8 +1080,9 @@ pub fn exec_kdensity_graph(session: &mut StataSession, rest: &str) -> Result<(),
             })
             .filter(|p| p.1.is_finite())
             .collect();
-        spec.layers
-            .push(line_layer(curve, "Normal density".to_string(), 1));
+        let mut curve = line_layer(curve, "Normal density".to_string(), 1);
+        of_normal.paint(0, &mut curve, "", false, 1.0);
+        spec.layers.push(curve);
     }
     spec.metadata.insert(
         "kdensity".into(),
@@ -1098,50 +1122,18 @@ fn extract_ts_steps(
 
     let declared = DeclaredSeries::read(session.dataset())?;
     declared.check_one_panel(mask)?;
-    // Times that are no whole number of periods apart are series of their own.
-    let place = |(row, t)| (t % declared.period, t, row);
-    let mut keys: Vec<_> = declared.sample(mask).map(place).collect();
-    keys.sort_unstable();
-    if keys.windows(2).any(|w| w[0].1 == w[1].1) {
+    let steps = declared.short_steps(mask);
+    if steps.windows(2).any(|w| w[0].0 == w[1].0) {
         return Err(SessionError::runtime(451, "repeated time values in sample"));
     }
-    // A lag is shorter than the sample, so a longer gap, as between panels, needs no more.
-    let gap = keys.len() as i64 + 1;
-    let (mut step, mut before) = (0, None);
-    let short = keys.into_iter().map(|(phase, key, row)| {
-        step += before.map_or(0, |(other, b)| {
-            let by = i64::try_from((key - b) / declared.period).unwrap_or(gap);
-            if other == phase { by.min(gap) } else { gap }
-        });
-        before = Some((phase, key));
-        (step, row)
-    });
-    Ok(short.collect())
+    Ok(steps)
 }
 
-/// Solve `X'X beta = X'y` for regression-based `pac`; returns `None` if singular or exact fit
+/// The last coefficient of the regression behind `pac`; `None` if singular or exact fit
 /// (`rss <= 1e-14 * tss`, matching StataNow/SE 19.5 missing `pac` on zero-residual series).
-fn pac_ols_last_coef(x: &[f64], y: &[f64], n: usize, p: usize) -> Option<f64> {
-    let mut xtx = vec![0.0_f64; p * p];
-    let mut xty = vec![0.0_f64; p];
-    let mut y_sum = 0.0_f64;
-    for i in 0..n {
-        let row = &x[i * p..(i + 1) * p];
-        let yi = y[i];
-        y_sum += yi;
-        for a in 0..p {
-            let xa = row[a];
-            xty[a] += xa * yi;
-            for b in a..p {
-                xtx[a * p + b] += xa * row[b];
-            }
-        }
-    }
-    for a in 0..p {
-        for b in 0..a {
-            xtx[a * p + b] = xtx[b * p + a];
-        }
-    }
+fn pac_ols_last_coef(sums: &LagSums) -> Option<f64> {
+    let (xtx, xty) = sums.normal_equations();
+    let p = xty.len();
     let inv = crate::estimation::ml_common::invert(&xtx, p)?;
     let mut beta = vec![0.0_f64; p];
     for a in 0..p {
@@ -1151,20 +1143,7 @@ fn pac_ols_last_coef(x: &[f64], y: &[f64], n: usize, p: usize) -> Option<f64> {
         }
         beta[a] = s;
     }
-    let y_mean = y_sum / (n as f64);
-    let mut tss = 0.0_f64;
-    let mut rss = 0.0_f64;
-    for i in 0..n {
-        let row = &x[i * p..(i + 1) * p];
-        let mut yhat = 0.0;
-        for a in 0..p {
-            yhat += row[a] * beta[a];
-        }
-        let e = y[i] - yhat;
-        rss += e * e;
-        let d = y[i] - y_mean;
-        tss += d * d;
-    }
+    let (rss, tss) = sums.residual_and_total(&beta);
     if tss <= 0.0 || rss <= 1e-14 * tss {
         return None;
     }
@@ -1264,12 +1243,12 @@ fn exec_correlogram_graph(
         .dataset()
         .variable(&var)
         .ok_or_else(|| SessionError::runtime(111, format!("variable {var} not found")))?;
-    let mut series: BTreeMap<i64, f64> = BTreeMap::new();
-    for (t, row) in t_pairs {
-        if let Some(StataNum::Finite(v)) = col.data().get_num(row) {
-            series.insert(t, v);
-        }
-    }
+    let series = Series::new(t_pairs.into_iter().filter_map(|(t, row)| {
+        let StataNum::Finite(v) = col.data().get_num(row)? else {
+            return None;
+        };
+        Some((t, v))
+    }));
     let n = series.len();
     if n == 0 {
         return Err(SessionError::runtime(2000, "no observations"));
@@ -1288,26 +1267,7 @@ fn exec_correlogram_graph(
     }
     let n_lags = lags_opt.unwrap_or(max_default);
     let nf = n as f64;
-    let ybar = series.values().sum::<f64>() / nf;
-    let denom: f64 = series.values().map(|&y| (y - ybar).powi(2)).sum();
-
-    let mut acs = Vec::with_capacity(n_lags);
-    for k in 1..=n_lags {
-        let mut cov = 0.0;
-        let mut pairs_cnt = 0usize;
-        for (&t, &yt) in &series {
-            if let Some(&yl) = series.get(&(t - k as i64)) {
-                cov += (yt - ybar) * (yl - ybar);
-                pairs_cnt += 1;
-            }
-        }
-        let ac = if denom > 0.0 && pairs_cnt > 0 {
-            cov / denom
-        } else {
-            f64::NAN
-        };
-        acs.push(ac);
-    }
+    let acs = series.autocorrelations(n_lags);
 
     let vals: Vec<f64> = if !is_pac {
         acs.clone()
@@ -1351,36 +1311,7 @@ fn exec_correlogram_graph(
         pacs
     } else {
         // Default Stata `pac`: OLS regression of y_t on L1.y .. Lk.y and _cons.
-        let mut pacs = Vec::with_capacity(n_lags);
-        for k in 1..=n_lags {
-            let p_cols = k + 1;
-            let mut y_reg = Vec::new();
-            let mut x_reg = Vec::new();
-            for (&t, &yt) in &series {
-                let mut ok = true;
-                let mut row = Vec::with_capacity(p_cols);
-                for lag in 1..=k {
-                    if let Some(&yl) = series.get(&(t - lag as i64)) {
-                        row.push(yl);
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    row.push(1.0);
-                    y_reg.push(yt);
-                    x_reg.extend_from_slice(&row);
-                }
-            }
-            let pac = if y_reg.len() > p_cols {
-                pac_ols_last_coef(&x_reg, &y_reg, y_reg.len(), p_cols).unwrap_or(f64::NAN)
-            } else {
-                f64::NAN
-            };
-            pacs.push(pac);
-        }
-        pacs
+        series.partial_autocorrelations(n_lags, pac_ols_last_coef)
     };
 
     if let Some(ref gname) = gen_name {

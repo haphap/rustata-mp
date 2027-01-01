@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -95,15 +97,28 @@ impl GoldenSnapshot {
 #[derive(Debug, Clone)]
 pub struct GoldenStore {
     root: PathBuf,
+    /// The list of cases that still wait for a golden. Without a list, no case does.
+    pending_manifest: Option<PathBuf>,
 }
 
 impl GoldenStore {
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            pending_manifest: None,
+        }
     }
 
-    /// Resolve the default workspace golden directory (`<workspace>/tests/differential/golden`).
+    /// Use the list of pending goldens in `path` (see [`GoldenStore::pending_case_ids`]).
+    #[must_use]
+    pub fn with_pending_manifest(mut self, path: impl Into<PathBuf>) -> Self {
+        self.pending_manifest = Some(path.into());
+        self
+    }
+
+    /// Resolve the default workspace golden directory (`<workspace>/tests/differential/golden`)
+    /// and its list of pending goldens (`<workspace>/tests/differential/pending_goldens.txt`).
     #[must_use]
     pub fn workspace_default() -> Self {
         let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -111,12 +126,9 @@ impl GoldenStore {
             .parent()
             .and_then(Path::parent)
             .unwrap_or(&crate_dir);
-        Self::new(
-            workspace_root
-                .join("tests")
-                .join("differential")
-                .join("golden"),
-        )
+        let differential = workspace_root.join("tests").join("differential");
+        Self::new(differential.join("golden"))
+            .with_pending_manifest(differential.join("pending_goldens.txt"))
     }
 
     #[must_use]
@@ -127,6 +139,56 @@ impl GoldenStore {
     pub fn path_for(&self, case_id: &str) -> Result<PathBuf, DifferentialError> {
         validate_case_id(case_id).map_err(DifferentialError::InvalidCase)?;
         Ok(self.root.join(format!("{case_id}.json")))
+    }
+
+    /// The cases whose golden is still to be recorded: one `case_id` per line of the manifest,
+    /// besides blank lines and `#` comments. A manifest that cannot be read, an invalid `case_id`
+    /// and a `case_id` listed twice are errors.
+    pub fn pending_case_ids(&self) -> Result<BTreeSet<String>, DifferentialError> {
+        let mut pending = BTreeSet::new();
+        let Some(manifest) = &self.pending_manifest else {
+            return Ok(pending);
+        };
+        let invalid = |reason: String| DifferentialError::InvalidPendingManifest {
+            manifest: manifest.clone(),
+            reason,
+        };
+        let text = fs::read_to_string(manifest).map_err(|err| invalid(err.to_string()))?;
+        for (index, line) in text.lines().enumerate() {
+            let case_id = line.trim();
+            if case_id.is_empty() || case_id.starts_with('#') {
+                continue;
+            }
+            let line = index + 1;
+            validate_case_id(case_id).map_err(|err| invalid(format!("line {line}: {err}")))?;
+            if !pending.insert(case_id.to_string()) {
+                return Err(invalid(format!(
+                    "line {line}: case_id {case_id:?} is listed twice"
+                )));
+            }
+        }
+        Ok(pending)
+    }
+
+    /// Whether `case_id` is listed as pending and has no golden yet. A listed case that already
+    /// has a golden of either kind (`<case_id>.json`, `<case_id>.run.json`) is an error, so that
+    /// an old entry never stands in for a comparison with Stata.
+    pub fn is_pending(&self, case_id: &str) -> Result<bool, DifferentialError> {
+        if !self.pending_case_ids()?.contains(case_id) {
+            return Ok(false);
+        }
+        for golden in [
+            self.path_for(case_id)?,
+            crate::run_golden_path(self, case_id)?,
+        ] {
+            if golden.try_exists()? {
+                return Err(DifferentialError::StalePendingGolden {
+                    case_id: case_id.to_string(),
+                    golden,
+                });
+            }
+        }
+        Ok(true)
     }
 
     /// Write a legacy golden after structured content inspection
@@ -177,6 +239,7 @@ impl GoldenStore {
 
     pub fn load(&self, case_id: &str) -> Result<GoldenSnapshot, DifferentialError> {
         let path = self.path_for(case_id)?;
+        self.is_pending(case_id)?;
         if !path.exists() {
             return Err(DifferentialError::MissingGolden {
                 case_id: case_id.to_string(),
@@ -203,4 +266,13 @@ impl GoldenStore {
         }
         Ok(snapshot)
     }
+}
+
+/// Say that `case_id` ran in Rustata only. This writes to standard error itself, because the test
+/// runner hides what a passing test prints with `eprintln!`.
+pub(crate) fn report_pending(case_id: &str, rc: i32) {
+    let line = format!(
+        "PENDING golden: {case_id} (Rustata ended with r({rc}); nothing was compared with Stata)\n"
+    );
+    let _ = io::stderr().write_all(line.as_bytes());
 }

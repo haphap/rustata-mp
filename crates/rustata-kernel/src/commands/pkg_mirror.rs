@@ -1860,7 +1860,7 @@ pub struct PkgFile {
     pub distribution_date: Option<String>,
     /// `f` / `F` member paths (relative to the `.pkg` directory).
     pub files: Vec<String>,
-    /// `a` ancillary member paths.
+    /// `a` ancillary member paths, and those of `f` lines that [`is_installed_kind`] leaves out.
     pub ancillary: Vec<String>,
     /// `g` / `G` / `h` platform-specific (compiled plugin) lines.
     pub platform: Vec<String>,
@@ -1955,6 +1955,9 @@ pub fn parse_pkg_file(text: &str) -> PkgFile {
                 }
                 pkg.descriptions.push(clean);
             }
+            'f' if !rest.is_empty() && !is_installed_kind(rest) => {
+                pkg.ancillary.push(rest.to_string());
+            }
             'f' | 'F' if !rest.is_empty() => pkg.files.push(rest.to_string()),
             'a' if !rest.is_empty() => pkg.ancillary.push(rest.to_string()),
             'g' | 'G' | 'h' => pkg.platform.push(sanitize_pkg_text(line)),
@@ -1962,6 +1965,17 @@ pub fn parse_pkg_file(text: &str) -> PkgFile {
         }
     }
     pkg
+}
+
+/// Whether a file of an `f` line is installed. All others, such as data, are only copied on
+/// request. The upper and lower case of the extension counts.
+fn is_installed_kind(path: &str) -> bool {
+    const INSTALLED: [&str; 22] = [
+        "ado", "class", "dlg", "hlp", "idlg", "ihlp", "jar", "key", "maint", "mata", "mlib", "mnu",
+        "mo", "plugin", "png", "py", "scheme", "stbcal", "sthlp", "stjson", "style", "xml",
+    ];
+    let extension = path.trim_matches('"').rsplit_once('.');
+    extension.is_some_and(|(_, extension)| INSTALLED.contains(&extension))
 }
 
 /// Validate a single SSC sibling-letter relative path (`../<letter>/<file>`), returning the
@@ -1977,10 +1991,6 @@ fn parse_ssc_sibling_letter_path(path: &str) -> Option<(String, String)> {
         return None;
     }
     if !is_valid_member_file(file) {
-        return None;
-    }
-    let expected_letter = letter_dir(file);
-    if !dir.eq_ignore_ascii_case(&expected_letter) {
         return None;
     }
     Some((format!("{dir}/{file}"), file.to_string()))
@@ -2016,7 +2026,7 @@ impl PkgFile {
                             fail(
                                 RC_SYNTAX,
                                 format!(
-                                    "{name}.pkg: member {cleaned:?} leaves the package directory (only canonical ../<letter>/<file> SSC sibling paths are allowed)"
+                                    "{name}.pkg: member {cleaned:?} leaves the package directory (only ../<letter>/<file> SSC sibling paths are allowed)"
                                 ),
                             )
                         })?
@@ -7744,17 +7754,21 @@ mod tests {
                 RC_NET_HOST_NOT_FOUND
             );
 
-            // SSC sibling-letter paths: valid canonical ../<L>/<file> accepted in SSC mode only.
+            // SSC sibling-letter paths: ../<L>/<file> accepted in SSC mode only.
             let pkg = parse_pkg_file(
-                "d 'PSDEMO': test\nf psdemo.ado\nf ../d/density2.ado\nf ../_/_helper.ado\ne\nf ignored_after_e.ado\n",
+                "d 'PSDEMO': test\nf psdemo.ado\nf ../d/density2.ado\nf ../_/_helper.ado\nf ../p/psdemo.stjson\nF ../f/other.dta\nf ../f/more.dta\ne\nf ignored_after_e.ado\n",
             );
-            assert_eq!(pkg.files.len(), 3);
+            assert_eq!(pkg.files.len(), 5);
+            // Data are only installed on request, except on an `F` line.
+            assert_eq!(pkg.ancillary, ["../f/more.dta"]);
             let ssc_pkg = pkg
                 .to_package_with_mode("psdemo", "http://127.0.0.1/p/", Some("p"))
                 .expect("ssc sibling valid");
             assert_eq!(ssc_pkg.members[0].path.as_deref(), Some("p/psdemo.ado"));
             assert_eq!(ssc_pkg.members[1].path.as_deref(), Some("d/density2.ado"));
             assert_eq!(ssc_pkg.members[2].path.as_deref(), Some("_/_helper.ado"));
+            // The archive has files under other letters than their own.
+            assert_eq!(ssc_pkg.members[4].path.as_deref(), Some("f/other.dta"));
             // Same `.pkg` refused in non-SSC `net install` mode!
             assert_eq!(
                 pkg.to_package("psdemo", "https://example.org/p/")
@@ -7762,9 +7776,8 @@ mod tests {
                     .rc(),
                 RC_SYNTAX
             );
-            // Mismatched letter or real traversal refused even in SSC mode.
+            // Real traversal refused even in SSC mode.
             for bad in [
-                "f ../a/density2.ado\n",
                 "f ../escape.ado\n",
                 "f ../../etc/passwd\n",
                 "f ../d/sub/density2.ado\n",
@@ -8065,7 +8078,7 @@ mod tests {
             );
             routes.insert(
                 "/b/binext.pkg".to_string(),
-                MockResponse::ok("d 'BINEXT'\nf binext.dta\ne\n"),
+                MockResponse::ok("d 'BINEXT'\nF binext.dta\ne\n"),
             );
             routes.insert(
                 "/b/binext.dta".to_string(),
@@ -8073,7 +8086,7 @@ mod tests {
             );
             routes.insert(
                 "/b/binraw.pkg".to_string(),
-                MockResponse::ok("d 'BINRAW'\nf binextraw\ne\n"),
+                MockResponse::ok("d 'BINRAW'\nF binextraw\ne\n"),
             );
             routes.insert(
                 "/b/binextraw".to_string(),

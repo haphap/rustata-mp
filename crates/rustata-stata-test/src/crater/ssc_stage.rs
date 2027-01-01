@@ -2236,7 +2236,8 @@ pub fn stage_normalized_remote_pkg(
         }
         std::fs::write(tmp.path().join(basename), &bytes)
             .map_err(|e| (603, format!("failed writing {basename}: {e}")))?;
-        pkg_lines.push(format!("f {basename}"));
+        // `F` also installs files that an `f` line leaves out, such as data.
+        pkg_lines.push(format!("F {basename}"));
         downloaded_members += 1;
     }
     if downloaded_members == 0 {
@@ -2522,7 +2523,9 @@ pub fn stage_ssc_packages(
                 //    sibling paths such as `metan` (`r(198)`), or SSC packages whose `.pkg` exists
                 //    but references a missing example/doc member (`r(601)` on `member ...`).
                 let is_missing_ssc_member = rc == 601 && err.to_string().contains("member ");
-                if matches!(rc, 610 | 198) || is_missing_ssc_member {
+                // From a mirror, a compiled library beside its source gets no pinned fallback.
+                let is_mirrored_library = rc == 199 && cfg.base_url_override.is_some();
+                if matches!(rc, 610 | 198) || is_missing_ssc_member || is_mirrored_library {
                     let allow_mata =
                         cfg.allow_mata_source_fallback && !is_native_companion_package(&pkg);
                     match try_stage_ssc_normalized(

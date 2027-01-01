@@ -584,6 +584,21 @@ fn parse_path(d: &str) -> Vec<(Vec<Pt>, bool)> {
                 y = if cmd == 'v' { y + b } else { b };
                 current.push((x, y));
             }
+            'A' => {
+                let mut arc = [0.0; 7];
+                for value in &mut arc {
+                    *value = next(&mut i).unwrap_or(0.0);
+                }
+                let [r, _, _, large, sweep, to_x, to_y] = arc;
+                current.extend(arc_points(
+                    (x, y),
+                    (to_x, to_y),
+                    r,
+                    large > 0.0,
+                    sweep > 0.0,
+                ));
+                (x, y) = (to_x, to_y);
+            }
             _ => {
                 i += 1;
             }
@@ -593,6 +608,33 @@ fn parse_path(d: &str) -> Vec<(Vec<Pt>, bool)> {
         out.push((current, false));
     }
     out
+}
+
+/// The points of an arc of a circle after `from`: the `large` or the small one, clockwise if `sweep`.
+fn arc_points(from: Pt, to: Pt, r: f64, large: bool, sweep: bool) -> Vec<Pt> {
+    let half = ((from.0 - to.0) / 2.0, (from.1 - to.1) / 2.0);
+    let square = half.0.powi(2) + half.1.powi(2);
+    if square == 0.0 {
+        return Vec::new();
+    }
+    let side = if large == sweep { -1.0 } else { 1.0 };
+    let k = side * ((r * r - square) / square).max(0.0).sqrt();
+    let middle = (
+        k * half.1 + f64::midpoint(from.0, to.0),
+        -k * half.0 + f64::midpoint(from.1, to.1),
+    );
+    let angle = |p: Pt| (p.1 - middle.1).atan2(p.0 - middle.0);
+    let start = angle(from);
+    let mut turn = (angle(to) - start).rem_euclid(std::f64::consts::TAU);
+    if !sweep {
+        turn -= std::f64::consts::TAU;
+    }
+    let n = (turn.abs().to_degrees() / 2.0).ceil().max(1.0);
+    let at = |i: usize| {
+        let (sin, cos) = (start + turn * i as f64 / n).sin_cos();
+        (middle.0 + r * cos, middle.1 + r * sin)
+    };
+    (1..n as usize).map(at).chain([to]).collect()
 }
 
 /// Parse the SVG subset into a [`Doc`].
@@ -2983,6 +3025,27 @@ mod tests {
         // A polyline stays open.
         assert_eq!(pixel(70, 25), [255, 255, 255]);
         assert!(parse_svg("<svg><ellipse rx=\"1\"/></svg>").is_err());
+    }
+
+    /// Slices of a pie, on each side and of each size, are as large as they should be.
+    #[test]
+    fn arcs_are_drawn() {
+        for (path, share) in [
+            ("M100 100 L100 0 A100 100 0 0 1 200 100 Z", 0.25),
+            ("M100 100 L100 0 A100 100 0 1 1 0 100 Z", 0.75),
+            ("M100 100 L100 0 A100 100 0 0 0 0 100 Z", 0.25),
+            ("M100 100 L100 0 A100 100 0 1 0 200 100 Z", 0.75),
+            ("M100 100 L100 0 A100 100 0 0 1 100 200 Z", 0.5),
+        ] {
+            let slices = parse_path(path);
+            let [(points, true)] = &slices[..] else {
+                panic!("{path}: {} parts", slices.len());
+            };
+            let circle = std::f64::consts::PI * 1e4;
+            assert!((signed_area(points).abs() / circle - share).abs() < 1e-3);
+            let inside = |v: f64| (-1e-9..=200.0 + 1e-9).contains(&v);
+            assert!(points.iter().all(|p| inside(p.0) && inside(p.1)));
+        }
     }
 
     #[test]

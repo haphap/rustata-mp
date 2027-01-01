@@ -1,8 +1,13 @@
 //! Pure-Rust time-series commands: `corrgram`, `varsoc`, `var` (vector autoregression), `prais`,
 //! `wntestq`, `dfgls`, `tsreport` and `_ts`, black-box verified against StataNow/SE 19.5.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::{Range, RangeInclusive};
+
+use rustata_mata::pair_sums::{PairSums, WeightOrder};
+use rustata_mata::projections::residuals;
 
 use crate::commands::data::exec_sort;
 use crate::commands::data_glue::{norm_cdf, norm_inv};
@@ -13,8 +18,10 @@ use crate::commands::{
 };
 use crate::dataset::ts_ops::{canonical_term, materialize_ts_columns, ts_delta, with_ts_columns};
 use crate::dataset::{ColumnData, PackedDouble, StataDataset, StataNum, StataVariable};
+use crate::estimation::autocorrelation::Series;
 use crate::estimation::exec_regress;
 use crate::estimation::factor::{FactorAtom, FittedComponent, FittedDesignSpec, InteractionTerm};
+use crate::estimation::lagged::{Periods, pair_sums, solve_each, values_at};
 use crate::estimation::margins::is_valid_numeric_stata_fmt;
 use crate::estimation::ml_common::{
     ModelDataSpec, abbrev, build_model_data, chi2_tail, cluster_groups, embed,
@@ -22,6 +29,8 @@ use crate::estimation::ml_common::{
     resolve_vce_cluster_var, screen_collinear, sym_eigen, sym_invsym_pivoted,
     validate_syntax_if_in_weight, wald_invsym,
 };
+use crate::estimation::multivariate_tables::{LagOrders, number};
+use crate::estimation::nested_fits::{NestedFit, basis_of, nested_fits, sweep};
 use crate::estimation::result::{
     DisplayOptions, EstimationResult, PredictionLink, is_level_option, parse_level_option,
     two_sided_tail,
@@ -35,8 +44,6 @@ use crate::session::column_summary::compensated_sum;
 use crate::session::{
     MatrixCell, SessionError, StataMatrix, StataMissing, StataScalar, StataSession,
 };
-
-type VarSeriesMap = BTreeMap<SeriesKey, (usize, Vec<f64>, Vec<f64>)>;
 
 /// The panel and the time of a row in one number, for lags: `l` periods before `key` is
 /// `key - declared.periods(l)`. Times that are no whole number of periods apart never meet.
@@ -199,6 +206,28 @@ impl DeclaredSeries {
         rows.filter_map(|(row, (key, on))| key.filter(|_| *on).map(|key| (row, key)))
     }
 
+    /// The rows of `mask` that have a time, each after the short number of its period, ascending.
+    /// Times that are no whole number of periods apart are series of their own. A lag is shorter
+    /// than the sample, so a longer gap, as between panels, needs no more.
+    pub(crate) fn short_steps(&self, mask: &[bool]) -> Vec<(i64, usize)> {
+        let place = |(row, t)| (t % self.period, t, row);
+        let mut keys: Vec<_> = self.sample(mask).map(place).collect();
+        if !keys.is_sorted() {
+            keys.sort_unstable();
+        }
+        let gap = keys.len() as i64 + 1;
+        let (mut step, mut before) = (0, None);
+        let short = keys.into_iter().map(|(phase, key, row)| {
+            step += before.map_or(0, |(other, b)| {
+                let by = i64::try_from((key - b) / self.period).unwrap_or(gap);
+                if other == phase { by.min(gap) } else { gap }
+            });
+            before = Some((phase, key));
+            (step, row)
+        });
+        short.collect()
+    }
+
     /// All rows of the panels of `mask`, with their keys: where its lags can be.
     pub(crate) fn around<'a>(
         &'a self,
@@ -248,27 +277,21 @@ pub(crate) fn rows_with_numbers(data: &StataDataset, mask: &[bool], name: &str) 
         .collect()
 }
 
-/// Solve `X'X b = X'y` via symmetric inversion (`X` is `n x p` row-major).
-fn ols_solve(x: &[f64], y: &[f64], n: usize, p: usize) -> Option<(Vec<f64>, Vec<f64>)> {
-    let mut xtx = vec![0.0_f64; p * p];
-    let mut xty = vec![0.0_f64; p];
-    for i in 0..n {
-        let row = &x[i * p..(i + 1) * p];
-        let yi = y[i];
-        for a in 0..p {
-            let xa = row[a];
-            xty[a] += xa * yi;
-            for b in a..p {
-                xtx[a * p + b] += xa * row[b];
-            }
-        }
-    }
-    for a in 0..p {
-        for b in 0..a {
-            xtx[a * p + b] = xtx[b * p + a];
-        }
-    }
-    let inv = invert_sym(&xtx, p)?;
+/// The sums of products of all pairs of `columns` with `n` rows, divided by `n`, as a matrix.
+fn mean_products(columns: &[Cow<'_, [f64]>], n: usize) -> Vec<f64> {
+    let k = columns.len();
+    let sums = pair_sums(columns, n, -0.0);
+    let cell = |at: usize| {
+        let (a, b) = (at / k, at % k);
+        sums.get(a.max(b), a.min(b)) / n as f64
+    };
+    (0..k * k).map(cell).collect()
+}
+
+/// The coefficients and the inverse of `X'X`.
+fn solve_normal_equations(xtx: &[f64], xty: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+    let p = xty.len();
+    let inv = invert_sym(xtx, p)?;
     let mut beta = vec![0.0_f64; p];
     for a in 0..p {
         let mut s = 0.0;
@@ -365,12 +388,13 @@ pub fn exec_corrgram(session: &mut StataSession, rest: &str) -> Result<(), Sessi
         .dataset()
         .variable(vname)
         .ok_or_else(|| SessionError::runtime(111, format!("variable {vname} not found")))?;
-    let numbers = |mask: &[bool]| -> BTreeMap<SeriesKey, f64> {
-        let number = |(row, t)| match col.data().get_num(row) {
-            Some(StataNum::Finite(v)) => Some((t, v)),
+    let numbers = |mask: &[bool]| {
+        let number = |(step, row)| match col.data().get_num(row) {
+            Some(StataNum::Finite(v)) => Some((step, v)),
             _ => None,
         };
-        declared.sample(mask).filter_map(number).collect()
+        let steps = declared.short_steps(mask).into_iter();
+        Series::new(steps.filter_map(number))
     };
     let series = numbers(&mask);
     let n = series.len();
@@ -391,36 +415,12 @@ pub fn exec_corrgram(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     let n_lags = lags_opt.unwrap_or(max_default);
 
     let nf = n as f64;
-    let autocorrelations = |series: &BTreeMap<SeriesKey, f64>| -> Vec<f64> {
-        let ybar = series.values().sum::<f64>() / series.len() as f64;
-        let denom: f64 = series.values().map(|&y| (y - ybar).powi(2)).sum();
-        let at_lag = |k: usize| {
-            let mut cov = 0.0;
-            let mut pairs_cnt = 0usize;
-            for (&t, &yt) in series {
-                if let Some(&yl) = series.get(&(t - declared.periods(k))) {
-                    cov += (yt - ybar) * (yl - ybar);
-                    pairs_cnt += 1;
-                }
-            }
-            if denom > 0.0 && pairs_cnt > 0 {
-                cov / denom
-            } else {
-                f64::NAN
-            }
-        };
-        (1..=n_lags).map(at_lag).collect()
-    };
-
-    let acs = autocorrelations(&series);
-    let mut pacs = Vec::with_capacity(n_lags);
+    let acs = series.autocorrelations(n_lags);
     let mut qs = Vec::with_capacity(n_lags);
     let mut ps = Vec::with_capacity(n_lags);
     let mut q_acc = 0.0_f64;
-
-    for k in 1..=n_lags {
-        let ac = acs[k - 1];
-        if ac.is_finite() && (n > k) {
+    for (k, &ac) in (1..).zip(&acs) {
+        if ac.is_finite() {
             q_acc += (ac * ac) / ((n - k) as f64);
             let qv = nf * (nf + 2.0) * q_acc;
             qs.push(qv);
@@ -429,42 +429,18 @@ pub fn exec_corrgram(session: &mut StataSession, rest: &str) -> Result<(), Sessi
             qs.push(f64::NAN);
             ps.push(f64::NAN);
         }
-
-        if !use_yw {
-            // PAC(k): OLS of y_t on L1.y ... Lk.y and _cons.
-            let mut y_reg = Vec::new();
-            let mut x_reg = Vec::new();
-            let p_cols = k + 1;
-            for (&t, &yt) in &series {
-                let mut lags_ok = true;
-                let mut row = Vec::with_capacity(p_cols);
-                for lag in 1..=k {
-                    if let Some(&yl) = series.get(&(t - declared.periods(lag))) {
-                        row.push(yl);
-                    } else {
-                        lags_ok = false;
-                        break;
-                    }
-                }
-                if lags_ok {
-                    row.push(1.0);
-                    y_reg.push(yt);
-                    x_reg.extend_from_slice(&row);
-                }
-            }
-            let pac = if y_reg.len() > p_cols {
-                ols_solve(&x_reg, &y_reg, y_reg.len(), p_cols)
-                    .map(|(b, _)| b[k - 1])
-                    .unwrap_or(f64::NAN)
-            } else {
-                f64::NAN
-            };
-            pacs.push(pac);
-        }
     }
-    if use_yw {
+    let mut pacs = Vec::with_capacity(n_lags);
+    if !use_yw {
+        // PAC(k): OLS of y_t on L1.y ... Lk.y and _cons.
+        pacs = series.partial_autocorrelations(n_lags, |sums| {
+            let (xx, xy) = sums.normal_equations();
+            let (b, _) = solve_normal_equations(&xx, &xy)?;
+            Some(b[sums.lags - 1])
+        });
+    } else {
         // Yule-Walker PACF via Levinson-Durbin recursion on the autocorrelations of all rows.
-        let acs = autocorrelations(&numbers(&every_row));
+        let acs = numbers(&every_row).autocorrelations(n_lags);
         let mut prev_phi: Vec<f64> = Vec::new();
         for k in 1..=n_lags {
             let r_k = acs[k - 1];
@@ -554,11 +530,104 @@ pub fn exec_corrgram(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     Ok(())
 }
 
-struct VarFitResult {
-    t_eff: usize,
+/// The series of `var`, `varsoc` and `vecrank` in the order of panel and time.
+struct VarSeries {
+    declared: DeclaredSeries,
+    /// The rows in which every endogenous variable is known, also those outside the sample.
+    periods: Periods,
+    /// The endogenous variables in these rows.
+    endog: Vec<Vec<f64>>,
+    /// The observations of the sample: their places in `periods`, and their rows in the dataset.
+    places: Vec<usize>,
+    rows: Vec<usize>,
+    /// The exogenous variables in the sample.
+    exog: Vec<Vec<f64>>,
+}
+
+impl VarSeries {
+    /// The observations with all of the `lags`, by their number in the sample.
+    fn with_lags(&self, lags: impl Iterator<Item = usize> + Clone) -> Vec<usize> {
+        (self.periods).with_lags(&self.places, lags, self.declared.period)
+    }
+
+    fn key(&self, observation: usize) -> SeriesKey {
+        self.periods.at(self.places[observation])
+    }
+}
+
+/// The unfiltered endogenous series (used for pre-sample lags regardless of `if`/`in` or missing
+/// `exog`) and the estimation sample.
+fn var_series(
+    session: &StataSession,
+    endog: &[String],
+    exog: &[String],
+    mask: &[bool],
+    untimed: bool,
+) -> Result<VarSeries, SessionError> {
+    let ds = session.dataset();
+    let declared = DeclaredSeries::read(ds)?;
+    if declared.text {
+        return Err(SessionError::type_mismatch("the panel variable is a text"));
+    }
+    // Black-box Stata 19.5: in a panel, the times of all rows of the data have to be a period or
+    // more apart.
+    if declared.near {
+        return Err(repeated_times());
+    }
+    let columns = |names: &[String]| -> Result<Vec<Vec<f64>>, SessionError> {
+        names.iter().map(|name| numbers(session, name)).collect()
+    };
+    let (endog, exog) = (columns(endog)?, columns(exog)?);
+    let has = |of: &[Vec<f64>], row: usize| of.iter().all(|values| !values[row].is_nan());
+    // `vecrank` leaves rows without a time out, `var` and `varsoc` do not. A neighbour is only one
+    // if it has the numbers that are lagged.
+    if untimed {
+        let lagged = (0..mask.len()).filter(|&row| has(&endog, row));
+        let picked = (lagged.clone()).filter(|&row| mask[row] && has(&exog, row));
+        declared.check_missing_times(ds, picked, lagged)?;
+    }
+    let known = declared.around(mask).filter(|&(row, _)| has(&endog, row));
+    let (periods, known) = Periods::new(known.map(|(row, key)| (key, row)).collect());
+    let sample = known.iter().copied().enumerate();
+    let (places, rows): (Vec<usize>, Vec<usize>) = sample
+        .filter(|&(_, row)| mask[row] && has(&exog, row))
+        .unzip();
+    if rows.is_empty() {
+        return Err(SessionError::runtime(2000, "no observations"));
+    }
+    let at = |rows: &[usize], values: &Vec<f64>| rows.iter().map(|&row| values[row]).collect();
+    Ok(VarSeries {
+        declared,
+        periods,
+        endog: endog.iter().map(|values| at(&known, values)).collect(),
+        exog: exog.iter().map(|values| at(&rows, values)).collect(),
+        places,
+        rows,
+    })
+}
+
+/// Unrestricted vector autoregressions on the same observations, with some of the `lags`.
+struct VarModels<'a> {
+    series: &'a VarSeries,
+    /// The observations with all lags that are required.
+    sample: Vec<usize>,
+    /// Their times since the first one of the data, ascending.
+    times: Vec<SeriesKey>,
+    lags: Vec<usize>,
+    include_cons: bool,
+    /// Regressors that every model has.
+    n_always: usize,
+    /// For each variable its lags, the exogenous variables, the constant, and the variables.
+    columns: Vec<Cow<'a, [f64]>>,
+    sums: PairSums,
+}
+
+struct VarFit {
     p_per_eq: usize,
     b_per_eq: Vec<Vec<f64>>,
     xtx_inv: Vec<f64>,
+    /// The sum of squared residuals of each equation.
+    rss: Vec<f64>,
     sigma_ml: Vec<f64>,
     sigma_out: Vec<f64>,
     det_sigma: f64,
@@ -568,132 +637,164 @@ struct VarFitResult {
     aic: f64,
     hqic: f64,
     sbic: f64,
-    eq_ll: Vec<f64>,
-    eq_rmse: Vec<f64>,
-    eq_r2: Vec<f64>,
-    eq_chi2: Vec<f64>,
-    sample_rows: Vec<usize>,
-    tmin: f64,
-    tmax: f64,
-    n_gaps: usize,
 }
 
-/// Fit an unrestricted VAR with explicit `lags` (empty = constant/exog-only lag 0) on the sample
-/// rows in `sample_map` where every lag in `required_lags` is available in the unfiltered full
-/// endogenous series `endog_all`.
-#[allow(clippy::too_many_arguments)]
-fn fit_var_model(
-    endog_all: &BTreeMap<SeriesKey, Vec<f64>>,
-    sample_map: &VarSeriesMap,
-    k: usize,
-    lags: &[usize],
-    required_lags: &[usize],
-    n_exog: usize,
-    include_cons: bool,
-    dfk: bool,
-    lutstats: bool,
-    declared: &DeclaredSeries,
-) -> Result<VarFitResult, SessionError> {
-    let mut valid_times: Vec<SeriesKey> = Vec::new();
-    for &t in sample_map.keys() {
-        let ok = required_lags
-            .iter()
-            .all(|&l| endog_all.contains_key(&(t - declared.periods(l))));
-        if ok {
-            valid_times.push(t);
+impl<'a> VarModels<'a> {
+    /// The models with at least the first `fewest` of `lags`, on the observations with all of them.
+    ///
+    /// The regressors of a model are some of those of the largest one, so its sums of products are,
+    /// too: they are added up once.
+    fn new(series: &'a VarSeries, mut lags: Vec<usize>, fewest: usize, include_cons: bool) -> Self {
+        let k = series.endog.len();
+        let sample = series.with_lags(lags.iter().copied());
+        let n = sample.len();
+        let n_always = series.exog.len() + usize::from(include_cons);
+        // Models with as many regressors as observations are refused.
+        let most = n.saturating_sub(n_always + 1) / k;
+        lags.truncate(if most < fewest { 0 } else { most });
+        let places: Vec<usize> = sample.iter().map(|&i| series.places[i]).collect();
+        let period = series.declared.period;
+        let earlier = |&lag: &usize| series.periods.lagged(&places, lag, period);
+        let by_lag: Vec<Vec<usize>> = lags.iter().map(earlier).collect();
+        let mut columns: Vec<Cow<'a, [f64]>> = Vec::new();
+        for values in &series.endog {
+            columns.extend(by_lag.iter().map(|places| values_at(values, places)));
         }
-    }
-    let t_eff = valid_times.len();
-    let p_per_eq = k * lags.len() + n_exog + usize::from(include_cons);
-    if t_eff <= p_per_eq || t_eff < 2 {
-        return Err(SessionError::runtime(2001, "insufficient observations"));
-    }
-    // Black-box Stata 19.5: `e(N_gaps)` counts the number of contiguous gap intervals in the
-    // estimation sample, not the total number of missing time slots.
-    // Rows of several panels are one sample as long as the times that are left are a period or more
-    // apart: the times count, whichever panel they are of.
-    let mut since: Vec<SeriesKey> = valid_times
-        .iter()
-        .map(|&t| DeclaredSeries::since(t))
-        .collect();
-    since.sort_unstable();
-    if since.windows(2).any(|w| w[1] - w[0] < declared.period) {
-        return Err(repeated_times());
-    }
-    let n_gaps = since
-        .windows(2)
-        .filter(|w| w[1] - w[0] > declared.period)
-        .count();
-    let (tmin, tmax) = declared.range(&valid_times);
-
-    // Build shared design matrix X (`t_eff x p_per_eq`): for each endog j, L(lags[0]).y_j ...
-    // then exog vars, then `_cons`.
-    let mut x_mat = Vec::with_capacity(t_eff * p_per_eq);
-    let mut y_cols: Vec<Vec<f64>> = vec![Vec::with_capacity(t_eff); k];
-    let mut sample_rows = Vec::with_capacity(t_eff);
-    for &t in &valid_times {
-        let (orig_row, ref yv, ref ev) = sample_map[&t];
-        sample_rows.push(orig_row);
-        for eq in 0..k {
-            y_cols[eq].push(yv[eq]);
-        }
-        for eq in 0..k {
-            for &lag in lags {
-                let lagged = &endog_all[&(t - declared.periods(lag))];
-                x_mat.push(lagged[eq]);
-            }
-        }
-        x_mat.extend_from_slice(ev);
+        columns.extend(series.exog.iter().map(|x| values_at(x, &sample)));
         if include_cons {
-            x_mat.push(1.0);
+            columns.push(Cow::Owned(vec![1.0; n]));
+        }
+        columns.extend(series.endog.iter().map(|y| values_at(y, &places)));
+        let sums = pair_sums(&columns, n, 0.0);
+        let time = |&i: &usize| DeclaredSeries::since(series.key(i));
+        let mut times: Vec<SeriesKey> = sample.iter().map(time).collect();
+        times.sort_unstable();
+        Self {
+            series,
+            sample,
+            times,
+            lags,
+            include_cons,
+            n_always,
+            columns,
+            sums,
         }
     }
 
-    let mut b_per_eq = Vec::with_capacity(k);
-    let mut resid_cols: Vec<Vec<f64>> = Vec::with_capacity(k);
-    let mut eq_rmse = Vec::with_capacity(k);
-    let mut eq_r2 = Vec::with_capacity(k);
-    let mut eq_ll = Vec::with_capacity(k);
-    let mut eq_chi2 = Vec::with_capacity(k);
-    let mut xtx_inv_shared = Vec::new();
-    let tf = t_eff as f64;
-    let df_resid = (t_eff - p_per_eq) as f64;
-    let denom_df = if dfk { df_resid } else { tf };
+    fn n_obs(&self) -> usize {
+        self.sample.len()
+    }
 
-    for (eq, y) in y_cols.iter().enumerate() {
-        let (beta, inv) = ols_solve(&x_mat, y, t_eff, p_per_eq)
-            .ok_or_else(|| SessionError::runtime(498, "var: singular regressor matrix"))?;
-        if eq == 0 {
-            xtx_inv_shared = inv.clone();
+    /// The equation of each variable, as columns.
+    fn outcomes(&self) -> Range<usize> {
+        self.columns.len() - self.series.endog.len()..self.columns.len()
+    }
+
+    /// Fit the model with the first `lags` lags, none of them for a constant and `exog()` only.
+    fn fit(&self, lags: usize, dfk: bool, lutstats: bool) -> Result<VarFit, SessionError> {
+        let (k, t_eff) = (self.series.endog.len(), self.n_obs());
+        let p_per_eq = k.saturating_mul(lags).saturating_add(self.n_always);
+        if t_eff <= p_per_eq || t_eff < 2 {
+            return Err(SessionError::runtime(2001, "insufficient observations"));
         }
-        let ymean = y.iter().sum::<f64>() / tf;
-        let tss: f64 = if include_cons {
+        // Rows of several panels are one sample as long as the times that are left are a period or
+        // more apart: the times count, whichever panel they are of.
+        let period = self.series.declared.period;
+        if self.times.windows(2).any(|w| w[1] - w[0] < period) {
+            return Err(repeated_times());
+        }
+        let outcomes: Vec<usize> = self.outcomes().collect();
+        let own_lags = |eq: usize| (0..lags).map(move |lag| eq * self.lags.len() + lag);
+        let always = outcomes[0] - self.n_always..outcomes[0];
+        let used: Vec<usize> = (0..k).flat_map(own_lags).chain(always).collect();
+        let (b_per_eq, xtx_inv) = solve_each(&self.sums, &used, &outcomes)
+            .ok_or_else(|| SessionError::runtime(498, "var: singular regressor matrix"))?;
+        let regressors: Vec<&[f64]> = used.iter().map(|&j| &*self.columns[j]).collect();
+        let (resid_cols, rss): (Vec<Cow<'_, [f64]>>, Vec<f64>) = outcomes
+            .iter()
+            .zip(&b_per_eq)
+            .map(|(&y, b)| {
+                let (residuals, rss) = residuals(&regressors, b, &self.columns[y]);
+                (Cow::Owned(residuals), rss)
+            })
+            .unzip();
+
+        let tf = t_eff as f64;
+        let sigma_ml = mean_products(&resid_cols, t_eff);
+        let df_resid = (t_eff - p_per_eq) as f64;
+        let df_scale = if dfk { tf / df_resid } else { 1.0 };
+        let sigma_out: Vec<f64> = sigma_ml.iter().map(|&v| v * df_scale).collect();
+        let det_sigma_ml = matrix_det(&sigma_ml, k)
+            .filter(|&d| d > 0.0)
+            .ok_or_else(|| SessionError::runtime(498, "var: singular residual covariance"))?;
+        let det_sigma = if dfk {
+            matrix_det(&sigma_out, k)
+                .filter(|&d| d > 0.0)
+                .unwrap_or(det_sigma_ml)
+        } else {
+            det_sigma_ml
+        };
+        let kf = k as f64;
+        let ll = -0.5 * tf * (kf * (1.0 + (2.0 * std::f64::consts::PI).ln()) + det_sigma_ml.ln());
+        let fpe = if tf > (p_per_eq as f64) {
+            det_sigma_ml * ((tf + p_per_eq as f64) / (tf - p_per_eq as f64)).powi(k as i32)
+        } else {
+            f64::NAN
+        };
+        let (aic, hqic, sbic) = if lutstats {
+            let lag_parms = (lags * k * k) as f64;
+            let ln_det = det_sigma_ml.ln();
+            (
+                ln_det + 2.0 * lag_parms / tf,
+                ln_det + 2.0 * tf.ln().ln() * lag_parms / tf,
+                ln_det + tf.ln() * lag_parms / tf,
+            )
+        } else {
+            let total_parms = (k * p_per_eq) as f64;
+            (
+                -2.0 * ll / tf + 2.0 * total_parms / tf,
+                -2.0 * ll / tf + 2.0 * tf.ln().ln() * total_parms / tf,
+                -2.0 * ll / tf + tf.ln() * total_parms / tf,
+            )
+        };
+        Ok(VarFit {
+            p_per_eq,
+            b_per_eq,
+            xtx_inv,
+            rss,
+            sigma_ml,
+            sigma_out,
+            det_sigma,
+            det_sigma_ml,
+            ll,
+            fpe,
+            aic,
+            hqic,
+            sbic,
+        })
+    }
+
+    /// The statistics of equation `eq` in `fit`.
+    fn equation(&self, fit: &VarFit, eq: usize, dfk: bool) -> VarEquation {
+        let y = &self.columns[self.outcomes().start + eq];
+        let (tf, p_per_eq) = (self.n_obs() as f64, fit.p_per_eq);
+        let df_resid = (self.n_obs() - p_per_eq) as f64;
+        let (rss, beta) = (fit.rss[eq], &fit.b_per_eq[eq]);
+        let tss: f64 = if self.include_cons {
+            let ymean = y.iter().sum::<f64>() / tf;
             y.iter().map(|&v| (v - ymean).powi(2)).sum()
         } else {
             y.iter().map(|&v| v * v).sum()
         };
-        let mut resid = Vec::with_capacity(t_eff);
-        let mut rss = 0.0;
-        for i in 0..t_eff {
-            let row = &x_mat[i * p_per_eq..(i + 1) * p_per_eq];
-            let yh: f64 = row.iter().zip(&beta).map(|(a, b)| a * b).sum();
-            let r = y[i] - yh;
-            resid.push(r);
-            rss += r * r;
-        }
         let s2_ml = rss / tf;
-        let s2_eq = rss / denom_df;
-        // Black-box Stata 19.5 (`var`): equation RMSE is always small-sample `sqrt(RSS / (T - k))`.
-        eq_rmse.push((rss / df_resid).sqrt());
-        eq_r2.push(if tss > 0.0 { 1.0 - rss / tss } else { 0.0 });
-        eq_ll.push(-0.5 * tf * ((2.0 * std::f64::consts::PI).ln() + s2_ml.max(1e-300).ln() + 1.0));
-        // Wald chi2 for all non-constant parameters in equation `eq`.
-        let m_slopes = p_per_eq - usize::from(include_cons);
+        let s2_eq = rss / if dfk { df_resid } else { tf };
+        // Wald chi2 for all non-constant parameters.
+        let m_slopes = p_per_eq - usize::from(self.include_cons);
         let chi2 = if m_slopes > 0 && s2_eq > 0.0 {
             let mut v_sub = vec![0.0; m_slopes * m_slopes];
             for a in 0..m_slopes {
                 for b in 0..m_slopes {
-                    v_sub[a * m_slopes + b] = s2_eq * inv[a * p_per_eq + b];
+                    v_sub[a * m_slopes + b] = s2_eq * fit.xtx_inv[a * p_per_eq + b];
                 }
             }
             if let Some(vinv) = invert_sym(&v_sub, m_slopes) {
@@ -710,154 +811,34 @@ fn fit_var_model(
         } else {
             0.0
         };
-        eq_chi2.push(chi2);
-        b_per_eq.push(beta);
-        resid_cols.push(resid);
-    }
-
-    let mut sigma_ml = vec![0.0_f64; k * k];
-    for a in 0..k {
-        for b in a..k {
-            let s: f64 = (0..t_eff)
-                .map(|i| resid_cols[a][i] * resid_cols[b][i])
-                .sum::<f64>()
-                / tf;
-            sigma_ml[a * k + b] = s;
-            sigma_ml[b * k + a] = s;
+        VarEquation {
+            // Black-box Stata 19.5 (`var`): equation RMSE is always small-sample `sqrt(RSS / (T - k))`.
+            rmse: (rss / df_resid).sqrt(),
+            r2: if tss > 0.0 { 1.0 - rss / tss } else { 0.0 },
+            ll: -0.5 * tf * ((2.0 * std::f64::consts::PI).ln() + s2_ml.max(1e-300).ln() + 1.0),
+            chi2,
         }
     }
-    let df_scale = if dfk { tf / df_resid } else { 1.0 };
-    let sigma_out: Vec<f64> = sigma_ml.iter().map(|&v| v * df_scale).collect();
-    let det_sigma_ml = matrix_det(&sigma_ml, k)
-        .filter(|&d| d > 0.0)
-        .ok_or_else(|| SessionError::runtime(498, "var: singular residual covariance"))?;
-    let det_sigma = if dfk {
-        matrix_det(&sigma_out, k)
-            .filter(|&d| d > 0.0)
-            .unwrap_or(det_sigma_ml)
-    } else {
-        det_sigma_ml
-    };
-    let kf = k as f64;
-    let ll = -0.5 * tf * (kf * (1.0 + (2.0 * std::f64::consts::PI).ln()) + det_sigma_ml.ln());
-    let fpe = if tf > (p_per_eq as f64) {
-        det_sigma_ml * ((tf + p_per_eq as f64) / (tf - p_per_eq as f64)).powi(k as i32)
-    } else {
-        f64::NAN
-    };
-    let (aic, hqic, sbic) = if lutstats {
-        let lag_parms = (lags.len() * k * k) as f64;
-        let ln_det = det_sigma_ml.ln();
-        (
-            ln_det + 2.0 * lag_parms / tf,
-            ln_det + 2.0 * tf.ln().ln() * lag_parms / tf,
-            ln_det + tf.ln() * lag_parms / tf,
-        )
-    } else {
-        let total_parms = (k * p_per_eq) as f64;
-        (
-            -2.0 * ll / tf + 2.0 * total_parms / tf,
-            -2.0 * ll / tf + 2.0 * tf.ln().ln() * total_parms / tf,
-            -2.0 * ll / tf + tf.ln() * total_parms / tf,
-        )
-    };
 
-    Ok(VarFitResult {
-        t_eff,
-        p_per_eq,
-        b_per_eq,
-        xtx_inv: xtx_inv_shared,
-        sigma_ml,
-        sigma_out,
-        det_sigma,
-        det_sigma_ml,
-        ll,
-        fpe,
-        aic,
-        hqic,
-        sbic,
-        eq_ll,
-        eq_rmse,
-        eq_r2,
-        eq_chi2,
-        sample_rows,
-        tmin,
-        tmax,
-        n_gaps,
-    })
+    /// The first and the last time.
+    fn time_range(&self) -> (f64, f64) {
+        self.series.declared.range(&self.times)
+    }
+
+    /// Black-box Stata 19.5: `e(N_gaps)` counts the number of contiguous gap intervals in the
+    /// estimation sample, not the total number of missing time slots.
+    fn n_gaps(&self) -> usize {
+        let period = self.series.declared.period;
+        let pairs = self.times.windows(2);
+        pairs.filter(|w| w[1] - w[0] > period).count()
+    }
 }
 
-type VarSeriesSplit = (DeclaredSeries, BTreeMap<SeriesKey, Vec<f64>>, VarSeriesMap);
-
-/// Build both the unfiltered endogenous time series (used for pre-sample lags regardless of
-/// `if`/`in` or missing `exog`) and the estimation-sample row map.
-fn collect_var_series_split(
-    session: &StataSession,
-    endog: &[String],
-    exog: &[String],
-    mask: &[bool],
-    untimed: bool,
-) -> Result<VarSeriesSplit, SessionError> {
-    let ds = session.dataset();
-    let declared = DeclaredSeries::read(ds)?;
-    if declared.text {
-        return Err(SessionError::type_mismatch("the panel variable is a text"));
-    }
-    // Black-box Stata 19.5: in a panel, the times of all rows of the data have to be a period or
-    // more apart.
-    if declared.near {
-        return Err(repeated_times());
-    }
-    // `vecrank` leaves rows without a time out, `var` and `varsoc` do not. A neighbour is only one
-    // if it has the numbers that are lagged.
-    if untimed {
-        let whole = |mask: Vec<bool>, name: &String| rows_with_numbers(ds, &mask, name);
-        let lagged = endog.iter().fold(vec![true; mask.len()], whole);
-        let used = exog.iter().fold(lagged.clone(), whole);
-        let rows = |of: Vec<bool>| (0..of.len()).filter(move |&row| of[row]);
-        let picked = rows(used).filter(|&row| mask[row]);
-        declared.check_missing_times(ds, picked, rows(lagged))?;
-    }
-    let mut endog_all: BTreeMap<SeriesKey, Vec<f64>> = BTreeMap::new();
-    for (row, step) in declared.around(mask) {
-        let mut yv = Vec::with_capacity(endog.len());
-        let mut ok = true;
-        for name in endog {
-            let Some(StataNum::Finite(v)) = ds.variable(name).and_then(|c| c.data().get_num(row))
-            else {
-                ok = false;
-                break;
-            };
-            yv.push(v);
-        }
-        if ok {
-            endog_all.insert(step, yv);
-        }
-    }
-
-    let mut sample_map = BTreeMap::new();
-    for (row, t) in declared.sample(mask) {
-        let Some(yv) = endog_all.get(&t).cloned() else {
-            continue;
-        };
-        let mut ev = Vec::with_capacity(exog.len());
-        let mut ok = true;
-        for name in exog {
-            let Some(StataNum::Finite(v)) = ds.variable(name).and_then(|c| c.data().get_num(row))
-            else {
-                ok = false;
-                break;
-            };
-            ev.push(v);
-        }
-        if ok {
-            sample_map.insert(t, (row, yv, ev));
-        }
-    }
-    if sample_map.is_empty() {
-        return Err(SessionError::runtime(2000, "no observations"));
-    }
-    Ok((declared, endog_all, sample_map))
+struct VarEquation {
+    rmse: f64,
+    r2: f64,
+    ll: f64,
+    chi2: f64,
 }
 
 /// Resolve a varlist that may include Stata time-series operators (`L.x`, `D.y`, etc.),
@@ -895,75 +876,106 @@ pub fn exec_varsoc(session: &mut StataSession, rest: &str) -> Result<(), Session
 
 fn exec_varsoc_inner(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
     let (main, opts_raw) = split_options(rest);
-    let mut maxlag = 4usize;
+    let mut maxlag: Option<usize> = None;
     let mut exog_vars: Vec<String> = Vec::new();
     let mut noconstant = false;
     let mut lutstats = false;
+    let mut level = confidence_level(session);
+    let mut separator = 0;
+    let mut of_estimates = false;
     for opt in parse_options(opts_raw)? {
         let l = opt.name.to_ascii_lowercase();
-        if l.len() >= 3 && "maxlag".starts_with(&l) {
-            maxlag = opt
-                .arg
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| SessionError::syntax("maxlag() must be a nonnegative integer"))?;
-        } else if l.len() >= 4 && "exog".starts_with(&l) {
-            exog_vars.extend(resolve_ts_varlist(
-                session,
-                opt.arg.as_deref().unwrap_or(""),
-            )?);
-        } else if l.len() >= 6 && "noconstant".starts_with(&l) {
+        if "maxlag".starts_with(&l) {
+            let value = opt.arg.as_deref().unwrap_or("").trim().parse();
+            maxlag = Some(
+                value
+                    .map_err(|_| SessionError::syntax("maxlag() must be a nonnegative integer"))?,
+            );
+        } else if l.len() >= 2 && "exog".starts_with(&l) && exog_vars.is_empty() {
+            exog_vars = resolve_ts_varlist(session, opt.arg.as_deref().unwrap_or(""))?;
+        } else if l.len() >= 6 && "noconstant".starts_with(&l) && opt.arg.is_none() {
             noconstant = true;
-        } else if l == "lutstats" {
+        } else if l.len() >= 3 && "lutstats".starts_with(&l) && opt.arg.is_none() {
             lutstats = true;
-        } else if l == "level" || l == "separator" {
-            // Accepted options.
+        } else if crate::estimation::result::is_level_option(&l) {
+            level = crate::estimation::result::parse_level_option(opt.arg.as_deref())?;
+        } else if l.len() >= 3 && "separator".starts_with(&l) {
+            let value = opt.arg.as_deref().unwrap_or("").trim().parse();
+            separator = value.map_err(|_| {
+                SessionError::runtime(
+                    125,
+                    "separator() invalid -- invalid number, outside of allowed range",
+                )
+            })?;
+        } else if l.len() >= 3 && "estimates".starts_with(&l) {
+            if opt.arg.as_deref().unwrap_or("").trim() != "." {
+                return Err(SessionError::not_implemented(
+                    "varsoc option estimates() of stored results",
+                ));
+            }
+            of_estimates = true;
         } else {
             return Err(SessionError::option_not_allowed(&opt.name));
         }
     }
     let (vars_raw, if_expr, in_range) = extract_if_in(main)?;
-    let endog = resolve_ts_varlist(session, &vars_raw)?;
-    if endog.is_empty() {
-        return Err(SessionError::syntax(
-            "varsoc requires at least one variable",
+    let mut endog = resolve_ts_varlist(session, &vars_raw)?;
+    let given = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
+    let mask = if endog.is_empty() || of_estimates {
+        // What is not given is that of the last `var`: the sample, the highest lag, the other
+        // variables, the constant and `lutstats`.
+        let e = session.e_returns();
+        let of_var = (e.get_macro("endog")).filter(|_| e.get_macro("cmd") == Some("var"));
+        let (Some(of_var), Some(StataScalar::Float(highest)), Some(b), Some(sample)) = (
+            of_var.map(str::to_string),
+            e.get_scalar("mlag").cloned(),
+            e.get_matrix("b"),
+            session.e_sample().map(<[bool]>::to_vec),
+        ) else {
+            return Err(SessionError::runtime(
+                198,
+                "either specify a varlist or the estimates() from var or svar",
+            ));
+        };
+        lutstats |= e.get_macro("lutstats").is_some();
+        noconstant |= !b.col_stripes.iter().any(|(_, name)| name == "_cons");
+        let exog = e.get_macro("exog").unwrap_or_default().to_string();
+        maxlag = maxlag.or(Some(highest as usize));
+        if exog_vars.is_empty() {
+            exog_vars = resolve_ts_varlist(session, &exog)?;
+        }
+        if endog.is_empty() {
+            endog = resolve_ts_varlist(session, &of_var)?;
+        }
+        if if_expr.is_some() || in_range.is_some() {
+            given
+        } else {
+            sample
+        }
+    } else {
+        given
+    };
+    let maxlag = maxlag.unwrap_or(4);
+    let series = var_series(session, &endog, &exog_vars, &mask, true)?;
+    if maxlag < 2 {
+        return Err(SessionError::runtime(198, "maxlag() must be at least 2"));
+    }
+    if exog_vars.iter().any(|name| endog.contains(name)) {
+        return Err(SessionError::runtime(
+            198,
+            "the exogenous variables may not be collinear with the dependent variables, or\n    their lags",
         ));
     }
-    let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
-    let (declared, endog_all, sample_map) =
-        collect_var_series_split(session, &endog, &exog_vars, &mask, true)?;
     let k = endog.len();
     let df_lr = (k * k) as f64;
     let start_lag = usize::from(noconstant && exog_vars.is_empty());
-    let req_lags: Vec<usize> = (1..=maxlag).collect();
+    let models = VarModels::new(&series, (1..=maxlag).collect(), start_lag, !noconstant);
 
     let mut rows_data: Vec<[MatrixCell; 9]> = Vec::with_capacity(maxlag + 1);
     let mut prev_ll: Option<f64> = None;
-    let mut common_n = 0usize;
-    let mut common_tmin = 0.0_f64;
-    let mut common_tmax = 0.0_f64;
-    let mut common_gaps = 0usize;
 
     for p in start_lag..=maxlag {
-        let lags: Vec<usize> = (1..=p).collect();
-        let fit = fit_var_model(
-            &endog_all,
-            &sample_map,
-            k,
-            &lags,
-            &req_lags,
-            exog_vars.len(),
-            !noconstant,
-            false,
-            lutstats,
-            &declared,
-        )?;
-        common_n = fit.t_eff;
-        common_tmin = fit.tmin;
-        common_tmax = fit.tmax;
-        common_gaps = fit.n_gaps;
+        let fit = models.fit(p, false, lutstats)?;
         let (lr, df_cell, pval) = match prev_ll {
             Some(ll0) => {
                 let stat = (2.0 * (fit.ll - ll0)).max(0.0);
@@ -1005,6 +1017,32 @@ fn exec_varsoc_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
         ]);
     }
 
+    // Without any model there is no sample either.
+    let (n, (tmin, tmax), n_gaps) = match rows_data.is_empty() {
+        true => (0, (0.0, 0.0), 0),
+        false => (models.n_obs(), models.time_range(), models.n_gaps()),
+    };
+    let time_format = (session.dataset().ts_var())
+        .and_then(|time| session.dataset().variable(time))
+        .map_or_else(|| "%9.0g".to_string(), |time| time.display_format.clone());
+    let time = |t: f64| {
+        let text = number(t, &time_format);
+        text.trim().to_string()
+    };
+    LagOrders {
+        lutkepohl: lutstats,
+        times: (time(tmin), time(tmax)),
+        gaps: n_gaps,
+        rows: n,
+        orders: &rows_data,
+        separator,
+        level,
+        endogenous: &endog,
+        exogenous: &exog_vars,
+        constant: !noconstant,
+    }
+    .print(session);
+
     let col_names = ["lag", "LL", "LR", "df", "p", "FPE", "AIC", "HQIC", "SBIC"];
     let col_stripes: Vec<(String, String)> = col_names
         .iter()
@@ -1028,16 +1066,16 @@ fn exec_varsoc_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessi
 
     let r = session.r_returns_mut();
     r.clear();
-    r.set_scalar("N", StataScalar::Float(common_n as f64));
+    r.set_scalar("N", StataScalar::Float(n as f64));
     r.set_scalar("mlag", StataScalar::Float(maxlag as f64));
-    r.set_scalar("tmin", StataScalar::Float(common_tmin));
-    r.set_scalar("tmax", StataScalar::Float(common_tmax));
-    r.set_scalar("N_gaps", StataScalar::Float(common_gaps as f64));
+    r.set_scalar("tmin", StataScalar::Float(tmin));
+    r.set_scalar("tmax", StataScalar::Float(tmax));
+    r.set_scalar("N_gaps", StataScalar::Float(n_gaps as f64));
     r.set_macro("endog", endog.join(" "));
     let mut exog_str = exog_vars.join(" ");
     if !noconstant {
         if !exog_str.is_empty() {
-            exog_str.push(' ');
+            exog_str.push_str("  ");
         }
         exog_str.push_str("_cons");
     }
@@ -1108,22 +1146,12 @@ fn exec_var_inner(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         return Err(SessionError::syntax("var requires at least one variable"));
     }
     let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
-    let (declared, endog_all, sample_map) =
-        collect_var_series_split(session, &endog, &exog_vars, &mask, true)?;
+    let series = var_series(session, &endog, &exog_vars, &mask, true)?;
     let max_lag = lags.iter().copied().max().unwrap_or(0);
     let k = endog.len();
-    let fit = fit_var_model(
-        &endog_all,
-        &sample_map,
-        k,
-        &lags,
-        &lags,
-        exog_vars.len(),
-        !noconstant,
-        dfk,
-        lutstats,
-        &declared,
-    )?;
+    let models = VarModels::new(&series, lags.clone(), lags.len(), !noconstant);
+    let fit = models.fit(lags.len(), dfk, lutstats)?;
+    let t_eff = models.n_obs();
 
     // Build equation-stacked `e(b)` (`1 x (k * p_per_eq)`) and Kronecker `e(V) = Sigma \otimes (X'X)^{-1}`.
     let p_eq = fit.p_per_eq;
@@ -1154,7 +1182,7 @@ fn exec_var_inner(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         b_all.extend_from_slice(&fit.b_per_eq[eq]);
     }
     let df_scale = if dfk {
-        (fit.t_eff as f64) / ((fit.t_eff - p_eq) as f64)
+        (t_eff as f64) / ((t_eff - p_eq) as f64)
     } else {
         1.0
     };
@@ -1172,15 +1200,15 @@ fn exec_var_inner(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     }
 
     let mut esample = vec![false; session.dataset().n_obs()];
-    for &r in &fit.sample_rows {
-        esample[r] = true;
+    for &i in &models.sample {
+        esample[series.rows[i]] = true;
     }
 
     let mut scalars = BTreeMap::new();
     let mut put_s = |key: &str, val: f64| {
         scalars.insert(key.to_string(), StataScalar::from_f64(val));
     };
-    put_s("N", fit.t_eff as f64);
+    put_s("N", t_eff as f64);
     put_s("k", total_k as f64);
     put_s("df_eq", p_eq as f64);
     put_s("rank", total_k as f64);
@@ -1190,29 +1218,31 @@ fn exec_var_inner(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     put_s("sbic", fit.sbic);
     put_s("fpe", fit.fpe);
     put_s("mlag", max_lag as f64);
-    put_s("tmin", fit.tmin);
-    put_s("tmax", fit.tmax);
-    put_s("N_gaps", fit.n_gaps as f64);
+    let (tmin, tmax) = models.time_range();
+    put_s("tmin", tmin);
+    put_s("tmax", tmax);
+    put_s("N_gaps", models.n_gaps() as f64);
     put_s("k_dv", k as f64);
     put_s("k_eq", k as f64);
     put_s("detsig", fit.det_sigma);
     put_s("detsig_ml", fit.det_sigma_ml);
-    let df_r_val = (fit.t_eff - p_eq) as f64;
+    let df_r_val = (t_eff - p_eq) as f64;
     if small {
         put_s("df_r", df_r_val);
     }
     let m_slopes = (p_eq - usize::from(!noconstant)) as f64;
     for eq in 0..k {
         let idx = eq + 1;
-        put_s(&format!("obs_{idx}"), fit.t_eff as f64);
+        let equation = models.equation(&fit, eq, dfk);
+        put_s(&format!("obs_{idx}"), t_eff as f64);
         put_s(&format!("k_{idx}"), p_eq as f64);
-        put_s(&format!("rmse_{idx}"), fit.eq_rmse[eq]);
-        put_s(&format!("r2_{idx}"), fit.eq_r2[eq]);
-        put_s(&format!("ll_{idx}"), fit.eq_ll[eq]);
+        put_s(&format!("rmse_{idx}"), equation.rmse);
+        put_s(&format!("r2_{idx}"), equation.r2);
+        put_s(&format!("ll_{idx}"), equation.ll);
         put_s(&format!("df_m{idx}"), m_slopes);
         if small {
             let f_stat = if m_slopes > 0.0 {
-                fit.eq_chi2[eq] / m_slopes
+                equation.chi2 / m_slopes
             } else {
                 0.0
             };
@@ -1220,8 +1250,8 @@ fn exec_var_inner(session: &mut StataSession, rest: &str) -> Result<(), SessionE
             put_s(&format!("df_r{idx}"), df_r_val);
             put_s(&format!("p_{idx}"), f_tail(m_slopes, df_r_val, f_stat));
         } else {
-            put_s(&format!("chi2_{idx}"), fit.eq_chi2[eq]);
-            put_s(&format!("p_{idx}"), chi2_tail(m_slopes, fit.eq_chi2[eq]));
+            put_s(&format!("chi2_{idx}"), equation.chi2);
+            put_s(&format!("p_{idx}"), chi2_tail(m_slopes, equation.chi2));
         }
     }
 
@@ -1239,12 +1269,15 @@ fn exec_var_inner(session: &mut StataSession, rest: &str) -> Result<(), SessionE
             .collect::<Vec<_>>()
             .join(" "),
     );
-    macros.insert("timevar".to_string(), declared.time);
+    macros.insert("timevar".to_string(), series.declared.time.clone());
     macros.insert("vce".to_string(), "unadjusted".to_string());
     macros.insert("title".to_string(), "Vector autoregression".to_string());
     macros.insert("properties".to_string(), "b V".to_string());
     if !exog_vars.is_empty() {
         macros.insert("exog".to_string(), exog_vars.join(" "));
+    }
+    if lutstats {
+        macros.insert("lutstats".to_string(), "lutstats".to_string());
     }
 
     let sig_stripes: Vec<(String, String)> =
@@ -1743,31 +1776,24 @@ fn exec_vecrank_inner(session: &mut StataSession, rest: &str) -> Result<(), Sess
         ));
     }
     let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
-    let (declared, endog_all, sample_map) =
-        collect_var_series_split(session, &endog, &sind_vars, &mask, false)?;
+    let series = var_series(session, &endog, &sind_vars, &mask, false)?;
 
     let k = endog.len();
-    let valid_times: Vec<SeriesKey> = sample_map
-        .keys()
-        .copied()
-        .filter(|&t| (1..=lags).all(|l| endog_all.contains_key(&(t - declared.periods(l)))))
-        .collect();
-    let t_eff = valid_times.len();
+    let sample = series.with_lags(1..=lags);
+    let t_eff = sample.len();
     if t_eff <= k * lags + sind_vars.len() + 2 {
         return Err(SessionError::runtime(2001, "insufficient observations"));
     }
-    let tmin_step = valid_times[0];
-    let tmax_step = valid_times[t_eff - 1];
-    if tmax_step - tmin_step != declared.periods(t_eff - 1) {
+    let ends = [sample[0], sample[t_eff - 1]].map(|i| series.key(i));
+    if ends[1] - ends[0] != series.declared.periods(t_eff - 1) {
         return Err(SessionError::runtime(
             498,
             "vecrank: sample may not contain gaps",
         ));
     }
-    let (tmin, tmax) = declared.range(&valid_times);
+    let (tmin, tmax) = series.declared.range(&ends);
     let tf = t_eff as f64;
 
-    // Build `dY` (t_eff x k), `Y_lag1` (t_eff x m1), and short-run control matrix `Z` (t_eff x pz).
     let restricted_dim = usize::from(matches!(trend.as_str(), "rconstant" | "rtrend"));
     let m1 = k + restricted_dim;
     let n_sr_lags = lags.saturating_sub(1);
@@ -1778,84 +1804,56 @@ fn exec_vecrank_inner(session: &mut StataSession, rest: &str) -> Result<(), Sess
     };
     let pz = k * n_sr_lags + n_unrest_det + sind_vars.len();
 
-    let mut dy_cols: Vec<Vec<f64>> = vec![Vec::with_capacity(t_eff); k];
-    let mut y1_cols: Vec<Vec<f64>> = vec![Vec::with_capacity(t_eff); m1];
-    let mut z_mat: Vec<f64> = Vec::with_capacity(t_eff * pz);
-
-    for (idx, &t) in valid_times.iter().enumerate() {
-        let (_, ref yt, ref sv) = sample_map[&t];
-        let yt1 = &endog_all[&(t - declared.period)];
-        for j in 0..k {
-            dy_cols[j].push(yt[j] - yt1[j]);
-            y1_cols[j].push(yt1[j]);
-        }
-        if trend == "rconstant" {
-            y1_cols[k].push(1.0);
-        } else if trend == "rtrend" {
-            y1_cols[k].push((idx + 1) as f64);
-        }
-        for l in 1..=n_sr_lags {
-            let a = &endog_all[&(t - declared.periods(l))];
-            let b = &endog_all[&(t - declared.periods(l + 1))];
-            for j in 0..k {
-                z_mat.push(a[j] - b[j]);
-            }
-        }
-        if n_unrest_det >= 1 {
-            z_mat.push(1.0);
-        }
-        if n_unrest_det >= 2 {
-            z_mat.push((idx + 1) as f64);
-        }
-        z_mat.extend_from_slice(sv);
+    // The columns of the short-run controls `Z` (`pz`), of `dY` (`k`) and of `Y_lag1` (`m1`). All
+    // periods from the first lag of the first observation on are known, so the lags are next to each
+    // other.
+    let first = series.places[sample[0]] - lags;
+    let changes = |values: &Vec<f64>| -> Vec<f64> {
+        let steps = values[first..][..lags + t_eff].windows(2);
+        steps.map(|v| v[1] - v[0]).collect()
+    };
+    let changes: Vec<Vec<f64>> = series.endog.iter().map(changes).collect();
+    let change = |j: usize, lag: usize| Cow::Borrowed(&changes[j][lags - 1 - lag..][..t_eff]);
+    let trend_values: Vec<f64> = (1..=t_eff).map(|period| period as f64).collect();
+    let ones = vec![1.0; t_eff];
+    let mut columns: Vec<Cow<'_, [f64]>> = Vec::with_capacity(pz + k + m1);
+    for lag in 1..=n_sr_lags {
+        columns.extend((0..k).map(|j| change(j, lag)));
+    }
+    let deterministic = [&ones[..], &trend_values].map(Cow::Borrowed);
+    columns.extend(deterministic.into_iter().take(n_unrest_det));
+    columns.extend(series.exog.iter().map(|x| values_at(x, &sample)));
+    columns.extend((0..k).map(|j| change(j, 0)));
+    let level = |values| Cow::Borrowed(&Vec::as_slice(values)[first + lags - 1..][..t_eff]);
+    columns.extend(series.endog.iter().map(level));
+    match trend.as_str() {
+        "rconstant" => columns.push(Cow::Borrowed(&ones)),
+        "rtrend" => columns.push(Cow::Borrowed(&trend_values)),
+        _ => {}
     }
 
     // Residualize `dY` and `Y_lag1` on `Z` (if `pz > 0`).
-    let residualize = |col: &[f64]| -> Result<Vec<f64>, SessionError> {
-        if pz == 0 {
-            return Ok(col.to_vec());
-        }
-        let (beta, _) = ols_solve(&z_mat, col, t_eff, pz)
+    let mut left = columns.split_off(pz);
+    if pz > 0 {
+        columns.append(&mut left);
+        let (controls, outcomes): (Vec<usize>, Vec<usize>) =
+            ((0..pz).collect(), (pz..columns.len()).collect());
+        let (b, _) = solve_each(&pair_sums(&columns, t_eff, 0.0), &controls, &outcomes)
             .ok_or_else(|| SessionError::runtime(498, "vecrank: singular short-run matrix"))?;
-        let mut r = Vec::with_capacity(t_eff);
-        for i in 0..t_eff {
-            let row = &z_mat[i * pz..(i + 1) * pz];
-            let fit: f64 = row.iter().zip(&beta).map(|(a, b)| a * b).sum();
-            r.push(col[i] - fit);
-        }
-        Ok(r)
+        let z: Vec<&[f64]> = columns[..pz].iter().map(|z| &**z).collect();
+        let fits = outcomes.iter().zip(&b);
+        left = fits
+            .map(|(&y, b)| Cow::Owned(residuals(&z, b, &columns[y]).0))
+            .collect();
+    }
+    let products = mean_products(&left, t_eff);
+    let block = |rows: Range<usize>, cols: Range<usize>| -> Vec<f64> {
+        rows.flat_map(|a| products[a * left.len()..][cols.clone()].to_vec())
+            .collect()
     };
-    let mut r0: Vec<Vec<f64>> = Vec::with_capacity(k);
-    for col in &dy_cols {
-        r0.push(residualize(col)?);
-    }
-    let mut r1: Vec<Vec<f64>> = Vec::with_capacity(m1);
-    for col in &y1_cols {
-        r1.push(residualize(col)?);
-    }
-
-    let mut s00 = vec![0.0_f64; k * k];
-    for a in 0..k {
-        for b in a..k {
-            let s: f64 = (0..t_eff).map(|i| r0[a][i] * r0[b][i]).sum::<f64>() / tf;
-            s00[a * k + b] = s;
-            s00[b * k + a] = s;
-        }
-    }
-    let mut s11 = vec![0.0_f64; m1 * m1];
-    for a in 0..m1 {
-        for b in a..m1 {
-            let s: f64 = (0..t_eff).map(|i| r1[a][i] * r1[b][i]).sum::<f64>() / tf;
-            s11[a * m1 + b] = s;
-            s11[b * m1 + a] = s;
-        }
-    }
-    let mut s01 = vec![0.0_f64; k * m1];
-    for a in 0..k {
-        for b in 0..m1 {
-            s01[a * m1 + b] = (0..t_eff).map(|i| r0[a][i] * r1[b][i]).sum::<f64>() / tf;
-        }
-    }
+    let s00 = block(0..k, 0..k);
+    let s11 = block(k..k + m1, k..k + m1);
+    let s01 = block(0..k, k..k + m1);
 
     let s00_inv = invert_sym(&s00, k)
         .ok_or_else(|| SessionError::runtime(498, "vecrank: singular S00 matrix"))?;
@@ -2334,7 +2332,7 @@ fn ur_demean(panels: &mut [UrPanel], first: f64) {
     }
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
+pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
@@ -3579,32 +3577,103 @@ pub(crate) struct PraisFit {
     pub(crate) b: Vec<f64>,
     pub(crate) inverse: Vec<f64>,
     pub(crate) residuals: Vec<f64>,
-    kept: Vec<bool>,
+    pub(crate) kept: Vec<bool>,
 }
 
-/// The transformed columns that a regression without a constant keeps: Stata takes the one with
-/// the largest remaining sum of squares first, and omits those with a share of at most 1e-9 left.
-/// Rounding decides between two columns that span each other, also in Stata.
-fn prais_kept(columns: &[Vec<f64>]) -> Vec<bool> {
-    kept_by_size(&cross_products(columns), columns.len())
-}
-
-/// [`prais_kept`] of the columns with the cross products `cross`.
+/// Which of `k` transformed columns with the cross products `cross` a regression without a constant
+/// keeps: Stata takes the one with the largest remaining sum of squares first, and omits those with
+/// a share of at most 1e-9 left. Rounding decides between two columns that span each other, also in
+/// Stata.
 fn kept_by_size(cross: &[f64], k: usize) -> Vec<bool> {
     let inverse = sym_invsym_pivoted(cross, k).0;
     (0..k).map(|j| inverse[j * k + j] > 0.0).collect()
 }
 
-fn cross_products(columns: &[Vec<f64>]) -> Vec<f64> {
+/// Regressors with so few numbers take less time in the plain way than any preparation.
+const FEW_CELLS: usize = 1_000;
+
+/// The sums of products of all pairs of `columns`, as a matrix.
+fn cross_products(columns: &[impl AsRef<[f64]>]) -> Vec<f64> {
     let k = columns.len();
+    let n = columns.first().map_or(0, |x| x.as_ref().len());
+    let column = |j: usize| columns[j].as_ref().iter().copied();
+    let sums = (k * n > FEW_CELLS)
+        .then(|| PairSums::new(k, &vec![1.0; n], WeightOrder::Last, -0.0, column));
     let mut cross = vec![0.0; k * k];
     for a in 0..k {
         for c in 0..=a {
-            cross[a * k + c] = dot(&columns[a], &columns[c]);
-            cross[c * k + a] = cross[a * k + c];
+            let sum = match &sums {
+                Some(sums) => sums.get(a, c),
+                None => dot(columns[a].as_ref(), columns[c].as_ref()),
+            };
+            cross[a * k + c] = sum;
+            cross[c * k + a] = sum;
         }
     }
     cross
+}
+
+/// Whether each of `columns` and `y` is clearly no sum of the others. Then no rounding makes
+/// [`prais_ols`] leave out a column or leave no residuals.
+pub(crate) fn are_independent(columns: &[Vec<f64>], y: &[f64]) -> bool {
+    let all: Vec<&[f64]> = columns.iter().map(Vec::as_slice).chain([y]).collect();
+    has_clear_shares(&cross_products(&all), all.len(), y.len())
+}
+
+/// Whether each of `k` vectors with `n` numbers and the products `cross` is clearly no sum of the
+/// others.
+///
+/// If the vectors have length one, what the others leave of any of them is no less than the smallest
+/// eigenvalue of their products, and that is no less than the reciprocal of the sum of the diagonal
+/// of the inverse. Elimination gives the inverse as `X' D^{-1} X`. As every pivot in `D` is positive,
+/// that diagonal is a sum of squares, in which nothing cancels. The errors of the products and of the
+/// elimination, at most `n + k` roundings for each number, change an eigenvalue by no more than `k`
+/// times that.
+fn has_clear_shares(cross: &[f64], k: usize, n: usize) -> bool {
+    // A column or the residuals count as nothing only at far smaller shares.
+    const LEAST: f64 = 1e-7;
+    let square = |j: usize| cross[j * k + j];
+    let scale: Vec<f64> = (0..k).map(|j| square(j).sqrt().recip()).collect();
+    // The products of the scaled vectors. Row by row, `X` takes the place of what is eliminated.
+    let scaled = |at: usize| cross[at] * scale[at / k] * scale[at % k];
+    let mut rows: Vec<f64> = (0..k * k).map(scaled).collect();
+    let mut sum = 0.0;
+    for j in 0..k {
+        let (done, rest) = rows.split_at_mut((j + 1) * k);
+        let row = &mut done[j * k..];
+        let pivot = std::mem::replace(&mut row[j], 1.0);
+        if pivot.is_nan() || pivot <= LEAST {
+            return false;
+        }
+        sum += row[..=j].iter().map(|x| x * x).sum::<f64>() / pivot;
+        for other in rest.chunks_exact_mut(k) {
+            let factor = std::mem::take(&mut other[j]) / pivot;
+            if factor != 0.0 {
+                let cells = other.iter_mut().zip(&*row);
+                cells.for_each(|(other, x)| *other -= factor * x);
+            }
+        }
+    }
+    let share = sum.recip();
+    let error = k as f64 * (n + k) as f64 * f64::EPSILON * (1.0 + sum);
+    share > LEAST.max(error) && (0..k).all(|j| square(j) * share > 10.0 * UR_COLLINEAR[1])
+}
+
+/// [`has_clear_shares`] of `y` and the `kept` columns, which have the products `cross` with each other
+/// and `xy` with `y`.
+fn fits_clearly(cross: &[f64], xy: &[f64], y: &[f64], kept: &[bool]) -> bool {
+    let k = xy.len();
+    // `k` stands for `y`.
+    let used: Vec<usize> = (0..k).filter(|&j| kept[j]).chain([k]).collect();
+    let cell = |a: usize, b: usize| match (a == k, b == k) {
+        (true, true) => dot(y, y),
+        (true, false) => xy[b],
+        (false, true) => xy[a],
+        (false, false) => cross[a * k + b],
+    };
+    let pairs = used.iter().flat_map(|&a| used.iter().map(move |&b| (a, b)));
+    let cross: Vec<f64> = pairs.map(|(a, b)| cell(a, b)).collect();
+    has_clear_shares(&cross, used.len(), y.len())
 }
 
 /// The coefficients of the `kept` columns with the cross products `cross`, and `b'X'y`, with the
@@ -3681,55 +3750,29 @@ fn regress_with_constant(
 /// Least squares by Gram-Schmidt with a second pass, in the order of the columns, on those that
 /// `keep` names, or else on those that the earlier ones do not span.
 pub(crate) fn prais_ols(columns: &[Vec<f64>], y: &[f64], keep: Option<&[bool]>) -> PraisFit {
-    const SPANNED: f64 = 1e-13;
     let k = columns.len();
-    // The kept columns: their place, the orthonormal vector, and their row of `R^{-1}`.
-    let mut basis: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
-    let mut kept = vec![false; k];
-    let sweep = |v: &mut [f64], basis: &[(Vec<f64>, Vec<f64>)]| -> Vec<f64> {
-        let mut weights = vec![0.0; k];
-        for (q, row) in basis.iter().chain(basis) {
-            let c = dot(q, v);
-            v.iter_mut().zip(q).for_each(|(v, q)| *v -= c * q);
-            weights.iter_mut().zip(row).for_each(|(w, r)| *w += c * r);
-        }
-        weights
+    let columns: Vec<&[f64]> = columns.iter().map(Vec::as_slice).collect();
+    let basis = basis_of(&columns, keep);
+    let mut fit = PraisFit {
+        b: vec![0.0; k],
+        inverse: vec![0.0; k * k],
+        residuals: y.to_vec(),
+        kept: vec![false; k],
     };
-    for (j, column) in columns.iter().enumerate() {
-        if keep.is_some_and(|keep| !keep[j]) {
-            continue;
-        }
-        let mut q = column.clone();
-        let before = dot(&q, &q);
-        let mut row = sweep(&mut q, &basis);
-        let after = dot(&q, &q);
-        let least = (SPANNED * before).max(UR_COLLINEAR[1]);
-        if keep.is_none() && after <= least || after == 0.0 {
-            continue;
-        }
-        kept[j] = true;
-        let scale = after.sqrt().recip();
-        q.iter_mut().for_each(|v| *v *= scale);
-        row.iter_mut().for_each(|v| *v *= -scale);
-        row[j] = scale;
-        basis.push((q, row));
-    }
-    let mut residuals = y.to_vec();
-    let b = sweep(&mut residuals, &basis);
-    let mut inverse = vec![0.0; k * k];
-    for (_, row) in &basis {
-        for a in 0..k {
-            for c in 0..k {
-                inverse[a * k + c] += row[a] * row[c];
-            }
+    sweep(&mut fit.residuals, basis.iter().chain(&basis), &mut fit.b);
+    for direction in &basis {
+        fit.kept[direction.column] = true;
+        // The columns behind its own have the weight zero.
+        let weights = match direction.weights.iter().all(|w| w.is_finite()) {
+            true => &direction.weights[..=direction.column],
+            false => &direction.weights[..],
+        };
+        for (a, line) in weights.iter().zip(fit.inverse.chunks_exact_mut(k)) {
+            let cells = line.iter_mut().zip(weights);
+            cells.for_each(|(cell, c)| *cell += a * c);
         }
     }
-    PraisFit {
-        b,
-        inverse,
-        residuals,
-        kept,
-    }
+    fit
 }
 
 /// The sum of squares of `v`, around the mean if `centered`.
@@ -3940,8 +3983,8 @@ impl PraisSums {
                 mss: explained - mean,
             }
         } else {
-            let fitted = |i: usize| data.x.iter().zip(b).map(|(x, b)| x[i] * b).sum::<f64>();
-            let rss = compensated_sum((0..y.len()).map(|i| (y[i] - fitted(i)).powi(2)));
+            let x: Vec<&[f64]> = data.x.iter().map(Vec::as_slice).collect();
+            let rss = compensated_sum(residuals(&x, b, y).0.iter().map(|r| r.powi(2)));
             Self {
                 rss,
                 total: whole,
@@ -3955,7 +3998,11 @@ impl PraisSums {
 /// One regression of `prais`.
 struct PraisRun {
     data: PraisData,
-    fit: PraisFit,
+    kept: Vec<bool>,
+    /// `None` as long as nothing depends on it.
+    fit: Option<PraisFit>,
+    /// The coefficients if they are not those of `fit`.
+    exact: Option<Vec<f64>>,
     sums: PraisSums,
 }
 
@@ -3975,10 +4022,28 @@ pub(crate) fn prais_variance(
     let rank = fit.kept.iter().filter(|k| **k).count();
     let groups = clusters.map_or(n, |c| c.iter().max().map_or(0, |m| m + 1));
     let mut scores = vec![0.0; groups * k];
+    // The inverse, which is symmetric, times the row of `x` with these cells.
+    let multiply = |cells: &[(usize, f64)], z: &mut [f64]| {
+        z.fill(-0.0);
+        for &(c, x) in cells {
+            let line = z.iter_mut().zip(&fit.inverse[c * k..]);
+            line.for_each(|(z, inverse)| *z += inverse * x);
+        }
+    };
+    let is_finite = fit.inverse.iter().all(|v| v.is_finite());
+    let (mut cells, mut z) = (Vec::with_capacity(k), vec![0.0; k]);
     for i in 0..n {
-        let z = |a: usize| -> f64 { (0..k).map(|c| fit.inverse[a * k + c] * x[c][i]).sum() };
-        let z: Vec<f64> = (0..k).map(z).collect();
-        let free = 1.0 - (0..k).map(|c| z[c] * x[c][i]).sum::<f64>();
+        let row = || x.iter().map(|x| x[i]).enumerate();
+        cells.clear();
+        // Next to finite numbers a zero, as most dummies are, adds nothing.
+        cells.extend(row().filter(|(_, x)| *x != 0.0));
+        multiply(&cells, &mut z);
+        if !is_finite || !z.iter().all(|z| z.is_finite()) {
+            cells.clear();
+            cells.extend(row());
+            multiply(&cells, &mut z);
+        }
+        let free = 1.0 - cells.iter().map(|&(c, x)| z[c] * x).sum::<f64>();
         let u = match vce {
             PraisVce::Hc2 | PraisVce::Hc3 if free <= 1e-12 => 0.0,
             PraisVce::Hc2 => fit.residuals[i] / free.sqrt(),
@@ -3996,17 +4061,22 @@ pub(crate) fn prais_variance(
         PraisVce::Cluster(_) => g / (g - 1.0) * (nf - 1.0) / freedom,
         _ => nf / freedom,
     };
-    let mut v = vec![0.0; k * k];
-    if factor.is_finite() {
-        for row in scores.chunks_exact(k) {
-            for a in 0..k {
-                for c in 0..k {
-                    v[a * k + c] += factor * row[a] * row[c];
-                }
-            }
-        }
+    if !factor.is_finite() {
+        return vec![0.0; k * k];
     }
-    v
+    // The factor goes to the column `a` of the cell `(a, c)`, that of the pair with the larger number.
+    // So the columns in the opposite order give the cells above the diagonal.
+    let sums = |column: &dyn Fn(usize) -> usize| {
+        let of_column = |j: usize| scores.iter().skip(column(j)).step_by(k).copied();
+        let weights = vec![factor; groups];
+        PairSums::new(k, &weights, WeightOrder::First, 0.0, of_column)
+    };
+    let (below, above) = (sums(&|j| j), sums(&|j| k - 1 - j));
+    let cell = |at: usize| match (at / k, at % k) {
+        (a, c) if c <= a => below.get(a, c),
+        (a, c) => above.get(k - 1 - a, k - 1 - c),
+    };
+    (0..k * k).map(cell).collect()
 }
 
 /// Execute `prais depvar [indepvars] [if] [in] [, options]` and its replay.
@@ -4238,14 +4308,22 @@ fn exec_prais_inner(
     let overflow = has_constant && !sum_of_squares(y, true).is_finite();
 
     // An outcome that the regressors span, or a constant one beside a constant, cannot be fitted.
+    // For few numbers the regressions below cost less than the proof that they are not needed.
+    let is_large = k * n > FEW_CELLS;
+    let independent = is_large && are_independent(&raw, y);
+    let mut whole = None;
     if md.expanded.spec.stripes().iter().any(|(_, s)| s != "_cons") {
-        let fit = prais_ols(&raw, y, None);
-        let rss = dot(&fit.residuals, &fit.residuals);
         let total = sum_of_squares(y, has_constant);
         let least = (1e-9 * dot(y, y)).max(UR_COLLINEAR[1]);
-        if n <= fit.kept.iter().filter(|k| **k).count()
-            || !overflow && (rss <= 1e-9 * total || total <= least)
-        {
+        let (rank, is_spanned) = if independent {
+            (k, false)
+        } else {
+            let fit = whole.insert(prais_ols(&raw, y, None));
+            let rss = dot(&fit.residuals, &fit.residuals);
+            let rank = fit.kept.iter().filter(|k| **k).count();
+            (rank, rss <= 1e-9 * total)
+        };
+        if n <= rank || !overflow && (is_spanned || total <= least) {
             return Err(SessionError::runtime(459, "perfect fit"));
         }
     }
@@ -4270,7 +4348,20 @@ fn exec_prais_inner(
     }
     let start_inside: Vec<Vec<f64>> = start_columns.iter().map(|v| select(v)).collect();
     let start_y = select(y);
-    let mut start = prais_ols(&start_inside, &start_y, None);
+    // Mostly it is the regression from above.
+    let is_whole = inside.len() == n && start_columns.len() == k;
+    let independent = match is_whole {
+        true => independent,
+        false => is_large && are_independent(&start_inside, &start_y),
+    };
+    let start = (!independent).then(|| {
+        let whole = whole.filter(|_| is_whole);
+        whole.unwrap_or_else(|| prais_ols(&start_inside, &start_y, None))
+    });
+    let start_kept = match &start {
+        Some(start) => start.kept.clone(),
+        None => vec![true; start_columns.len()],
+    };
     if let Some(error) = o.late_error {
         return Err(error);
     }
@@ -4284,20 +4375,20 @@ fn exec_prais_inner(
         false => !o.noconstant && cols[j] + 1 == k_total,
     });
     let exact = match constant {
-        Some(at) => regress_with_constant(&start_inside, &start_y, &start.kept, at),
+        Some(at) => regress_with_constant(&start_inside, &start_y, &start_kept, at),
         None => {
             let xy: Vec<f64> = start_inside.iter().map(|x| dot(x, &start_y)).collect();
-            regress_coefficients(&cross_products(&start_inside), &xy, &start.kept).map(|f| f.0)
+            regress_coefficients(&cross_products(&start_inside), &xy, &start_kept).map(|f| f.0)
         }
     };
-    start.b = exact.unwrap_or(start.b);
+    let start_b = exact.or(start.map(|start| start.b));
+    let start_b = start_b.unwrap_or_else(|| prais_ols(&start_inside, &start_y, None).b);
     // The fitted values add up the constant last.
-    let residuals = |columns: &[Vec<f64>], b: &[f64]| -> Vec<f64> {
+    let errors = |columns: &[Vec<f64>], b: &[f64]| -> Vec<f64> {
         let first = columns.len() - raw.len();
         let order = (first..columns.len()).chain(0..first);
-        let terms: Vec<(&Vec<f64>, f64)> = order.map(|j| (&columns[j], b[j])).collect();
-        let fitted = |i: usize| terms.iter().map(|(x, b)| x[i] * b).sum::<f64>();
-        (0..n).map(|i| y[i] - fitted(i)).collect()
+        let (x, b): (Vec<&[f64]>, Vec<f64>) = order.map(|j| (&columns[j][..], b[j])).unzip();
+        residuals(&x, &b, y).0
     };
     let data = session.dataset();
     crate::dataset::ts_ops::resolve_layout(data)?;
@@ -4314,7 +4405,7 @@ fn exec_prais_inner(
         .map(|i| i > 0 && same_panel(kept[i - 1], kept[i]) && times[i] - times[i - 1] == delta)
         .collect();
     let steps = follows.iter().filter(|f| **f).count();
-    let mut u = residuals(&start_columns, &start.b);
+    let mut u = errors(&start_columns, &start_b);
     let dw_0 = durbin_watson(&u, &follows);
     let (mut rho, mut change, mut iterations) = (0.0_f64, 2.0_f64, 0_i64);
     // `v_t - rho v_{t-1}`, and `sqrt(1 - rho^2) v_t` where there is no observation before.
@@ -4342,25 +4433,44 @@ fn exec_prais_inner(
         let data = transform(rho)?;
         let cross = cross_products(&data.x);
         let kept = kept_by_size(&cross, data.x.len());
-        let mut fit = prais_ols(&data.x, &data.ystar, Some(&kept));
+        let xy = data.xy();
         let total = sum_of_squares(&data.ystar, !o.noconstant);
+        let exact = |kept: &[bool]| {
+            let (b, explained) = regress_coefficients(&cross, &xy, kept)?;
+            let sums = PraisSums::of_regress(&data, &b, explained, !o.noconstant)?;
+            Some((b, sums))
+        };
+        if is_large
+            && fits_clearly(&cross, &xy, &data.ystar, &kept)
+            && let Some((b, sums)) = exact(&kept)
+        {
+            return Ok(PraisRun {
+                data,
+                kept,
+                fit: None,
+                exact: Some(b),
+                sums,
+            });
+        }
+        let fit = prais_ols(&data.x, &data.ystar, Some(&kept));
         let rss = dot(&fit.residuals, &fit.residuals);
         let rank = fit.kept.iter().filter(|k| **k).count();
-        let mut sums = PraisSums {
-            rss,
-            total,
-            mss: total - rss,
+        let (exact, sums) = if data.used.len() <= rank || rss <= 1e-15 * total {
+            let (rss, mss) = (0.0, total);
+            (None, PraisSums { rss, total, mss })
+        } else if let Some((b, sums)) = exact(&fit.kept) {
+            (Some(b), sums)
+        } else {
+            let mss = total - rss;
+            (None, PraisSums { rss, total, mss })
         };
-        if data.used.len() <= rank || rss <= 1e-15 * total {
-            sums.rss = 0.0;
-            sums.mss = total;
-        } else if let Some((b, explained)) = regress_coefficients(&cross, &data.xy(), &fit.kept)
-            && let Some(exact) = PraisSums::of_regress(&data, &b, explained, !o.noconstant)
-        {
-            sums = exact;
-            fit.b = b;
-        }
-        Ok(PraisRun { data, fit, sums })
+        Ok(PraisRun {
+            data,
+            kept,
+            fit: Some(fit),
+            exact,
+            sums,
+        })
     };
     // Only the coefficients, for the next `rho`.
     let coefficients = |rho: f64| -> Result<Vec<f64>, SessionError> {
@@ -4402,7 +4512,7 @@ fn exec_prais_inner(
         change = (next - rho).abs();
         rho = next;
         log.push(format!("Iteration {iterations}:  rho = {rho:.4}"));
-        u = residuals(&raw, &coefficients(rho)?);
+        u = errors(&raw, &coefficients(rho)?);
     }
     if !o.ssesearch && iterations > 0 {
         last = Some(regress(rho)?);
@@ -4413,9 +4523,15 @@ fn exec_prais_inner(
     };
     let PraisRun {
         data: PraisData { used, x, ystar },
-        mut fit,
+        kept,
+        fit,
+        exact,
         sums: PraisSums { rss, total, mss },
     } = run;
+    let mut fit = fit.unwrap_or_else(|| prais_ols(&x, &ystar, Some(&kept)));
+    if let Some(b) = exact {
+        fit.b = b;
+    }
     let converged = o.twostep || iterations != o.max_iterations;
 
     let rank = fit.kept.iter().filter(|k| **k).count();
@@ -4947,30 +5063,48 @@ struct DfglsFit {
     last_counts: bool,
 }
 
-/// Regress the change of the detrended series `s` on its last value and `lags` earlier changes,
-/// without a constant, over the periods behind the first `skip`.
-fn dfgls_fit(s: &[f64], skip: usize, lags: usize) -> DfglsFit {
-    let periods = skip..s.len();
-    let n = periods.len() as f64;
-    let change = |back: usize| periods.clone().map(move |i| s[i - back] - s[i - back - 1]);
-    let y: Vec<f64> = change(0).collect();
-    let mut x: Vec<Vec<f64>> = vec![periods.clone().map(|i| s[i - 1]).collect()];
-    x.extend((1..=lags).map(|back| change(back).collect()));
-    let fit = prais_ols(&x, &y, Some(&prais_kept(&x)));
+/// Regress the change of the detrended series `s` on its last value and its earlier changes,
+/// without a constant, over the periods behind the first `skip`. The regressions differ in the number
+/// of earlier changes, from the first to the last of `lags`.
+fn dfgls_fits(s: &[f64], skip: usize, lags: RangeInclusive<usize>) -> Vec<DfglsFit> {
+    let rows = s.len() - skip;
+    let changes: Vec<f64> = s.windows(2).map(|s| s[1] - s[0]).collect();
+    let change = |back: usize| &changes[skip - 1 - back..][..rows];
+    let y = change(0);
+    let mut x = vec![&s[skip - 1..][..rows]];
+    x.extend((1..=*lags.end()).map(change));
+    let column = |j: usize| x[j].iter().copied();
+    let cross = PairSums::new(x.len(), &vec![1.0; rows], WeightOrder::Last, -0.0, column);
+    let kept = |lags: usize| {
+        let k = lags + 1;
+        let cell = |at: usize| cross.get((at / k).max(at % k), (at / k).min(at % k));
+        kept_by_size(&(0..k * k).map(cell).collect::<Vec<f64>>(), k)
+    };
+    let keeps: Vec<Vec<bool>> = lags.clone().map(kept).collect();
+    let fits = nested_fits(&x, y, &keeps);
+    let squares = [dot(y, y), cross.get(0, 0)];
+    lags.zip(fits)
+        .map(|(lags, fit)| dfgls_statistics(&fit, lags, rows as f64, squares))
+        .collect()
+}
+
+/// The statistics of a regression with `n` observations and the sums of squares `yy` of the change and
+/// `vv` of the last value.
+fn dfgls_statistics(fit: &NestedFit, lags: usize, n: f64, [yy, vv]: [f64; 2]) -> DfglsFit {
     let free = n - fit.kept.iter().filter(|kept| **kept).count() as f64;
-    let mut rss = dot(&fit.residuals, &fit.residuals);
-    if free == 0.0 || rss <= UR_PERFECT * dot(&y, &y) {
+    let mut rss = fit.rss;
+    if free == 0.0 || rss <= UR_PERFECT * yy {
         rss = 0.0;
     }
     let ms = rss / n;
-    let inverse = |j: usize| fit.inverse[j * x.len() + j];
+    let inverse = |j: usize| fit.inverse_diagonal[j];
     // NaN after a perfect fit and for an omitted column.
     let t = |j: usize| match rss > 0.0 && fit.kept[j] {
         true => fit.b[j] / (rss / free * inverse(j)).sqrt(),
         false => f64::NAN,
     };
     let log = if ms > 0.0 { ms.ln() } else { f64::NAN };
-    let tau = fit.b[0].powi(2) * dot(&x[0], &x[0]) / ms;
+    let tau = fit.b[0].powi(2) * vv / ms;
     let k = lags as f64;
     DfglsFit {
         lags,
@@ -5112,10 +5246,8 @@ pub fn exec_dfgls(session: &mut StataSession, rest: &str) -> Result<(), SessionE
 
     let skip = most + 1;
     let n = periods - skip;
-    let fits: Vec<DfglsFit> = (most.min(1)..=most)
-        .rev()
-        .map(|k| dfgls_fit(&s, skip, k))
-        .collect();
+    let mut fits = dfgls_fits(&s, skip, most.min(1)..=most);
+    fits.reverse();
     let by_length = dfgls_interpolated(trend, length);
     let critical = |lags: usize| {
         let (n, share) = (n as f64, lags as f64 / n as f64);
@@ -5560,4 +5692,146 @@ fn gap_displays(
         }
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`prais_variance`] one term after the other, for `robust`, `hc2`, `hc3` and clusters.
+    fn plain_variance(
+        vce: &PraisVce,
+        x: &[Vec<f64>],
+        fit: &PraisFit,
+        clusters: Option<&[usize]>,
+    ) -> Vec<f64> {
+        let (n, k) = (fit.residuals.len(), x.len());
+        let groups = clusters.map_or(n, |c| c.iter().max().map_or(0, |m| m + 1));
+        let mut scores = vec![vec![0.0; k]; groups];
+        for i in 0..n {
+            let z = |a: usize| -> f64 { (0..k).map(|c| fit.inverse[a * k + c] * x[c][i]).sum() };
+            let z: Vec<f64> = (0..k).map(z).collect();
+            let free = 1.0 - (0..k).map(|c| z[c] * x[c][i]).sum::<f64>();
+            let u = match vce {
+                PraisVce::Hc2 | PraisVce::Hc3 if free <= 1e-12 => 0.0,
+                PraisVce::Hc2 => fit.residuals[i] / free.sqrt(),
+                PraisVce::Hc3 => fit.residuals[i] / free,
+                _ => fit.residuals[i],
+            };
+            let score = &mut scores[clusters.map_or(i, |c| c[i])];
+            (0..k).for_each(|a| score[a] += u * z[a]);
+        }
+        let rank = fit.kept.iter().filter(|k| **k).count();
+        let (nf, freedom, g) = (n as f64, (n - rank) as f64, groups as f64);
+        let factor = match vce {
+            PraisVce::Hc2 | PraisVce::Hc3 => 1.0,
+            PraisVce::Cluster(_) => g / (g - 1.0) * (nf - 1.0) / freedom,
+            _ => nf / freedom,
+        };
+        let mut v = vec![0.0; k * k];
+        for row in &scores {
+            for (at, v) in v.iter_mut().enumerate() {
+                *v += factor * row[at / k] * row[at % k];
+            }
+        }
+        v
+    }
+
+    /// Two groups of four vectors, each of which is a sum of the three others of its group if `within`
+    /// is 1/3. `between` is the product of any two vectors of different groups.
+    fn two_groups(within: f64, between: f64) -> Vec<f64> {
+        let cell = |a: usize, b: usize| match (a == b, a % 2 == b % 2) {
+            (true, _) => 1.0,
+            (_, true) => -within,
+            (_, false) => between,
+        };
+        (0..64).map(|at| cell(at / 8, at % 8)).collect()
+    }
+
+    #[test]
+    fn products_with_a_negative_eigenvalue_are_not_clear() {
+        assert!(has_clear_shares(&two_groups(0.3, 0.0), 8, 100));
+        assert!(!has_clear_shares(&two_groups(1.0 / 3.0, 0.0), 8, 100));
+        // The eigenvalues `d` and `-d`, whose reciprocals cancel on the diagonal of the inverse.
+        for power in 1..=16 {
+            let d = 0.1_f64.powi(power);
+            let cross = two_groups(1.0 / 3.0, d / 4.0);
+            assert!(!has_clear_shares(&cross, 8, 100), "{d}");
+        }
+    }
+
+    #[test]
+    fn clear_shares_have_a_bound_from_below() {
+        let mut state = 5_u64;
+        let mut draw = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as f64 / (1_u64 << 30) as f64 - 1.0
+        };
+        let mut n_clear = 0;
+        for round in 0..400 {
+            let k = 2 + round % 7;
+            // Between independent vectors and a matrix that no vectors have.
+            let share = f64::from(round as u32 % 5) / 4.0;
+            let mut cross = vec![1.0; k * k];
+            for a in 0..k {
+                for b in 0..a {
+                    let cell = share * draw();
+                    cross[a * k + b] = cell;
+                    cross[b * k + a] = cell;
+                }
+            }
+            let least = sym_eigen(&cross, k).0.into_iter().fold(f64::MAX, f64::min);
+            let is_clear = has_clear_shares(&cross, k, 100);
+            n_clear += usize::from(is_clear);
+            assert_eq!(is_clear, least > 1e-6, "round {round}: {least}");
+        }
+        assert!((100..350).contains(&n_clear), "{n_clear}");
+    }
+
+    #[test]
+    fn products_have_the_bits_of_plain_sums() {
+        // Below, at and above the size from which they are added up in blocks.
+        for (n, k) in [(0, 3), (20, 3), (100, 10), (101, 10), (300, 40)] {
+            let value = |at: usize| ((at * 7919) % 1_013) as f64 / 17.0 - 29.0;
+            let column = |j: usize| (0..n).map(|i| value(i * k + j)).collect();
+            let columns: Vec<Vec<f64>> = (0..k).map(column).collect();
+            let cross = cross_products(&columns);
+            for (at, cell) in cross.iter().enumerate() {
+                let plain = dot(&columns[at / k], &columns[at % k]);
+                assert_eq!(cell.to_bits(), plain.to_bits(), "{n} {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn variances_of_prais_have_the_bits_of_plain_sums() {
+        let value = |at: usize| ((at * 7919) % 1_013) as f64 / 17.0 - 29.0;
+        // The levels of a factor with gaps, a variable and a constant.
+        for (n, levels) in [(9, 1), (60, 7), (300, 40)] {
+            let level =
+                |level: usize| (0..n).map(move |i| f64::from(u8::from(i % levels == level)));
+            let mut x: Vec<Vec<f64>> = vec![(0..n).map(value).collect()];
+            x.extend((1..levels).map(|at| level(at).collect()));
+            x.push(vec![1.0; n]);
+            let y: Vec<f64> = (0..n).map(|i| value(3 * i + 1)).collect();
+            let fit = prais_ols(&x, &y, None);
+            let ids: Vec<usize> = (0..n).map(|i| i * 5 / n).collect();
+            for vce in [
+                PraisVce::Robust,
+                PraisVce::Hc2,
+                PraisVce::Hc3,
+                PraisVce::Cluster(String::new()),
+            ] {
+                let clusters = matches!(vce, PraisVce::Cluster(_)).then_some(&ids[..]);
+                let bits = |v: Vec<f64>| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(
+                    bits(prais_variance(&vce, &x, &fit, 1.0, clusters)),
+                    bits(plain_variance(&vce, &x, &fit, clusters)),
+                    "{n} {vce:?}"
+                );
+            }
+        }
+    }
 }

@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "case_id": "joinby_needs_observations_in_the_using_data",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 3,
+      "variables": [
+        {
+          "name": "id",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": null,
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 3.0
+              }
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "joinby id using empty\n  rc 111, labels: \n  id %9.0g [] \njoinby using empty\n  rc 198, labels: \n  id %9.0g [] \njoinby id using empty, unmatched(both)\n  rc 111, labels: \n  id %9.0g [] \njoinby id using empty, unmatched(master) _merge(m)\n  rc 111, labels: \n  id %9.0g [] \njoinby id using empty\n  rc 111, labels: \n  id %9.0g [] \njoinby using empty\n  rc 198, labels: \n  id %9.0g [] \njoinby id using empty, unmatched(both)\n  rc 111, labels: \n  id %9.0g [] \njoinby id using empty, unmatched(master) _merge(m)\n  rc 111, labels: \n  id %9.0g [] \n",
+    "output_files": {},
+    "completed": true
+  }
+}

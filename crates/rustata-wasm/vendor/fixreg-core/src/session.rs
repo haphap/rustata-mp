@@ -4,16 +4,21 @@
 //! compacts every per-observation array to the kept sample, and builds the [`Absorber`].
 //! Estimators (`ols`, `iv`, `glm`) are implemented in their own modules as `impl Session`.
 
+use std::sync::Arc;
+
 use rayon::prelude::*;
 
 use crate::absorber::Absorber;
-use crate::api::{AbsorbTerm, Ctx, Family, FactorValues, Prep, Vce, WeightKind};
+use crate::api::{AbsorbTerm, Ctx, DofOptions, Family, FactorValues, Prep, Vce, WeightKind};
+use crate::dof::{self, Dof};
 use crate::error::RfError;
 use crate::factor::{self, Codes};
 use crate::gather;
-use crate::par::{self, Pool};
+use crate::ols::Weights;
+use crate::par::{self, Pool, held};
 use crate::reference::DenseAbsorber;
 use crate::sample::{self, DropCounts, SepRule, TermCodes};
+use crate::solve::SolverConfig;
 
 /// One absorbed term restricted to the kept sample.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,10 +47,12 @@ pub struct ClusterDim {
 }
 
 /// Which absorber implementation backs the session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AbsorberKind {
     /// The production solver (plan D5).
     Fast,
+    /// The same with other limits, so that tests get to factors that otherwise need large data.
+    Tuned(SolverConfig),
     /// Explicit dummies; small problems only (tests, debugging).
     Dense,
 }
@@ -100,6 +107,10 @@ pub struct Session {
     pub(crate) kind: AbsorberKind,
     pub(crate) absorber: Box<dyn Absorber>,
     pub(crate) vdata: VceData,
+    /// The degrees of freedom of the last regression, which depend on no column.
+    pub(crate) known_dof: Option<(DofOptions, Dof)>,
+    /// The weights in the order of the rows, if [`Session::start_ols`] was asked to keep them.
+    pub(crate) known_weights: Option<Arc<Weights>>,
 }
 
 impl Session {
@@ -145,7 +156,8 @@ impl Session {
                 return Err(RfError::InvalidInput("gather: column length differs from the kept sample".into()));
             }
         }
-        par::with_pool(par::threads_for(ctx.threads, self.n()), |pool| gather::gather_rows(self.row_order(), cols, pool))?
+        let order = self.row_order();
+        par::with_pool(par::threads_for(ctx.threads, self.n()), |pool| gather::gather_rows(order, cols, pool))?
     }
 
     pub fn clusters(&self) -> &[ClusterDim] {
@@ -220,6 +232,8 @@ impl Session {
         self.weights = self.weights.as_ref().map(|w| filter(w, &alive));
         self.y_sep = self.y_sep.as_ref().map(|y| filter(y, &alive));
         self.kept_index = new_index;
+        self.known_dof = None;
+        self.known_weights = None;
         self.num_singletons += counts.singletons;
         self.num_fe_separated += counts.fe_separated;
         ctx.check()?;
@@ -276,7 +290,7 @@ fn gather_kept(v: &[f64], kept: &[u32], pool: &Pool) -> Result<Vec<f64>, RfError
     Ok(unsafe { par::assume_init(out) })
 }
 
-fn validate(p: &Prep) -> Result<(), RfError> {
+pub(crate) fn validate(p: &Prep) -> Result<(), RfError> {
     let bad = |m: &str| Err(RfError::InvalidInput(m.to_string()));
     if p.n >= u32::MAX as usize {
         return bad("too many observations (limit 4294967294)");
@@ -368,7 +382,7 @@ pub(crate) fn term_and_cluster_codes(
     Ok((term_codes, cluster_codes))
 }
 
-fn prepare_in_pool(p: &Prep, ctx: &Ctx, kind: AbsorberKind, pool: &Pool) -> Result<Session, RfError> {
+pub(crate) fn prepare_in_pool(p: &Prep, ctx: &Ctx, kind: AbsorberKind, pool: &Pool) -> Result<Session, RfError> {
     let mut t = crate::timing::Instant::now();
     let codes: Vec<Codes> = p.factors.iter().map(|f: &FactorValues| factor::factorize(f, pool)).collect::<Result<_, _>>()?;
     crate::solve::log_phase(ctx, &mut t, "factorize");
@@ -406,6 +420,65 @@ fn prepare_in_pool(p: &Prep, ctx: &Ctx, kind: AbsorberKind, pool: &Pool) -> Resu
     let mut session = Session::from_parts(parts, kind, pool, ctx)?;
     session.vdata = vce_data(p, &session.kept_index, pool)?;
     Ok(session)
+}
+
+impl Session {
+    /// Turns the session into that of `p`, which absorbs the same as the `Prep` that it was made
+    /// from: the same contents, but perhaps under other numbers. `same_vce`: the variables of the
+    /// standard errors are the same, too.
+    pub(crate) fn adopt(&mut self, p: &Prep, same_vce: bool, pool: &Pool) -> Result<(), RfError> {
+        for (term, t) in self.terms.iter_mut().zip(&p.absorb) {
+            term.factors = sorted_set(&t.factors);
+            term.slope_vars = t.slopes.clone();
+            term.save = t.save;
+        }
+        self.vce = p.vce.clone();
+        let dims = self.vce.cluster_dims();
+        if same_vce {
+            self.clusters.iter_mut().zip(&dims).for_each(|(c, dim)| c.factors = sorted_set(dim));
+            return Ok(());
+        }
+        self.clusters = Vec::new();
+        self.known_dof = None;
+        let all_kept = self.n() == self.n_input;
+        self.clusters = dims
+            .iter()
+            .map(|dim| {
+                let codes = match p.absorb.iter().position(|t| t.factors == *dim) {
+                    Some(q) => Codes { codes: self.terms[q].codes.clone(), n: self.terms[q].g as u32 },
+                    None => {
+                        let parts: Vec<Codes> = dim.iter().map(|&f| factor::factorize(&p.factors[f], pool)).collect::<Result<_, _>>()?;
+                        let one = parts.len() == 1;
+                        let c = if one { parts.into_iter().next().expect("one") } else { factor::combine(&parts.iter().collect::<Vec<_>>(), pool)? };
+                        if all_kept { c } else { factor::restrict(&c, &self.kept_index, pool)? }
+                    }
+                };
+                Ok(ClusterDim { factors: sorted_set(dim), g: codes.n as usize, codes: codes.codes })
+            })
+            .collect::<Result<_, RfError>>()?;
+        self.vdata = vce_data(p, &self.kept_index, pool)?;
+        Ok(())
+    }
+
+    /// [`dof::estimate_dof`] of the session, from the last regression if nothing has changed.
+    pub(crate) fn dof(&mut self, opts: &DofOptions, want_groupvar: bool, pool: &Pool) -> Dof {
+        match &self.known_dof {
+            Some((of, dof)) if of == opts && !want_groupvar => dof.clone(),
+            _ => {
+                let dof = dof::estimate_dof(&self.terms, &self.clusters, self.n(), opts, want_groupvar, false, pool);
+                self.known_dof = (!want_groupvar).then(|| (*opts, dof.clone()));
+                dof
+            }
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        let codes = self.terms.iter().map(|t| &t.codes).chain(self.clusters.iter().map(|c| &c.codes)).chain(self.vdata.panel.iter().map(|p| &p.0));
+        let known = self.known_weights.iter().flat_map(|w| [&w.raw, &w.wv]).flatten();
+        let numbers = self.terms.iter().flat_map(|t| &t.slopes).chain(&self.weights).chain(&self.y_sep).chain(&self.vdata.time).chain(known);
+        let of_codes: usize = codes.chain([&self.kept_index]).map(held).sum();
+        held(&self.keep) + of_codes + numbers.map(held).sum::<usize>() + self.absorber.bytes()
+    }
 }
 
 /// Kept-order inputs of the time-series estimators.
@@ -508,6 +581,8 @@ impl Session {
             kind,
             absorber,
             vdata: VceData::default(),
+            known_dof: None,
+            known_weights: None,
         })
     }
 }
@@ -522,6 +597,7 @@ fn build_absorber(
 ) -> Result<Box<dyn Absorber>, RfError> {
     match kind {
         AbsorberKind::Dense => Ok(Box::new(DenseAbsorber::new(terms, weights, n)?)),
-        AbsorberKind::Fast => crate::solve::build(terms, weights, n, pool, ctx),
+        AbsorberKind::Fast => crate::solve::build(terms, weights, n, SolverConfig::default(), pool, ctx),
+        AbsorberKind::Tuned(cfg) => crate::solve::build(terms, weights, n, cfg, pool, ctx),
     }
 }

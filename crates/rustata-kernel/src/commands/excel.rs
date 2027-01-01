@@ -879,6 +879,9 @@ fn date_cell_value(cell: &Data, fmt: &str, is_1904: bool) -> Option<f64> {
         Data::Bool(b) => f64::from(u8::from(*b)),
         _ => return None,
     };
+    if StataNum::from_f64(serial).is_missing() {
+        return None;
+    }
     let days = excel_serial_to_stata_days(serial, is_1904);
     Some(if fmt.starts_with("%tc") {
         days * MS_PER_DAY
@@ -898,7 +901,7 @@ fn cell_text(sheet: &LoadedSheet, pos: (u32, u32), cell: &Data) -> String {
             let fmt = date_cell_format(sheet, pos, cell);
             date_cell_value(cell, &fmt, sheet.is_1904)
                 .and_then(|v| format_display_padded(StataNum::from_f64(v), &fmt))
-                .unwrap_or_default()
+                .unwrap_or_else(|| ".".to_string())
         }
         Data::Error(_) | Data::Empty => String::new(),
     }
@@ -1010,10 +1013,13 @@ fn build_column(
     let fmt = if all_bool {
         "%1.0f"
     } else {
-        cells
+        let mut formats = cells
             .iter()
-            .find(|(_, cell)| matches!(cell, Data::Float(_) | Data::Int(_)))
-            .and_then(|(pos, _)| builtin_numeric_format(sheet, *pos))
+            .filter(|(_, cell)| matches!(cell, Data::Float(_) | Data::Int(_)))
+            .map(|(pos, _)| builtin_numeric_format(sheet, *pos));
+        let first = formats.next().flatten();
+        first
+            .filter(|_| formats.all(|format| format == first))
             .unwrap_or("%10.0g")
     };
     (numeric_column(&values), fmt.to_string())
@@ -1483,8 +1489,9 @@ fn import_excel_resolved(
     }
 
     session.write_output_line(&format!(
-        "({} vars, {} obs)",
+        "({} {}, {} obs)",
         dataset.n_vars(),
+        if dataset.n_vars() == 1 { "var" } else { "vars" },
         dataset.n_obs()
     ));
     session.set_dataset(dataset);
@@ -1666,10 +1673,16 @@ fn parse_export_main(main: &str) -> Result<ExportMain, SessionError> {
 /// One cell written by `export excel` or `putexcel`.
 #[derive(Debug, Clone)]
 enum OutCell {
-    Number { value: f64, num_fmt: Option<NumFmt> },
+    Number {
+        value: f64,
+        num_fmt: Option<NumFmt>,
+    },
     Text(String),
     Formula(String),
+    /// Removes the cell.
     Blank,
+    /// A cell without a value, which still counts for the size of a new sheet.
+    Empty,
 }
 
 /// Excel number format attached to a written number.
@@ -3684,7 +3697,7 @@ fn modify_existing_workbook(
             s.map(|s| format!(" s=\"{}\"", xml_escape(s, true)))
                 .unwrap_or_default()
         };
-        if matches!(cell, OutCell::Blank) {
+        if matches!(cell, OutCell::Blank | OutCell::Empty) {
             if let Some(row) = data.rows.get_mut(&r) {
                 row.touched = true;
                 row.cells.remove(&col);
@@ -3726,7 +3739,7 @@ fn modify_existing_workbook(
                     xml_escape(f, false)
                 )
             }
-            OutCell::Blank => unreachable!(),
+            OutCell::Blank | OutCell::Empty => unreachable!(),
         };
         let row = data.rows.entry(r).or_insert_with(|| SheetRow {
             lead: Vec::new(),
@@ -3959,12 +3972,13 @@ struct ExportColumn<'a> {
     format: Option<DisplayFormat>,
     /// The Excel format of its numbers. A period that is no date has none.
     num_fmt: Option<NumFmt>,
-    missing: Option<&'a str>,
+    /// What `missing()` writes: a text that is a number counts as one.
+    missing: Option<(&'a str, Option<f64>)>,
     is_1904: bool,
 }
 
 type ValueLabel<'a> = (
-    &'a BTreeMap<i32, String>,
+    Option<&'a BTreeMap<i32, String>>,
     Option<&'a BTreeMap<i32, Vec<u8>>>,
 );
 
@@ -4011,58 +4025,63 @@ impl<'a> ExportColumn<'a> {
         if let Some(labels) = self.labels {
             return self.labelled_cell(num, labels);
         }
-        let StataNum::Finite(x) = num else {
-            return Ok(match self.missing {
-                Some(text) => ExportCell::Text(Cow::Borrowed(text)),
-                None => ExportCell::Blank,
-            });
+        let (x, is_missing) = match (num, self.missing) {
+            (StataNum::Finite(x), _) => (x, false),
+            (_, Some((_, Some(x)))) => (x, true),
+            (_, Some((text, None))) => return Ok(ExportCell::Text(Cow::Borrowed(text))),
+            (_, None) => return Ok(ExportCell::Blank),
         };
-        if let Some(DisplayFormat::Time { unit, .. }) = &self.format {
-            let days = match unit {
-                // `export excel` does not take the leap seconds out.
-                TimeUnit::Clock | TimeUnit::LeapClock => Some(x / MS_PER_DAY),
-                TimeUnit::Day => Some(x),
-                other => time_value_to_day_ms(x, *other).map(|(d, _)| d as f64),
-            };
-            return Ok(ExportCell::Number {
-                value: days.map_or(x, |days| stata_days_to_excel_serial(days, self.is_1904)),
-                formatted: days.is_some(),
-            });
+        let number = |value, formatted| Ok(ExportCell::Number { value, formatted });
+        let serial = |days| stata_days_to_excel_serial(days, self.is_1904);
+        if is_generic_time(&self.var.display_format) {
+            // Black-box Stata 19.5 writes `%tg` as milliseconds, without a date format.
+            return number(serial(x / MS_PER_DAY), false);
         }
-        Ok(ExportCell::Number {
-            value: x,
-            formatted: self.num_fmt.is_some(),
-        })
+        let Some(DisplayFormat::Time { unit, .. }) = &self.format else {
+            return number(x, self.num_fmt.is_some() && !is_missing);
+        };
+        let days = match unit {
+            // `export excel` does not take the leap seconds out.
+            TimeUnit::Clock | TimeUnit::LeapClock => Some(x / MS_PER_DAY),
+            // The number of `missing()` is a day also for weeks, months and so on.
+            _ if is_missing => Some(x),
+            TimeUnit::Day => Some(x),
+            other => time_value_to_day_ms(x, *other).map(|(d, _)| d as f64),
+        };
+        // A period outside the calendar becomes the number behind Stata's `.`.
+        number(days.map_or(f64::powi(2.0, 1023), serial), true)
     }
 
-    /// The text of a value label, or the number as Stata shows it.
+    /// The text of a value label, or the number or the code of the missing value.
     fn labelled_cell(
         &self,
         num: StataNum,
         (texts, raw_texts): ValueLabel<'a>,
     ) -> Result<ExportCell<'a>, SessionError> {
-        let shown = || {
-            format_display(num, &self.var.display_format)
-                .or_else(|| format_display(num, "%9.0g"))
-                .unwrap_or_default()
-        };
-        let text = match num {
-            StataNum::Missing(_) => Cow::Borrowed(""),
-            StataNum::Finite(x) if x.fract() == 0.0 && x.abs() <= f64::from(i32::MAX) => {
-                let code = x as i32;
-                let raw = raw_texts.and_then(|texts| texts.get(&code));
-                let text = texts.get(&code).map(|text| text.as_bytes());
-                match raw.map(Vec::as_slice).or(text) {
-                    Some(raw) => Cow::Borrowed(std::str::from_utf8(raw).map_err(|_| {
-                        SessionError::runtime(9901, "invalid UTF-8 value label in Excel export")
-                    })?),
-                    None => Cow::Owned(shown()),
-                }
-            }
-            StataNum::Finite(_) => Cow::Owned(shown()),
-        };
-        Ok(ExportCell::Text(text))
+        if num == StataNum::Missing(StataMissing::Dot) {
+            return Ok(ExportCell::Text("".into()));
+        }
+        let code = crate::commands::vars_egen::label_key(num);
+        let raw = code
+            .and_then(|code| raw_texts?.get(&code))
+            .map(Vec::as_slice);
+        let text = code
+            .and_then(|code| texts?.get(&code))
+            .map(|text| text.as_bytes());
+        Ok(ExportCell::Text(
+            match raw.or(text).filter(|text| !text.is_empty()) {
+                Some(raw) => Cow::Borrowed(std::str::from_utf8(raw).map_err(|_| {
+                    SessionError::runtime(9901, "invalid UTF-8 value label in Excel export")
+                })?),
+                // The format of the variable does not count.
+                None => Cow::Owned(format_display(num, "%9.0g").unwrap_or_default()),
+            },
+        ))
     }
+}
+
+fn is_generic_time(format: &str) -> bool {
+    format.starts_with("%tg")
 }
 
 fn value_text_strict_utf8(value: &StataValue, rc: i32) -> Result<String, SessionError> {
@@ -4139,14 +4158,21 @@ fn export_column<'a>(
     let var = dataset
         .variable(name)
         .ok_or_else(|| SessionError::runtime(111, format!("variable {name} not found")))?;
-    let format = parse_display_format(&var.display_format);
-    let label = (var.value_label_name.as_deref()).filter(|_| !opts.nolabel);
+    // Black-box Stata 19.5: dates stay dates, but left-justified ones such as `%-td` are numbers.
+    let format = parse_display_format(&var.display_format).filter(|format| {
+        let is_left = var.display_format.starts_with("%-");
+        !(is_left && matches!(format, DisplayFormat::Time { .. }))
+    });
+    let is_date =
+        matches!(format, Some(DisplayFormat::Time { .. })) || is_generic_time(&var.display_format);
+    let label = (var.value_label_name.as_deref()).filter(|_| !opts.nolabel && !is_date);
     Ok(ExportColumn {
         col: export_col_index(opts, index)?,
         var,
-        labels: label.and_then(|name| {
-            let texts = dataset.value_labels().get(name)?;
-            Some((texts, dataset.value_label_raw_bytes_map(name)))
+        // A label that is not defined counts as one without texts.
+        labels: label.map(|name| {
+            let texts = dataset.value_labels().get(name);
+            (texts, dataset.value_label_raw_bytes_map(name))
         }),
         num_fmt: match &format {
             Some(DisplayFormat::Time { unit, .. }) => Some(NumFmt::Builtin(match unit {
@@ -4156,7 +4182,12 @@ fn export_column<'a>(
             other => excel_number_format(other.as_ref()),
         },
         format,
-        missing: opts.missing.as_deref(),
+        missing: opts.missing.as_deref().map(|text| {
+            match crate::runtime::expr_ext::stata_number(text.trim().as_bytes()) {
+                Some(StataNum::Finite(x)) => (text, Some(x)),
+                _ => (text, None),
+            }
+        }),
         is_1904,
     })
 }
@@ -4192,7 +4223,7 @@ fn export_cells(
                     num_fmt: column.num_fmt.clone().filter(|_| formatted),
                 },
                 ExportCell::Text(text) => OutCell::Text(text.into_owned()),
-                ExportCell::Blank => OutCell::Blank,
+                ExportCell::Blank => OutCell::Empty,
             };
             cells.insert((out_row, column.col), cell);
         }
@@ -4251,7 +4282,7 @@ fn write_workbook(sheets: &[(String, SheetCells)]) -> Result<Vec<u8>, SessionErr
                         .write_formula(row, col, Formula::new(f))
                         .map_err(xlsx_error)?;
                 }
-                OutCell::Blank => {}
+                OutCell::Blank | OutCell::Empty => {}
             }
         }
     }
@@ -4706,7 +4737,10 @@ fn write_biff8_xls(
                         xf_ifmts.push(ifmt);
                     }
                 }
-                OutCell::Number { num_fmt: None, .. } | OutCell::Blank | OutCell::Formula(_) => {}
+                OutCell::Number { num_fmt: None, .. }
+                | OutCell::Blank
+                | OutCell::Empty
+                | OutCell::Formula(_) => {}
             }
         }
     }
@@ -4866,6 +4900,10 @@ fn write_biff8_xls(
                     rec[4..6].copy_from_slice(&15u16.to_le_bytes());
                     rec[6..10].copy_from_slice(&isst.to_le_bytes());
                     push_biff_record(&mut wb, 0x00FD, &rec); // LABELSST
+                }
+                OutCell::Empty => {
+                    let place = [r16, col, 15].map(u16::to_le_bytes).concat();
+                    push_biff_record(&mut wb, 0x0201, &place); // BLANK
                 }
                 OutCell::Blank | OutCell::Formula(_) => {}
             }
@@ -5675,7 +5713,7 @@ fn build_fresh_biff8_worksheet(
     let mut max_c = 0u16;
     let mut has_cells = false;
     for (&(r, c), cell) in cells {
-        if matches!(cell, OutCell::Blank) {
+        if matches!(cell, OutCell::Blank | OutCell::Empty) {
             continue;
         }
         has_cells = true;
@@ -5749,7 +5787,7 @@ fn emit_biff8_outcell(
             rec[6..10].copy_from_slice(&isst.to_le_bytes());
             push_biff_record(out, 0x00FD, &rec); // LABELSST
         }
-        OutCell::Blank | OutCell::Formula(_) => {}
+        OutCell::Blank | OutCell::Empty | OutCell::Formula(_) => {}
     }
 }
 
@@ -5982,7 +6020,7 @@ fn patch_biff8_worksheet_substream(
     }
 
     for (&(r, c), cell) in new_cells {
-        if !matches!(cell, OutCell::Blank) {
+        if !matches!(cell, OutCell::Blank | OutCell::Empty) {
             record_coord(r, c);
         }
     }
@@ -6641,9 +6679,9 @@ pub fn exec_export_excel(session: &mut StataSession, rest: &str) -> Result<(), S
             replace_sheet,
             opts.keepcellfmt,
         )?
-    } else if is_xls_path(&path) || var_names.len() * mask.len() < new_workbook::MIN_CELLS {
+    } else if is_xls_path(&path) {
         let new_cells = export_cells(session, &var_names, &mask, &opts, false)?;
-        write_workbook_for_path(&path, &[(sheet_name, new_cells)])?
+        write_biff8_xls(&[(sheet_name, new_cells)], false)?
     } else {
         new_workbook::export_new_workbook(session, sheet_name, &var_names, &mask, &opts)?
     };

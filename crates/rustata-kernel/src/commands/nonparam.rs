@@ -10,21 +10,27 @@ use std::cmp::Ordering;
 use statrs::distribution::{ChiSquared, ContinuousCDF, Normal};
 
 use crate::byte_text::display_text;
-use crate::commands::data_glue::{numeric_as_listed, significance_level};
+use crate::commands::data_glue::{numeric_as_listed, significance_level, values_in_rows};
 use crate::commands::inspect::{abbreviated_name, first_columns, fit_cell};
 use crate::commands::rank_correlation::rank_correlations;
 use crate::commands::result_tables::{self, OnewayRow};
-use crate::commands::stats::resolve_varlist_as_listed;
+use crate::commands::stats::{UsedRows, resolve_varlist_as_listed};
 use crate::commands::vars_egen::{label_key, lookup_value_label};
 use crate::commands::{
-    RowSelection, eval_row_mask, eval_row_selection, extract_if_in, parse_options, resolve_varlist,
+    RowSelection, eval_row_selection, extract_if_in, parse_options, resolve_varlist,
     resolve_varlist_repeats, split_options,
 };
-use crate::dataset::{ColumnData, StataNum, StataStorageType, StataValue, StataVariable};
+use crate::dataset::types::stata_f64_sort_key;
+use crate::dataset::{
+    ColumnData, ColumnLevels, StataNum, StataStorageType, StataValue, StataVariable,
+    sort_key_row_pairs_with_threads, sort_numbers,
+};
 use crate::estimation::ml_common::f_tail;
 use crate::estimation::ols_direct::exec_regress;
 use crate::estimation::sample::{WeightKind, extract_weight_clause};
-use crate::runtime::expr::{eval_expr, eval_scalar_expr, parse_expr};
+use crate::runtime::expr::{
+    BoundEvalCtx, BoundNumExpr, Expr, eval_expr, eval_scalar_expr, parse_expr,
+};
 use crate::runtime::expr_ext::{format_display_padded, ln_dbinom_loader};
 use crate::session::{
     MatrixCell, SessionError, StataMatrix, StataMissing, StataScalar, StataSession,
@@ -92,11 +98,16 @@ fn read_group_val(
     })
 }
 
-fn read_numeric(
+/// The numbers of a variable at the places of `used`, NaN where there is none. A text variable is
+/// refused once there is a row to read.
+fn numbers_at(
     session: &StataSession,
     var_name: &str,
-    row: usize,
-) -> Result<Option<f64>, SessionError> {
+    used: &UsedRows,
+) -> Result<Vec<f64>, SessionError> {
+    if !used.any() {
+        return Ok(Vec::new());
+    }
     let var = session
         .dataset()
         .variable(var_name)
@@ -106,24 +117,119 @@ fn read_numeric(
             "variable {var_name} is string; numeric variable required"
         )));
     }
-    Ok(match var.data().get(row) {
-        Some(StataValue::Numeric(StataNum::Finite(v))) => Some(v),
-        _ => None,
-    })
+    Ok(used.values_or_nan(var.data()))
+}
+
+/// The numbers of a variable in the rows of `used`, in the order of the rows.
+fn numbers_in(
+    session: &StataSession,
+    var_name: &str,
+    used: &UsedRows,
+) -> Result<Vec<f64>, SessionError> {
+    let mut numbers = numbers_at(session, var_name, used)?;
+    numbers.retain(|x| !x.is_nan());
+    Ok(numbers)
+}
+
+/// The numbers of a variable in the rows of `used`, and their weights. Rows whose weight is 0 or
+/// missing do not count.
+fn weighted_numbers(
+    session: &StataSession,
+    var_name: &str,
+    used: &UsedRows,
+    weight: Option<(WeightKind, &Expr)>,
+) -> Result<(Vec<f64>, Vec<f64>), SessionError> {
+    let Some((kind, weight)) = weight else {
+        let numbers = numbers_in(session, var_name, used)?;
+        let weights = vec![1.0; numbers.len()];
+        return Ok((numbers, weights));
+    };
+    let numbers = numbers_at(session, var_name, used)?;
+    let (mut xs, mut ws) = (Vec::new(), Vec::new());
+    for (place, row) in used.places().filter(|(place, _)| !numbers[*place].is_nan()) {
+        let w = match eval_expr(weight, session, Some(row))?.as_num()? {
+            StataNum::Finite(w) if w > 0.0 => w,
+            StataNum::Finite(w) if w < 0.0 => {
+                return Err(SessionError::runtime(402, "negative weights encountered"));
+            }
+            _ => continue,
+        };
+        if kind == WeightKind::Frequency && (w - w.round()).abs() > 1e-12 {
+            return Err(SessionError::runtime(
+                401,
+                "may not use noninteger frequency weights",
+            ));
+        }
+        xs.push(numbers[place]);
+        ws.push(w);
+    }
+    Ok((xs, ws))
+}
+
+/// The numbers of a variable by the groups of another one.
+struct GroupedNumbers {
+    /// In ascending order.
+    groups: Vec<GroupVal>,
+    /// In the order of the rows.
+    numbers: Vec<f64>,
+    /// The place in `groups` of each of the `numbers`.
+    codes: Vec<u32>,
+}
+
+impl GroupedNumbers {
+    /// Of the rows in `sample` that have a number and a group. `check` sees every number, also those
+    /// without a group.
+    fn read(
+        session: &StataSession,
+        var_name: &str,
+        by_name: &str,
+        sample: RowSelection,
+        check: impl Fn(f64) -> Result<(), SessionError>,
+    ) -> Result<Self, SessionError> {
+        let data = session.dataset();
+        let mut used = UsedRows::new(sample, data.n_obs());
+        let numbers = numbers_at(session, var_name, &used)?;
+        (numbers.iter().filter(|x| !x.is_nan())).try_for_each(|&x| check(x))?;
+        let by = data
+            .variable_index(by_name)
+            .ok_or_else(|| SessionError::runtime(111, format!("variable {by_name} not found")))?;
+        used.unselect_nan(&numbers);
+        used.unselect_missing(data.variables()[by].data());
+        let levels = used.levels(data, by, session.processors());
+        let group = |&row: &usize| read_group_val(session, by_name, row).transpose();
+        let groups = levels.first_rows.iter().filter_map(group);
+        let with_group = levels.codes.iter().zip(&numbers);
+        let (codes, numbers) = with_group
+            .filter(|(code, _)| **code != ColumnLevels::NONE)
+            .unzip();
+        Ok(Self {
+            groups: groups.collect::<Result<_, _>>()?,
+            numbers,
+            codes,
+        })
+    }
+
+    /// The numbers of the group at `place`.
+    fn of_group(&self, place: usize) -> Vec<f64> {
+        let with_code = self.codes.iter().zip(&self.numbers);
+        let of_group = with_code.filter(|(code, _)| **code as usize == place);
+        of_group.map(|(_, x)| *x).collect()
+    }
 }
 
 /// Assign 1-based midranks to `values` (average rank for ties) and return `(ranks, tie_cubed_sum)`
 /// where `tie_cubed_sum = sum_t (t^3 - t)`.
-fn midranks(values: &[f64]) -> (Vec<f64>, f64) {
+pub(super) fn midranks(values: &[f64]) -> (Vec<f64>, f64) {
     let n = values.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+    let keys = values.iter().map(|x| stata_f64_sort_key(*x));
+    let mut order: Vec<(u64, u32)> = keys.zip(0..).collect();
+    sort_key_row_pairs_with_threads(&mut order, false, 1);
     let mut ranks = vec![0.0; n];
     let mut tie_sum = 0.0;
     let mut i = 0usize;
     while i < n {
         let mut j = i + 1;
-        while j < n && values[order[j]] == values[order[i]] {
+        while j < n && order[j].0 == order[i].0 {
             j += 1;
         }
         let t = (j - i) as f64;
@@ -131,8 +237,8 @@ fn midranks(values: &[f64]) -> (Vec<f64>, f64) {
             tie_sum += t * t * t - t;
         }
         let avg_rank = 0.5 * ((i + 1) as f64 + j as f64);
-        for &idx in &order[i..j] {
-            ranks[idx] = avg_rank;
+        for (_, place) in &order[i..j] {
+            ranks[*place as usize] = avg_rank;
         }
         i = j;
     }
@@ -310,28 +416,15 @@ pub fn exec_ranksum(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     let sample = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
 
     session.r_returns_mut().clear();
-    let mut obs: Vec<(f64, GroupVal)> = Vec::new();
-    let mut groups: Vec<GroupVal> = Vec::new();
-    let is_numeric = |name: &str| {
-        let var = session.dataset().variable(name);
-        var.is_some_and(|v| v.storage_type().is_numeric())
-    };
-    for row in sample.rows() {
-        if !is_numeric(&var_name) {
-            continue;
-        }
-        let Some(x) = read_numeric(session, &var_name, row)? else {
-            continue;
-        };
-        let Some(g) = read_group_val(session, &by_name, row)? else {
-            continue;
-        };
-        if !groups.contains(&g) {
-            groups.push(g.clone());
-        }
-        obs.push((x, g));
+    let variable = session.dataset().variable(&var_name);
+    if variable.is_some_and(|var| var.storage_type().is_string()) {
+        return Err(SessionError::runtime(2000, "no observations"));
     }
-    groups.sort_by(GroupVal::cmp_key);
+    let GroupedNumbers {
+        groups,
+        numbers,
+        codes,
+    } = GroupedNumbers::read(session, &var_name, &by_name, sample.clone(), |_| Ok(()))?;
     let refused = match groups.len() {
         0 => return Err(SessionError::runtime(2000, "no observations")),
         1 => "1 group found, 2 required",
@@ -341,15 +434,14 @@ pub fn exec_ranksum(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     if !refused.is_empty() {
         return Err(SessionError::runtime(499, refused));
     }
-    let n = obs.len();
+    let n = numbers.len();
     if exact == Some(true) && n > 1000 {
         let what = "number of observations must be <= 1,000 for exact option";
         return Err(SessionError::runtime(459, what));
     }
     count_sort_in_sample(session, &sample, &var_name);
-    let vals: Vec<f64> = obs.iter().map(|(x, _)| *x).collect();
-    let (ranks, ties) = midranks(&vals);
-    let first: Vec<bool> = obs.iter().map(|(_, g)| *g == groups[0]).collect();
+    let (ranks, ties) = midranks(&numbers);
+    let first: Vec<bool> = codes.iter().map(|code| *code == 0).collect();
     let sum_obs: f64 = (ranks.iter().zip(&first))
         .filter_map(|(r, f)| f.then_some(r))
         .sum();
@@ -505,36 +597,22 @@ pub fn exec_kwallis(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     }
     let sample = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
 
-    let mut obs: Vec<(f64, GroupVal)> = Vec::new();
-    let mut groups: Vec<GroupVal> = Vec::new();
-    for row in sample.rows() {
-        let Some(x) = read_numeric(session, var_name, row)? else {
-            continue;
-        };
-        let Some(g) = read_group_val(session, &by_name, row)? else {
-            continue;
-        };
-        if !groups.contains(&g) {
-            groups.push(g.clone());
-        }
-        obs.push((x, g));
-    }
-    groups.sort_by(GroupVal::cmp_key);
+    let GroupedNumbers {
+        groups,
+        numbers,
+        codes,
+    } = GroupedNumbers::read(session, var_name, &by_name, sample, |_| Ok(()))?;
     if groups.len() < 2 {
         return Err(SessionError::runtime(2000, "insufficient groups"));
     }
-    let n = obs.len();
-    let nf = n as f64;
-    let vals: Vec<f64> = obs.iter().map(|(x, _)| *x).collect();
-    let (ranks, tie_sum) = midranks(&vals);
+    let nf = numbers.len() as f64;
+    let (ranks, tie_sum) = midranks(&numbers);
 
     let mut rank_sums = vec![0.0; groups.len()];
     let mut counts = vec![0usize; groups.len()];
-    for (idx, (_, g)) in obs.iter().enumerate() {
-        if let Some(gi) = groups.iter().position(|k| k == g) {
-            rank_sums[gi] += ranks[idx];
-            counts[gi] += 1;
-        }
+    for (&code, rank) in codes.iter().zip(&ranks) {
+        rank_sums[code as usize] += rank;
+        counts[code as usize] += 1;
     }
     let sum_sq_over_n: f64 = rank_sums
         .iter()
@@ -772,21 +850,11 @@ pub fn exec_median(session: &mut StataSession, rest: &str) -> Result<(), Session
     }
     let sample = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
 
-    let mut obs: Vec<(f64, GroupVal)> = Vec::new();
-    let mut groups: Vec<GroupVal> = Vec::new();
-    for row in sample.rows() {
-        let Some(x) = read_numeric(session, var_name, row)? else {
-            continue;
-        };
-        let Some(g) = read_group_val(session, &by_name, row)? else {
-            continue;
-        };
-        if !groups.contains(&g) {
-            groups.push(g.clone());
-        }
-        obs.push((x, g));
-    }
-    groups.sort_by(GroupVal::cmp_key);
+    let GroupedNumbers {
+        groups,
+        numbers,
+        codes,
+    } = GroupedNumbers::read(session, var_name, &by_name, sample, |_| Ok(()))?;
     match groups.len() {
         0 => return Err(SessionError::runtime(2000, "no observations")),
         1 => {
@@ -797,8 +865,8 @@ pub fn exec_median(session: &mut StataSession, rest: &str) -> Result<(), Session
         }
         _ => {}
     }
-    let mut sorted: Vec<f64> = obs.iter().map(|(x, _)| *x).collect();
-    sorted.sort_by(f64::total_cmp);
+    let mut sorted = numbers.clone();
+    sort_numbers(&mut sorted);
     let m = sorted.len();
     let med = if m % 2 == 1 {
         sorted[m / 2]
@@ -809,10 +877,8 @@ pub fn exec_median(session: &mut StataSession, rest: &str) -> Result<(), Session
     let mut above = vec![0.0; groups.len()];
     let mut below = vec![0.0; groups.len()];
     let mut used_n = 0.0;
-    for &(x, ref g) in &obs {
-        let Some(gi) = groups.iter().position(|k| k == g) else {
-            continue;
-        };
+    for (&code, x) in codes.iter().zip(&numbers) {
+        let gi = code as usize;
         match x.total_cmp(&med) {
             Ordering::Greater => {
                 above[gi] += 1.0;
@@ -863,7 +929,7 @@ pub fn exec_median(session: &mut StataSession, rest: &str) -> Result<(), Session
     let (mut p_exact, mut p1_exact) = (f64::NAN, f64::NAN);
     if exact && is_testable {
         // Stata deals the ties out one by one, in an order that depends on its sort.
-        if ties_mode == "split" && obs.iter().any(|&(x, _)| x == med) {
+        if ties_mode == "split" && numbers.contains(&med) {
             return Err(SessionError::not_implemented(
                 "median, exact medianties(split) with values at the median",
             ));
@@ -952,16 +1018,17 @@ pub fn exec_spearman(session: &mut StataSession, rest: &str) -> Result<(), Sessi
         session.r_returns_mut().clear();
         return Err(SessionError::runtime(102, "too few variables specified"));
     }
-    let mut mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
+    let rows = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
+    let mut used = UsedRows::new(rows, session.dataset().n_obs());
     let columns: Vec<&ColumnData> = (vars.iter())
         .filter_map(|v| Some(session.dataset().variable(v)?.data()))
         .collect();
     if !pairwise {
         for column in &columns {
-            column.unselect_missing(&mut mask);
+            used.unselect_missing(column);
         }
     }
-    let (pairs, counts) = rank_correlations(session.processors(), &columns, &mask);
+    let (pairs, counts) = rank_correlations(session.processors(), &columns, &used);
 
     let k = vars.len();
     let n_pairs = (k * (k - 1) / 2) as f64;
@@ -1137,6 +1204,13 @@ fn post_prtest_two(session: &mut StataSession, n1: f64, p1: f64, n2: f64, p2: f6
     ));
 }
 
+/// How many of the `numbers` are not NaN, and their sum.
+fn count_and_sum(numbers: &[f64]) -> (f64, f64) {
+    let given = numbers.iter().filter(|x| !x.is_nan());
+    let (n, sum) = given.fold((0_usize, 0.0), |(n, sum), x| (n + 1, sum + x));
+    (n as f64, sum)
+}
+
 /// Execute `prtest var == #p`, `prtest var, by(groupvar)`, or `prtest var1 == var2`.
 pub fn exec_prtest(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
     let (main, opts_raw) = split_options(rest);
@@ -1192,38 +1266,15 @@ pub fn exec_prtest(session: &mut StataSession, rest: &str) -> Result<(), Session
                 format!("variable {by_name} not found"),
             ));
         }
-        let mut groups: Vec<GroupVal> = Vec::new();
-        let mut pairs: Vec<(f64, GroupVal)> = Vec::new();
-        for row in sample.rows() {
-            let Some(v) = read_numeric(session, var_name, row)? else {
-                continue;
-            };
-            check_binary(v, var_name)?;
-            let Some(g) = read_group_val(session, &by_name, row)? else {
-                continue;
-            };
-            if !groups.contains(&g) {
-                groups.push(g.clone());
-            }
-            pairs.push((v, g));
-        }
-        groups.sort_by(GroupVal::cmp_key);
-        if groups.len() != 2 {
+        let check = |v| check_binary(v, var_name);
+        let grouped = GroupedNumbers::read(session, var_name, &by_name, sample, check)?;
+        if grouped.groups.len() != 2 {
             return Err(SessionError::runtime(
                 420,
                 format!("more or fewer than 2 groups found in {by_name}"),
             ));
         }
-        let g1_vals: Vec<f64> = pairs
-            .iter()
-            .filter(|(_, g)| g == &groups[0])
-            .map(|(v, _)| *v)
-            .collect();
-        let g2_vals: Vec<f64> = pairs
-            .iter()
-            .filter(|(_, g)| g == &groups[1])
-            .map(|(v, _)| *v)
-            .collect();
+        let (g1_vals, g2_vals) = (grouped.of_group(0), grouped.of_group(1));
         let n1 = g1_vals.len() as f64;
         let n2 = g2_vals.len() as f64;
         let p1 = g1_vals.iter().sum::<f64>() / n1;
@@ -1251,33 +1302,28 @@ pub fn exec_prtest(session: &mut StataSession, rest: &str) -> Result<(), Session
                 "prtest requires one right-hand variable",
             ));
         };
-        let mut s1 = 0.0;
-        let mut n1 = 0usize;
-        let mut s2 = 0.0;
-        let mut n2 = 0usize;
-        for row in sample.rows() {
-            if let Some(x) = read_numeric(session, v1, row)? {
-                check_binary(x, v1)?;
-                s1 += x;
-                n1 += 1;
-            }
-            if let Some(y) = read_numeric(session, v2, row)? {
-                check_binary(y, v2)?;
-                s2 += y;
-                n2 += 1;
-            }
+        let used = UsedRows::new(sample, session.dataset().n_obs());
+        let check = |x: f64, name: &str| match x.is_nan() {
+            true => Ok(()),
+            false => check_binary(x, name),
+        };
+        // The rows are checked one after the other: the first one with a wrong number says which
+        // variable the message names, and comes before a text variable `v2`.
+        let xs = numbers_at(session, v1, &used)?;
+        let ys = numbers_at(session, v2, &used).or_else(|refused| {
+            let first = used.places().next();
+            first.map_or(Ok(()), |(place, _)| check(xs[place], v1))?;
+            Err(refused)
+        })?;
+        for (&x, &y) in xs.iter().zip(&ys) {
+            check(x, v1)?;
+            check(y, v2)?;
         }
-        if n1 == 0 || n2 == 0 {
+        let [(n1, s1), (n2, s2)] = [xs, ys].map(|numbers| count_and_sum(&numbers));
+        if n1 == 0.0 || n2 == 0.0 {
             return Err(SessionError::runtime(2000, "no observations"));
         }
-        post_prtest_two(
-            session,
-            n1 as f64,
-            s1 / (n1 as f64),
-            n2 as f64,
-            s2 / (n2 as f64),
-            level,
-        );
+        post_prtest_two(session, n1, s1 / n1, n2, s2 / n2, level);
     } else {
         let p0 = match eval_scalar_expr(session, rhs_trim)? {
             StataScalar::Float(v) if v.is_finite() && (0.0..=1.0).contains(&v) => v,
@@ -1288,19 +1334,14 @@ pub fn exec_prtest(session: &mut StataSession, rest: &str) -> Result<(), Session
                 ));
             }
         };
-        let mut s1 = 0.0;
-        let mut n1 = 0usize;
-        for row in sample.rows() {
-            if let Some(x) = read_numeric(session, v1, row)? {
-                check_binary(x, v1)?;
-                s1 += x;
-                n1 += 1;
-            }
-        }
-        if n1 == 0 {
+        let used = UsedRows::new(sample, session.dataset().n_obs());
+        let xs = numbers_in(session, v1, &used)?;
+        xs.iter().try_for_each(|&x| check_binary(x, v1))?;
+        let (n1, s1) = count_and_sum(&xs);
+        if n1 == 0.0 {
             return Err(SessionError::runtime(2000, "no observations"));
         }
-        post_prtest_one(session, n1 as f64, s1 / (n1 as f64), p0, level);
+        post_prtest_one(session, n1, s1 / n1, p0, level);
     }
     Ok(())
 }
@@ -1549,12 +1590,14 @@ fn count_bitest(
     let [var_name] = vars.as_slice() else {
         return Err(invalid());
     };
-    let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
+    let sample = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
+    let used = UsedRows::new(sample, session.dataset().n_obs());
     // Black-box Stata 19.5: the weights are checked first, also where `varname` is missing.
-    let mut weights = vec![1.0; mask.len()];
+    let mut weights: Option<Vec<f64>> = None;
     if let Some(ast) = weight.map(|w| parse_expr(&w.expr)).transpose()? {
-        for (row, _) in mask.iter().enumerate().filter(|&(_, &on)| on) {
-            weights[row] = match eval_expr(&ast, session, Some(row))?.as_num()? {
+        let weights = weights.insert(used.map(|_| 0.0));
+        for (place, row) in used.places() {
+            weights[place] = match eval_expr(&ast, session, Some(row))?.as_num()? {
                 StataNum::Finite(w) if w < 0.0 => {
                     return Err(SessionError::runtime(402, "negative weights encountered"));
                 }
@@ -1571,16 +1614,11 @@ fn count_bitest(
     }
     let p = check_bitest_p(eval_scalar_expr(session, rhs.trim())?)?;
     let (mut n, mut k) = (0.0, 0.0);
-    let is_numeric = session
-        .dataset()
-        .variables()
-        .iter()
-        .any(|v| v.name == *var_name && v.storage_type().is_numeric());
-    for (row, _) in mask.iter().enumerate().filter(|&(_, &on)| on && is_numeric) {
-        let Some(value) = read_numeric(session, var_name, row)? else {
-            continue;
-        };
-        let w = weights[row];
+    let column = session.dataset().variable(var_name);
+    let column = column.filter(|var| var.storage_type().is_numeric());
+    let numbers = column.map_or_else(Vec::new, |var| used.values_or_nan(var.data()));
+    for (place, &value) in numbers.iter().enumerate().filter(|(_, x)| !x.is_nan()) {
+        let w = weights.as_ref().map_or(1.0, |weights| weights[place]);
         if value != 0.0 && value != 1.0 && w != 0.0 {
             return Err(SessionError::runtime(
                 450,
@@ -1717,49 +1755,16 @@ pub fn exec_ci(session: &mut StataSession, rest: &str) -> Result<(), SessionErro
     }
     let (var_raw, if_expr, in_range) = extract_if_in(&body)?;
     let vars = numeric_as_listed(session, &var_raw)?.0;
-    let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
+    let sample = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
     let w_ast = weight.as_ref().map(|w| parse_expr(&w.expr)).transpose()?;
-    let n_obs = session.dataset().n_obs();
+    let used = UsedRows::new(sample, session.dataset().n_obs());
 
     // Clear stale `r()` returns before computing so an empty sample never leaks prior commands.
     session.r_returns_mut().clear();
     let alpha = (100.0 - level) / 100.0;
     for vname in &vars {
-        let mut xs = Vec::new();
-        let mut ws = Vec::new();
-        for (row, &on) in mask.iter().enumerate().take(n_obs) {
-            if !on {
-                continue;
-            }
-            let Some(x) = read_numeric(session, vname, row)? else {
-                continue;
-            };
-            let w = if let Some(ast) = &w_ast {
-                match eval_expr(ast, session, Some(row))?.as_num()? {
-                    StataNum::Finite(wv) if wv > 0.0 => {
-                        if w_kind == Some(WeightKind::Frequency) && (wv - wv.round()).abs() > 1e-12
-                        {
-                            return Err(SessionError::runtime(
-                                401,
-                                "may not use noninteger frequency weights",
-                            ));
-                        }
-                        wv
-                    }
-                    StataNum::Finite(0.0) => {
-                        continue;
-                    }
-                    StataNum::Finite(_) => {
-                        return Err(SessionError::runtime(402, "negative weights encountered"));
-                    }
-                    _ => continue,
-                }
-            } else {
-                1.0
-            };
-            xs.push(x);
-            ws.push(w);
-        }
+        let weight = w_kind.zip(w_ast.as_ref());
+        let (xs, ws) = weighted_numbers(session, vname, &used, weight)?;
         let n_eff: f64 = if w_kind == Some(WeightKind::Frequency) {
             ws.iter().sum()
         } else {
@@ -2010,46 +2015,13 @@ pub fn exec_ameans(session: &mut StataSession, rest: &str) -> Result<(), Session
     let w_kind = weight.as_ref().map(|w| w.kind);
     let (var_raw, if_expr, in_range) = extract_if_in(&body)?;
     let vars = numeric_as_listed(session, &var_raw)?.0;
-    let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
-    let n_obs = session.dataset().n_obs();
+    let sample = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
+    let used = UsedRows::new(sample, session.dataset().n_obs());
 
     session.r_returns_mut().clear();
     for vname in &vars {
-        let mut raw_xs = Vec::new();
-        let mut ws = Vec::new();
-        for (row, &on) in mask.iter().enumerate().take(n_obs) {
-            if !on {
-                continue;
-            }
-            let Some(x) = read_numeric(session, vname, row)? else {
-                continue;
-            };
-            let w = if let Some(ast) = &w_ast {
-                match eval_expr(ast, session, Some(row))?.as_num()? {
-                    StataNum::Finite(wv) if wv > 0.0 => {
-                        if w_kind == Some(WeightKind::Frequency) && (wv - wv.round()).abs() > 1e-12
-                        {
-                            return Err(SessionError::runtime(
-                                401,
-                                "may not use noninteger frequency weights",
-                            ));
-                        }
-                        wv
-                    }
-                    StataNum::Finite(0.0) => {
-                        continue;
-                    }
-                    StataNum::Finite(_) => {
-                        return Err(SessionError::runtime(402, "negative weights encountered"));
-                    }
-                    _ => continue,
-                }
-            } else {
-                1.0
-            };
-            raw_xs.push(x);
-            ws.push(w);
-        }
+        let weight = w_kind.zip(w_ast.as_ref());
+        let (raw_xs, ws) = weighted_numbers(session, vname, &used, weight)?;
         // `add(#) only`: only shift when the variable contains non-positive observations.
         let shift = if only && raw_xs.iter().all(|&x| x > 0.0) {
             0.0
@@ -2356,22 +2328,16 @@ pub fn exec_swilk(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     }
     let (var_raw, if_expr, in_range) = extract_if_in(main)?;
     let vars = resolve_varlist_as_listed(session.dataset(), var_raw.trim(), false)?;
-    let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
-    let n_obs = session.dataset().n_obs();
+    let selection = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
+    let used = UsedRows::new(selection, session.dataset().n_obs());
 
     for vname in &vars {
-        let mut xs = Vec::new();
+        // Black-box Stata 19.5: a string variable counts as one without values.
         let variable = session.dataset().variable(vname);
-        let numeric = variable.is_some_and(|v| v.storage_type().is_numeric());
-        for (row, &on) in mask.iter().enumerate().take(n_obs) {
-            // Black-box Stata 19.5: a string variable counts as one without values.
-            if !on || !numeric {
-                continue;
-            }
-            if let Some(x) = read_numeric(session, vname, row)? {
-                xs.push(x);
-            }
-        }
+        let xs = match variable.is_some_and(|v| v.storage_type().is_numeric()) {
+            true => numbers_in(session, vname, &used)?,
+            false => Vec::new(),
+        };
         let (w, v_stat, z, p) = match xs.len() {
             0..=2 => (f64::NAN, f64::NAN, f64::NAN, f64::NAN),
             _ => shapiro_wilk(&xs, noties)?,
@@ -2480,31 +2446,18 @@ pub fn exec_sdtest(session: &mut StataSession, rest: &str) -> Result<(), Session
         let [bname] = bvars.as_slice() else {
             return Err(SessionError::runtime(103, "by() requires one variable"));
         };
-        let mut groups: std::collections::BTreeMap<GroupVal, Vec<f64>> =
-            std::collections::BTreeMap::new();
-        let mut all_vals = Vec::new();
-        for row in sample.rows() {
-            let (Some(x), Some(g)) = (
-                read_numeric(session, vname, row)?,
-                read_group_val(session, bname, row)?,
-            ) else {
-                continue;
-            };
-            groups.entry(g).or_default().push(x);
-            all_vals.push(x);
-        }
-        if groups.len() != 2 {
+        let grouped = GroupedNumbers::read(session, vname, bname, sample, |_| Ok(()))?;
+        let found = grouped.groups.len();
+        if found != 2 {
             return Err(SessionError::runtime(
                 420,
-                format!("2 groups found, 2 required (found {})", groups.len()),
+                format!("2 groups found, 2 required (found {found})"),
             ));
         }
-        let mut it = groups.into_values();
-        let g1 = it.next().unwrap();
-        let g2 = it.next().unwrap();
+        let (g1, g2) = (grouped.of_group(0), grouped.of_group(1));
         let (_, sd1) = sample_mean_sd(&g1);
         let (_, sd2) = sample_mean_sd(&g2);
-        let (_, sd_all) = sample_mean_sd(&all_vals);
+        let (_, sd_all) = sample_mean_sd(&grouped.numbers);
         return post_sdtest_two(session, g1.len(), sd1, g2.len(), sd2, sd_all);
     }
 
@@ -2522,16 +2475,9 @@ pub fn exec_sdtest(session: &mut StataSession, rest: &str) -> Result<(), Session
         && rhs_vars.len() == 1
     {
         let v2 = &rhs_vars[0];
-        let mut xs1 = Vec::new();
-        let mut xs2 = Vec::new();
-        for row in sample.rows() {
-            if let Some(x) = read_numeric(session, v1, row)? {
-                xs1.push(x);
-            }
-            if let Some(y) = read_numeric(session, v2, row)? {
-                xs2.push(y);
-            }
-        }
+        let used = UsedRows::new(sample, session.dataset().n_obs());
+        let mut xs1 = numbers_in(session, v1, &used)?;
+        let mut xs2 = numbers_in(session, v2, &used)?;
         let (_, sd1) = sample_mean_sd(&xs1);
         let (_, sd2) = sample_mean_sd(&xs2);
         let (n1, n2) = (xs1.len(), xs2.len());
@@ -2550,12 +2496,8 @@ pub fn exec_sdtest(session: &mut StataSession, rest: &str) -> Result<(), Session
             ));
         }
     };
-    let mut xs = Vec::new();
-    for row in sample.rows() {
-        if let Some(x) = read_numeric(session, v1, row)? {
-            xs.push(x);
-        }
-    }
+    let used = UsedRows::new(sample, session.dataset().n_obs());
+    let xs = numbers_in(session, v1, &used)?;
     if xs.len() < 2 {
         return Err(SessionError::runtime(2001, "insufficient observations"));
     }
@@ -2734,48 +2676,48 @@ pub fn exec_oneway(session: &mut StataSession, rest: &str) -> Result<(), Session
         std::collections::BTreeMap::new();
     let mut raw_n = 0usize;
     let mut sum_w = 0.0;
-    for row in sample.rows() {
-        let Some(y) = read_numeric(session, y_var, row)? else {
-            continue;
-        };
-        let g = match read_group_val(session, g_var, row)? {
-            Some(gv) => OnewayGroup::Present(gv),
-            None if include_missing => {
-                let code = session
-                    .dataset()
-                    .variable(g_var)
-                    .and_then(|v| v.data().get(row))
-                    .map(|val| match val {
-                        StataValue::Numeric(StataNum::Missing(m)) => m,
-                        _ => crate::session::StataMissing::Dot,
-                    })
-                    .unwrap_or(crate::session::StataMissing::Dot);
-                OnewayGroup::Missing(code)
-            }
-            None => continue,
-        };
-        let w = if let Some(ast) = &w_ast {
-            match eval_expr(ast, session, Some(row))? {
-                StataValue::Numeric(StataNum::Finite(v)) if v.is_finite() => {
-                    if is_fw && (v < 0.0 || (v - v.round()).abs() > 1e-12) {
-                        return Err(SessionError::runtime(
-                            401,
-                            "may not use noninteger frequency weights",
-                        ));
+    let data = session.dataset();
+    let mut used = UsedRows::new(sample, data.n_obs());
+    let numbers = numbers_at(session, y_var, &used)?;
+    if let Some(group) = data.variable_index(g_var).filter(|_| used.any()) {
+        let column = data.variables()[group].data();
+        used.unselect_nan(&numbers);
+        if !include_missing {
+            used.unselect_missing(column);
+        }
+        let mut pairs: Vec<(f64, f64)> = numbers.iter().map(|&y| (y, 1.0)).collect();
+        if let Some(ast) = &w_ast {
+            for (place, row) in used.places() {
+                pairs[place].1 = match eval_expr(ast, session, Some(row))? {
+                    StataValue::Numeric(StataNum::Finite(v)) if v.is_finite() => {
+                        if is_fw && (v < 0.0 || (v - v.round()).abs() > 1e-12) {
+                            return Err(SessionError::runtime(
+                                401,
+                                "may not use noninteger frequency weights",
+                            ));
+                        }
+                        if v > 0.0 { v } else { f64::NAN }
                     }
-                    if v <= 0.0 {
-                        continue;
-                    }
-                    v
-                }
-                _ => continue,
+                    _ => f64::NAN,
+                };
             }
-        } else {
-            1.0
-        };
-        groups.entry(g).or_default().push((y, w));
-        raw_n += 1;
-        sum_w += w;
+            // Rows without a weight do not count.
+            let weights: Vec<f64> = pairs.iter().map(|pair| pair.1).collect();
+            used.unselect_nan(&weights);
+        }
+        for (place, _) in used.places() {
+            raw_n += 1;
+            sum_w += pairs[place].1;
+        }
+        let levels = used.levels(data, group, session.processors());
+        for (&row, pairs) in levels.first_rows.iter().zip(levels.parted(&pairs)) {
+            let group = match (read_group_val(session, g_var, row)?, column.get_num(row)) {
+                (Some(group), _) => OnewayGroup::Present(group),
+                (None, Some(StataNum::Missing(code))) => OnewayGroup::Missing(code),
+                (None, _) => OnewayGroup::Missing(StataMissing::Dot),
+            };
+            groups.insert(group, pairs);
+        }
     }
     crate::estimation::sample::refuse_random_sample(session, &before, "oneway")?;
     let n_eff = if is_fw { sum_w } else { raw_n as f64 };
@@ -2878,6 +2820,10 @@ pub fn exec_oneway(session: &mut StataSession, rest: &str) -> Result<(), Session
             obs: n,
         }
     };
+    // All that follows is the text.
+    if !session.output_enabled() {
+        return Ok(());
+    }
     let data = session.dataset();
     let var_of = |name: &str| data.variable(name);
     let title = |name: &str| match var_of(name).and_then(|v| v.label.as_deref()) {
@@ -3013,13 +2959,27 @@ pub fn exec_signtest(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     let rhs_ast = parse_expr(rhs_raw.trim())?;
     let sample = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
 
+    let mut used = UsedRows::new(sample, session.dataset().n_obs());
+    let numbers = numbers_at(session, v1, &used)?;
+    used.unselect_nan(&numbers);
+    let rows = || used.places().map(|(_, row)| row);
+    // An expression that draws numbers, adds up or can fail is computed row by row.
+    let bound = BoundNumExpr::compile(&rhs_ast, session, None, false);
+    let compared: Vec<StataNum> = match bound.filter(|bound| !bound.has_running_sum()) {
+        Some(BoundNumExpr::Const(value)) => vec![value; rows().count()],
+        Some(bound) => values_in_rows(&bound, &BoundEvalCtx::from_session(session), rows()),
+        None => {
+            let value = |row| match eval_expr(&rhs_ast, session, Some(row))? {
+                StataValue::Numeric(value) => Ok(value),
+                _ => Ok(StataNum::Missing(StataMissing::Dot)),
+            };
+            rows().map(value).collect::<Result<_, SessionError>>()?
+        }
+    };
+
     let (mut n_pos, mut n_neg, mut n_tie) = (0u64, 0u64, 0u64);
-    for row in sample.rows() {
-        let Some(x) = read_numeric(session, v1, row)? else {
-            continue;
-        };
-        let StataValue::Numeric(StataNum::Finite(y)) = eval_expr(&rhs_ast, session, Some(row))?
-        else {
+    for ((place, _), y) in used.places().zip(compared) {
+        let (x, Some(y)) = (numbers[place], y.finite()) else {
             continue;
         };
         if x > y {

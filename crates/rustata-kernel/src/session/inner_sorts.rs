@@ -9,15 +9,110 @@
 //! sets shows how many numbers it took. A sort of rows that are in order takes none, any other
 //! sort two for each row.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use super::StataSession;
+use crate::commands::{RowSelection, SelectedRows};
 use crate::dataset::{ColumnData, StataDataset, StataNum, StataVariable};
+
+/// A question whose answer needs a look at every row of some columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Question {
+    /// Whether the rows are in ascending order by the columns.
+    Rise,
+    /// Whether they are in order by the columns behind this many once they are sorted by those.
+    RiseAfter(usize),
+    /// Whether the first column has as many rows for each of its values, and the second none
+    /// without a value.
+    Balanced,
+    /// The row that is last in the order of the columns.
+    Last,
+    /// How many different values the columns have.
+    Levels,
+    /// Which of the columns the first collinearity check of `xtreg, re` keeps: one bit for each.
+    Independent,
+}
+
+struct Answer {
+    question: Question,
+    /// The tokens of the exact cells of the columns, see [`StataVariable::cells_epoch`].
+    cells: Vec<u64>,
+    answer: usize,
+}
+
+/// Fewer rows are looked at again.
+const MANY_ROWS: usize = 1024;
+const MOST_ANSWERS: usize = 32;
+
+thread_local! {
+    /// The last answers, the one that was asked for last in front. Commands in a loop over groups
+    /// ask the same about the same data each time. An answer is found by the tokens of the cells
+    /// alone: every change of a cell and every move of a row renews them, no other data have them,
+    /// and a copy that shares them has the same cells.
+    static ANSWERS: RefCell<Vec<Answer>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The answer to `question` about variables of `data`, from `find` only if it is not known yet.
+pub(crate) fn remembered(
+    data: &StataDataset,
+    question: Question,
+    columns: &[usize],
+    find: impl FnOnce() -> usize,
+) -> usize {
+    recall(data, question, columns).unwrap_or_else(|| {
+        let answer = find();
+        remember(data, question, columns, answer);
+        answer
+    })
+}
+
+/// The answer to `question` about variables of `data` if it is known.
+pub(crate) fn recall(data: &StataDataset, question: Question, columns: &[usize]) -> Option<usize> {
+    if data.n_obs() < MANY_ROWS {
+        return None;
+    }
+    let cells = || columns.iter().map(|&k| data.variables()[k].cells_epoch());
+    ANSWERS.with_borrow_mut(|answers| {
+        let is_it =
+            |known: &Answer| known.question == question && known.cells.iter().copied().eq(cells());
+        let place = answers.iter().position(is_it)?;
+        answers[..=place].rotate_right(1);
+        Some(answers[0].answer)
+    })
+}
+
+/// Keeps the `answer` to a question that [`recall`] did not know.
+pub(crate) fn remember(data: &StataDataset, question: Question, columns: &[usize], answer: usize) {
+    if data.n_obs() < MANY_ROWS {
+        return;
+    }
+    let cells = columns.iter().map(|&k| data.variables()[k].cells_epoch());
+    let answer = Answer {
+        question,
+        cells: cells.collect(),
+        answer,
+    };
+    ANSWERS.with_borrow_mut(|answers| {
+        answers.truncate(MOST_ANSWERS - 1);
+        answers.insert(0, answer);
+    });
+}
 
 impl StataSession {
     /// A sort of all rows by the variables `keys`.
     pub(crate) fn inner_sort(&self, keys: &[usize]) {
-        self.inner_sort_of(self.dataset(), keys);
+        if !self.rows_rise(keys) {
+            self.skip_sort(self.dataset().n_obs());
+        }
+    }
+
+    /// Whether the rows are in ascending order by the variables `keys`.
+    pub(crate) fn rows_rise(&self, keys: &[usize]) -> bool {
+        let data = self.dataset();
+        let look = || usize::from(data.rows_in_order(keys, self.processors()));
+        data.is_verified_sorted_by_indices(keys)
+            || remembered(data, Question::Rise, keys, look) != 0
     }
 
     /// [`Self::inner_sort`] of other data than those in memory.
@@ -46,17 +141,22 @@ impl StataSession {
 
     /// Whether the rows are in ascending order by `keys` once they are sorted by `before`.
     pub(crate) fn in_order_after(&self, before: &[usize], keys: &[usize]) -> bool {
-        let data = self.dataset();
-        let threads = self.processors();
-        if before.is_empty() || data.rows_in_order(before, threads) {
-            return data.rows_in_order(keys, threads);
+        if before.is_empty() || self.rows_rise(before) {
+            return self.rows_rise(keys);
         }
-        let rows = data.group_all_rows_sorted_with_threads(before, threads);
-        let columns: Vec<&ColumnData> = keys.iter().map(|&k| data.variables()[k].data()).collect();
-        rows.row_order().windows(2).all(|pair| {
-            let by_key = columns.iter().map(|key| key.cmp_rows(pair[0], pair[1]));
-            by_key.fold(Ordering::Equal, Ordering::then).is_le()
-        })
+        let data = self.dataset();
+        let look = || {
+            let rows = data.group_all_rows_sorted_with_threads(before, self.processors());
+            let columns = keys.iter().map(|&k| data.variables()[k].data());
+            let columns: Vec<&ColumnData> = columns.collect();
+            let rise = rows.row_order().windows(2).all(|pair| {
+                let by_key = columns.iter().map(|key| key.cmp_rows(pair[0], pair[1]));
+                by_key.fold(Ordering::Equal, Ordering::then).is_le()
+            });
+            usize::from(rise)
+        };
+        let question = Question::RiseAfter(before.len());
+        remembered(data, question, &[before, keys].concat(), look) != 0
     }
 
     /// A sort of all rows by a computed variable, missing in the rows out of the sample.
@@ -68,16 +168,33 @@ impl StataSession {
     /// A sort of all rows by the variables `names`, missing in the rows that are not `kept`. Texts
     /// that are missing come last, too, as in the numbers of `egen group()`.
     pub(crate) fn inner_sort_of_kept(&self, kept: &[bool], names: &[String]) {
+        self.inner_sort_of_rows(kept.len(), SelectedRows::Flags(kept, 0), names);
+    }
+
+    /// [`Self::inner_sort_of_kept`] by the rows that are kept, in ascending order.
+    pub(crate) fn inner_sort_of_rows(
+        &self,
+        all: usize,
+        kept: impl IntoIterator<Item = usize>,
+        names: &[String],
+    ) {
         let data = self.dataset();
         let keys = self.indices_of(names);
         let columns: Vec<&ColumnData> = keys.iter().map(|&k| data.variables()[k].data()).collect();
-        self.inner_sort_by(kept.len(), |a, b| match (kept[a], kept[b]) {
-            (true, true) => {
-                let by_key = columns.iter().map(|column| column.cmp_rows(a, b));
-                by_key.fold(Ordering::Equal, Ordering::then)
-            }
-            (a, b) => b.cmp(&a),
+        // They have to stand in front of all others.
+        let in_order = kept.into_iter().enumerate().all(|(place, row)| {
+            let by_key = || columns.iter().map(|column| column.cmp_rows(row - 1, row));
+            row == place && (row == 0 || by_key().fold(Ordering::Equal, Ordering::then).is_le())
         });
+        if !in_order {
+            self.skip_sort(all);
+        }
+    }
+
+    /// [`Self::inner_value_sort`] of the numbers of a column in some rows, without missing ones.
+    pub(crate) fn inner_number_sort(&self, column: &ColumnData, rows: &RowSelection) {
+        let values = rows.rows().filter_map(|row| column.get_num(row));
+        self.inner_value_sort(values.filter_map(StataNum::finite));
     }
 
     /// A sort of `rows` rows by something that is no variable: `compare` says how two rows compare.
@@ -104,17 +221,14 @@ impl StataSession {
     /// The sort that `summarize, detail`, `encode` and others do for the values of their sample. It
     /// takes half as many numbers, and none for values that never fall or never rise.
     pub(crate) fn inner_value_sort<T: PartialOrd>(&self, values: impl IntoIterator<Item = T>) {
-        let run = Run::of(values);
-        if !run.rises && !run.falls {
-            self.skip_sort(run.count / 2);
-        }
+        self.skip_sort(Run::of(values).numbers_of_sort());
     }
 
     /// `lpoly` sorts the rows by x and then the values of x in the sample.
     pub(crate) fn count_lpoly_sorts(&self, kept: &[bool], x: &str) {
         self.inner_sort_of_kept(kept, &[x.to_string()]);
         if let Some(x) = self.dataset().variable(x) {
-            let rows = (0..kept.len()).filter(|&row| kept[row]);
+            let rows = SelectedRows::Flags(kept, 0);
             let values = rows.filter_map(|row| x.data().get_num(row).and_then(StataNum::finite));
             self.inner_value_sort(values);
         }
@@ -134,6 +248,9 @@ impl StataSession {
         let rows = data.n_obs();
         let in_order = |keys: &&&[usize]| data.rows_in_order(keys, self.processors());
         let sorts = &sorts[sorts.iter().take_while(in_order).count()..];
+        // A sort by nothing never has work.
+        let last = sorts.iter().rposition(|keys| !keys.is_empty());
+        let sorts = &sorts[..last.map_or(0, |last| last + 1)];
         let Some((last, others)) = sorts.split_last() else {
             return;
         };
@@ -162,6 +279,15 @@ pub(crate) struct Run {
 }
 
 impl Run {
+    /// How many numbers [`StataSession::inner_value_sort`] takes for these values.
+    pub(crate) fn numbers_of_sort(&self) -> usize {
+        if self.rises || self.falls {
+            0
+        } else {
+            self.count / 2
+        }
+    }
+
     pub(crate) fn of<T: PartialOrd>(values: impl IntoIterator<Item = T>) -> Self {
         // Missing values are not among them.
         Self::by(values, |a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal))
@@ -178,7 +304,8 @@ impl Run {
             falls: true,
         };
         let mut before = None;
-        for value in values {
+        let mut values = values.into_iter();
+        for value in values.by_ref() {
             if let Some(before) = &before {
                 let order = compare(before, &value);
                 run.rises &= order.is_le();
@@ -186,7 +313,12 @@ impl Run {
             }
             before = Some(value);
             run.count += 1;
+            if !run.rises && !run.falls {
+                break;
+            }
         }
+        // Whatever comes now, the course does not change any more.
+        run.count += values.count();
         run
     }
 }
@@ -250,4 +382,95 @@ pub(crate) fn sort_keys(
         debug_assert!(added.is_ok(), "a key has another number of rows");
     }
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataset::{PackedLong, StataValue};
+
+    /// Every way to change the data has to renew the answers.
+    #[test]
+    fn a_known_order_does_not_outlive_a_change_of_the_data() {
+        let mut state = 3_u64;
+        let mut below = move |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let long = |cells: Vec<i32>| {
+            let cells: Vec<PackedLong> = cells.into_iter().map(PackedLong::finite).collect();
+            ColumnData::Long(cells.into())
+        };
+        let mut session = StataSession::new(".");
+        let mut answers = [0; 2];
+        for _ in 0..40 {
+            let rows = MANY_ROWS + below(50);
+            let mut data = StataDataset::with_obs(rows);
+            let rising = (0..rows as i32).map(|row| row / 7).collect();
+            data.add_variable(StataVariable::new("a", long(rising)))
+                .unwrap();
+            let other = (0..rows).map(|row| row as i32 % 7).collect();
+            data.add_variable(StataVariable::new("b", long(other)))
+                .unwrap();
+            session.set_dataset(data);
+            let kept = session.dataset().clone();
+            for _ in 0..60 {
+                let rows = session.dataset().n_obs();
+                let row = below(rows);
+                let data = session.dataset_mut();
+                match below(9) {
+                    0 | 1 => {
+                        let value = StataValue::Numeric(StataNum::Finite(below(150) as f64));
+                        data.set_cell(["a", "b"][below(2)], row, value).unwrap();
+                    }
+                    2 => {
+                        let mut order: Vec<usize> = (0..rows).collect();
+                        order.swap(row, 0);
+                        data.permute_rows(&order).unwrap();
+                    }
+                    3 => {
+                        let order = data.sort_order_for_keys(&[0, 1], 0, rows);
+                        if let Some(order) = order {
+                            data.permute_rows(&order).unwrap();
+                        }
+                    }
+                    4 if rows > MANY_ROWS => {
+                        let keep: Vec<bool> = (0..rows).map(|at| at != row).collect();
+                        data.retain_rows(&keep).unwrap();
+                    }
+                    5 => data.set_obs(rows + 1).unwrap(),
+                    6 => {
+                        let names = [["a", "b"], ["b", "a"]][below(2)].map(String::from);
+                        data.reorder_variables(&names).unwrap();
+                    }
+                    7 => session.set_dataset(kept.clone()),
+                    _ => {}
+                }
+                let data = session.dataset();
+                let column = |k: &usize| data.variables()[*k].data();
+                let rises = |keys: &[usize], order: &[usize]| {
+                    order.windows(2).all(|two| {
+                        let by_key = keys.iter().map(|k| column(k).cmp_rows(two[0], two[1]));
+                        by_key.fold(Ordering::Equal, Ordering::then).is_le()
+                    })
+                };
+                let stand: Vec<usize> = (0..data.n_obs()).collect();
+                for keys in [&[0][..], &[1], &[0, 1], &[1, 0]] {
+                    let expected = rises(keys, &stand);
+                    assert_eq!(session.rows_rise(keys), expected);
+                    answers[usize::from(expected)] += 1;
+                }
+                let mut order = stand;
+                order.sort_by(|&a, &b| column(&0).cmp_rows(a, b));
+                assert_eq!(session.in_order_after(&[0], &[1]), rises(&[1], &order));
+                assert_eq!(
+                    session.in_order_after(&[0], &[0, 1]),
+                    rises(&[0, 1], &order)
+                );
+            }
+        }
+        assert!(answers.iter().all(|&count| count > 500), "{answers:?}");
+    }
 }

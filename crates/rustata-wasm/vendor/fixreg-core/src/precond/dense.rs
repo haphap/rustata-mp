@@ -14,13 +14,12 @@ use faer::linalg::cholesky::ldlt::factor::{LdltRegularization, cholesky_in_place
 use faer::linalg::cholesky::ldlt::solve::{solve_in_place_scratch, solve_in_place_with_conj};
 use faer::{Conj, Mat, Par};
 use rayon::prelude::*;
-use std::ops::Range;
 
-use super::SOLVE_COLS;
+use super::{Call, Calls};
 use super::sparse_chol::SparseChol;
 use crate::error::RfError;
 use crate::operator::Csr;
-use crate::par::Pool;
+use crate::par::{Pool, held};
 
 /// Relative pivot below which a coordinate is grounded (unit-diagonal scale).
 pub const PIVOT_TOL: f64 = 1e-10;
@@ -105,6 +104,18 @@ impl Dense {
         &self.keep
     }
 
+    pub fn bytes(&self) -> usize {
+        let of_factor = match &self.f {
+            Factor::Dense { scale, l } => held(scale) + 8 * l.col_stride().unsigned_abs() * l.ncols(),
+            Factor::Sparse(f) => f.bytes(),
+        };
+        held(&self.keep) + of_factor
+    }
+
+    pub fn is_sparse(&self) -> bool {
+        matches!(self.f, Factor::Sparse(_))
+    }
+
     /// Shape of the factorization, for cost models (it does not change with the weights).
     pub fn work(&self) -> SmallWork {
         match &self.f {
@@ -114,7 +125,7 @@ impl Dense {
     }
 
     /// z[0..m_s] = S_SS^+ r[0..m_s] (both row-major with `w` columns; redundant rows get 0).
-    pub fn apply(&self, r: &[f64], z: &mut [f64], ms: usize, w: usize, pool: &Pool) {
+    pub fn apply(&self, r: &[f64], z: &mut [f64], ms: usize, w: usize, calls: &Calls, pool: &Pool) {
         z[..ms * w].iter_mut().for_each(|v| *v = 0.0);
         let k = self.keep.len();
         if k == 0 {
@@ -122,39 +133,70 @@ impl Dense {
         }
         match &self.f {
             Factor::Dense { scale, l } => {
-                let mut rhs = Mat::<f64>::from_fn(k, w, |i, j| r[self.keep[i] as usize * w + j] * scale[i]);
                 let par = par_for(k, pool);
-                pool.install(|| {
-                    let mut buf = MemBuffer::new(solve_in_place_scratch::<f64>(k, w, par));
-                    solve_in_place_with_conj(l.as_ref(), l.diagonal(), Conj::No, rhs.as_mut(), par, MemStack::new(&mut buf));
-                });
-                for (i, &c) in self.keep.iter().enumerate() {
-                    for j in 0..w {
-                        z[c as usize * w + j] = rhs[(i, j)] * scale[i];
+                // All calls have as many columns.
+                let width = calls.dense.first().map_or(0, |c| c.cols.len());
+                let room = || (Mat::<f64>::zeros(k, width), MemBuffer::new(solve_in_place_scratch::<f64>(k, width, par)));
+                let solve = |call: &Call, (rhs, buf): &mut (Mat<f64>, MemBuffer)| {
+                    for (j, &col) in call.cols.iter().enumerate() {
+                        let values = self.keep.iter().zip(scale).map(|(&i, s)| r[i as usize * w + col] * s);
+                        rhs.col_as_slice_mut(j).iter_mut().zip(values).for_each(|(x, v)| *x = v);
                     }
+                    solve_in_place_with_conj(l.as_ref(), l.diagonal(), Conj::No, rhs.as_mut(), par, MemStack::new(buf));
+                };
+                // Small factors are solved sooner than several threads are awake.
+                if calls.dense.len() > 1 && k >= SPARSE_MIN_K && pool.threads() > 1 {
+                    let sols: Vec<Mat<f64>> = pool.install(|| {
+                        let one = |call: &Call| {
+                            let mut room = room();
+                            solve(call, &mut room);
+                            room.0
+                        };
+                        calls.dense.par_iter().map(one).collect()
+                    });
+                    calls.dense.iter().zip(&sols).for_each(|(call, sol)| self.put(call, sol, scale, z, w));
+                } else {
+                    pool.install(|| {
+                        let mut room = room();
+                        for call in &calls.dense {
+                            solve(call, &mut room);
+                            self.put(call, &room.0, scale, z, w);
+                        }
+                    });
                 }
             }
             Factor::Sparse(f) => {
                 // Column groups of SOLVE_COLS solved sequentially in concurrent tasks (the
                 // grouping, hence the bits, does not depend on the thread count).
-                let groups: Vec<Range<usize>> = (0..w.div_ceil(SOLVE_COLS)).map(|c| c * SOLVE_COLS..((c + 1) * SOLVE_COLS).min(w)).collect();
                 let sols: Vec<Mat<f64>> = pool.install(|| {
-                    groups
+                    calls
+                        .sparse
                         .par_iter()
-                        .map(|cols| {
-                            let mut rhs = Mat::<f64>::from_fn(k, cols.len(), |i, j| r[self.keep[i] as usize * w + cols.start + j]);
+                        .map(|call| {
+                            let mut rhs = Mat::<f64>::from_fn(k, call.cols.len(), |i, j| r[self.keep[i] as usize * w + call.cols[j]]);
                             f.solve(&mut rhs);
                             rhs
                         })
                         .collect()
                 });
-                for (cols, sol) in groups.iter().zip(&sols) {
+                for (call, sol) in calls.sparse.iter().zip(&sols) {
                     for (i, &c) in self.keep.iter().enumerate() {
-                        for (j, col) in cols.clone().enumerate() {
+                        for (j, col) in call.results() {
                             z[c as usize * w + col] = sol[(i, j)];
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+impl Dense {
+    /// The solutions of a call, to their places in `z`.
+    fn put(&self, call: &Call, sol: &Mat<f64>, scale: &[f64], z: &mut [f64], w: usize) {
+        for (j, col) in call.results() {
+            for ((&c, s), v) in self.keep.iter().zip(scale).zip(sol.col_as_slice(j)) {
+                z[c as usize * w + col] = v * s;
             }
         }
     }
@@ -204,6 +246,7 @@ fn sparse_factor(a: &[f64], ms: usize, keep: &[u32], pool: &Pool) -> Result<Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::absorber::Part;
     use crate::par::with_pool;
 
     #[test]
@@ -221,7 +264,7 @@ mod tests {
             let d = Dense::factor(&a, ms, &[false; 5], pool).unwrap();
             let r = [1.0, -3.0, 2.0, 0.7, -0.7];
             let mut z = [0.0; 5];
-            d.apply(&r, &mut z, ms, 1, pool);
+            d.apply(&r, &mut z, ms, 1, &Calls::new(&Part::all(1), false), pool);
             for i in 0..ms {
                 let s: f64 = (0..ms).map(|j| a[i * ms + j] * z[j]).sum();
                 assert!((s - r[i]).abs() < 1e-12, "row {i}: {s} vs {} (z = {z:?})", r[i]);
@@ -261,7 +304,7 @@ mod tests {
             let d = Dense::factor(&a, ms, &vec![false; ms], pool).unwrap();
             assert!(matches!(d.f, Factor::Sparse(_)));
             let mut z = vec![0.0; ms];
-            d.apply(&r, &mut z, ms, 1, pool);
+            d.apply(&r, &mut z, ms, 1, &Calls::new(&Part::all(1), false), pool);
             for i in 0..ms {
                 let s: f64 = (0..ms).map(|j| a[i * ms + j] * z[j]).sum();
                 assert!((s - r[i]).abs() < 1e-9, "row {i}: {s} vs {}", r[i]);

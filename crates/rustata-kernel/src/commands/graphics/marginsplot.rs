@@ -756,16 +756,13 @@ pub fn exec_marginsplot(session: &mut StataSession, rest: &str) -> Result<(), Se
                 view: None,
                 smooth: SmoothOptions::default(),
                 yaxis: vec![1],
-                has_other_x: false,
+                xaxis: vec![1],
                 // marginsplot draws its own sideways layers.
                 horizontal: false,
                 vertical: false,
                 nodropbase: false,
-                fill_color: None,
-                line_color: None,
                 line_width: None,
                 line_pattern: None,
-                fill_opacity: None,
             };
             lines.push(yx_layer(
                 shown,

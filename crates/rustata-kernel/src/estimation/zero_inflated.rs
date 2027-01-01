@@ -7,20 +7,23 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
+use faer::traits::pulp::{Arch, Simd, WithSimd};
+use rustata_mata::vmath;
 use statrs::function::gamma::{gamma_lr, gamma_ur, ln_gamma};
 
 use crate::commands::{extract_if_in, resolve_varlist, resolve_varlist_repeats, split_options};
 use crate::dataset::StataDataset;
 use crate::estimation::count_censored::{
-    build_offset_vec, compute_vce, nb2_obs_derivs, resolve_ml_vce, try_replay_cmd, validate_ml_vce,
-    wald_model_test,
+    build_offset_vec, compute_vce, resolve_ml_vce, try_replay_cmd, validate_ml_vce, wald_model_test,
 };
-use crate::estimation::design_rows::DesignRows;
+use crate::estimation::count_rows::{Column, Counts, MeanDispersion};
+use crate::estimation::design_rows::{DesignRows, no_products};
 use crate::estimation::factor::{
     BaseSpec, ExpandedDesignMatrix, FactorAtom, FittedColumnSpec, FittedComponent,
     FittedDesignSpec, InteractionTerm, LevelTag, ParsedTermList, expand_design_matrix,
-    expand_plain_wildcards, parse_factor_varlist,
+    expand_design_matrix_with_bases, expand_plain_wildcards, parse_factor_varlist,
 };
 use crate::estimation::heavy_math::{aux_column_spec, combine_designs, norm_cdf, norm_pdf};
 use crate::estimation::ml_common::{
@@ -33,6 +36,9 @@ use crate::estimation::ordered_products::Cells;
 use crate::estimation::result::{
     DEFAULT_CONFIDENCE_LEVEL, DisplayOptions, EstimationResult, FeKeyAtom, PredictionLink,
     parse_level_option,
+};
+use crate::estimation::row_blocks::{
+    Block, ROWS, add_index, add_up, in_row_order, needs_scores, weigh,
 };
 use crate::estimation::sample::{
     SampleIndexMap, WeightKind, WeightSpec, extract_weight_clause_with_default,
@@ -154,6 +160,17 @@ pub(crate) fn poisson_between(lo: u64, hi: Option<u64>, mu: f64) -> Option<f64> 
 /// the inflation index and `ln(alpha)`.
 type Observation = (f64, [f64; 3], [[f64; 3]; 3]);
 
+/// The columns of a block for the numbers of an [`Observation`]: the log likelihood, the first
+/// derivatives, and the second ones on and above the diagonal.
+const TERMS: usize = 10;
+
+/// Puts those numbers of row `k` into `terms` that it has space for.
+fn put_observation(terms: &mut [Column], k: usize, (ll, d, dd): Observation) {
+    let [[ee, ez, et], [_, zz, zt], [_, _, tt]] = dd;
+    let row = [ll, d[0], d[1], d[2], ee, ez, et, zz, zt, tt];
+    terms.iter_mut().zip(row).for_each(|(term, v)| term[k] = v);
+}
+
 struct ZinbMl<'a> {
     /// The regressors of the count and of the inflation equation.
     x: DesignRows<'a>,
@@ -165,46 +182,308 @@ struct ZinbMl<'a> {
     /// The model has no inflation equation at all, not even one without parameters.
     count_only: bool,
     probit: bool,
-    y: &'a [f64],
+    counts: &'a Counts<'a>,
     w: &'a [f64],
     off: &'a [f64],
     off2: &'a [f64],
-    /// The rows the likelihood covers.
-    fitted: &'a [usize],
+    /// The rows that the likelihood does not cover, in order.
+    left_out: &'a [usize],
+}
+
+/// The parameters of the count model and what all rows share there.
+enum CountModel<'a> {
+    Poisson,
+    MeanDispersion(MeanDispersion<'a>),
+}
+
+/// `ln_gamma(1.0)`, which is not exactly 0.
+fn ln_gamma_of_1() -> f64 {
+    ln_gamma(1.0)
+}
+
+/// Rows of a model with a logit inflation equation, far from its limits: the numbers of
+/// [`ZinbMl::mixture`]. `count` has those of the count model. The result tells the rows where the
+/// second derivatives of a zero outcome are lost.
+struct LogitRows<'a> {
+    y: &'a [f64],
+    zeta: &'a Column,
+    count: &'a [Column; 6],
+    terms: &'a mut [Column],
+}
+
+/// `WithSimd` only selects the instruction set that everything inlined here is compiled for.
+impl WithSimd for LogitRows<'_> {
+    type Output = [bool; ROWS];
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, _simd: S) -> Self::Output {
+        let Self {
+            y,
+            zeta,
+            count: [count, c_e, c_t, c_ee, c_et, c_tt],
+            terms,
+        } = self;
+        let n = y.len();
+        let mut odd = [false; ROWS];
+        let (mut grown, mut shrunk) = (*zeta, zeta.map(|zeta| -zeta));
+        vmath::exp(&mut grown[..n]);
+        vmath::exp(&mut shrunk[..n]);
+        // `ln(1-F)`
+        let mut ln_other = [0.0; ROWS];
+        for k in 0..n {
+            ln_other[k] = if zeta[k] > 0.0 { shrunk[k] } else { grown[k] };
+        }
+        vmath::ln_1p(&mut ln_other[..n]);
+        for k in 0..n {
+            ln_other[k] = if zeta[k] > 0.0 {
+                -zeta[k] - ln_other[k]
+            } else {
+                -ln_other[k]
+            };
+        }
+        // `F`, its density and the derivative of that.
+        let [mut sure, mut f, mut df] = [[0.0; ROWS]; 3];
+        for k in 0..n {
+            sure[k] = 1.0 / (1.0 + shrunk[k]);
+            f[k] = sure[k] * (1.0 / (1.0 + grown[k]));
+            df[k] = f[k] * (1.0 - 2.0 * sure[k]);
+        }
+        for k in 0..n {
+            terms[0][k] = count[k] + ln_other[k];
+        }
+        if let [_, d_e, d_z, d_t, ee, ez, et, zz, zt, tt] = &mut *terms {
+            for k in 0..n {
+                (d_e[k], d_z[k], d_t[k]) = (c_e[k], -sure[k], c_t[k]);
+                (ee[k], ez[k], et[k]) = (c_ee[k], 0.0, c_et[k]);
+                (zz[k], zt[k], tt[k]) = (-f[k], 0.0, c_tt[k]);
+            }
+        }
+
+        // The zero outcomes.
+        let (mut zeros, mut m) = ([0_u16; ROWS], 0);
+        for (k, &y) in y.iter().enumerate() {
+            zeros[m] = k as u16;
+            m += usize::from(y == 0.0);
+        }
+        let zeros = &zeros[..m];
+        let ln_gamma_of_1 = ln_gamma_of_1();
+        let [mut zero, mut both, mut all] = [[0.0; ROWS]; 3];
+        for (j, &k) in zeros.iter().enumerate() {
+            let k = usize::from(k);
+            zero[j] = count[k] + ln_gamma_of_1;
+            both[j] = ln_other[k] + zero[j];
+        }
+        vmath::exp(&mut both[..m]);
+        for (j, &k) in zeros.iter().enumerate() {
+            all[j] = sure[usize::from(k)] + both[j];
+        }
+        let mut ll = all;
+        vmath::ln(&mut ll[..m]);
+        for (&k, ll) in zeros.iter().zip(ll) {
+            terms[0][usize::from(k)] = ll;
+        }
+        if let [_, d_e, d_z, d_t, ee, ez, et, zz, zt, tt] = terms {
+            vmath::exp(&mut zero[..m]);
+            for (j, &k) in zeros.iter().enumerate() {
+                let k = usize::from(k);
+                odd[k] = 1.0 + grown[k] == 1.0 && 1.0 - zero[j] == 1.0;
+                let mixed = ZeroOutcome {
+                    zero: zero[j],
+                    both: both[j],
+                    all: all[j],
+                    f: f[k],
+                    df: df[k],
+                };
+                let count = [c_e[k], c_t[k], c_ee[k], c_et[k], c_tt[k]];
+                let [e, z, t] = mixed.first(count);
+                (d_e[k], d_z[k], d_t[k]) = (e, z, t);
+                [[ee[k], ez[k], et[k]], [_, zz[k], zt[k]], [_, _, tt[k]]] = mixed.second(count);
+            }
+        }
+        odd
+    }
+}
+
+/// A zero outcome, which has two ways to be one.
+#[derive(Clone, Copy)]
+struct ZeroOutcome {
+    /// Probability of a zero in the count model, times that of an outcome from there, and the
+    /// probability of a zero of either kind.
+    zero: f64,
+    both: f64,
+    all: f64,
+    /// Density of the inflation index, and its derivative.
+    f: f64,
+    df: f64,
+}
+
+impl ZeroOutcome {
+    /// First derivatives of the log likelihood, given those of the count model.
+    #[inline(always)]
+    fn first(self, [c_e, c_t, ..]: [f64; 5]) -> [f64; 3] {
+        let own = self.both / self.all;
+        // Black-box: `1 - zero` is exactly 0 for a row that is zero for sure either way, unlike
+        // `-expm1(count)`; `direction` depends on it.
+        [
+            own * c_e,
+            self.f * ((1.0 - self.zero) / self.all),
+            own * c_t,
+        ]
+    }
+
+    /// Second derivatives, given all of the count model.
+    #[inline(always)]
+    fn second(self, [c_e, c_t, c_ee, c_et, c_tt]: [f64; 5]) -> [[f64; 3]; 3] {
+        let Self {
+            zero, all, f, df, ..
+        } = self;
+        let own = self.both / all;
+        let (rest, both) = ((1.0 - zero) / all, own * (1.0 - own));
+        let g_z = f * rest;
+        let cross = -(f / all) * (zero / all);
+        [
+            [
+                own * c_ee + both * c_e * c_e,
+                cross * c_e,
+                own * c_et + both * c_e * c_t,
+            ],
+            [cross * c_e, df * rest - g_z * g_z, cross * c_t],
+            [
+                own * c_et + both * c_e * c_t,
+                cross * c_t,
+                own * c_tt + both * c_t * c_t,
+            ],
+        ]
+    }
 }
 
 impl ZinbMl<'_> {
-    /// [`Self::observation`] as a function of the row.
-    fn at<'s>(&'s self, b: &'s [f64]) -> impl Fn(usize) -> Observation + 's {
-        let (bx, rest) = b.split_at(self.px);
-        let (bz, theta) = rest.split_at(self.pz);
-        let (x, z) = (self.x.dots(bx), self.z.dots(bz));
-        move |i| {
-            let (eta, zeta) = (self.off[i] + x(i), self.off2[i] + z(i));
-            self.observation(i, eta, zeta, theta.first().copied())
+    /// `ln(alpha)` in the parameters `b`, if the model has it.
+    fn theta(&self, b: &[f64]) -> Option<f64> {
+        let theta = *b.get(self.px + self.pz)?;
+        // Black-box: beyond these limits `ln(alpha)` changes nothing, not even the derivatives.
+        Some(if self.count_only {
+            theta
+        } else {
+            theta.clamp(-18.0, 18.0)
+        })
+    }
+
+    /// The count model at `theta`, with derivatives or without.
+    fn count_model(&self, theta: Option<f64>, derivs: bool) -> CountModel<'_> {
+        match theta {
+            Some(theta) => CountModel::MeanDispersion(self.counts.mean_dispersion(theta, derivs)),
+            None => CountModel::Poisson,
         }
     }
 
-    /// Row `i` at its count index `eta`, its inflation index `zeta` and `theta`, `ln(alpha)`.
-    fn observation(&self, i: usize, eta: f64, zeta: f64, theta: Option<f64>) -> Observation {
-        // Black-box: beyond these limits `ln(alpha)` changes nothing, not even the derivatives.
-        let theta = match theta {
-            Some(theta) if !self.count_only => Some(theta.clamp(-18.0, 18.0)),
-            theta => theta,
+    /// Calls `take` with the numbers of every block of rows at `b`, in row order: the log likelihood
+    /// of each row, times its weight, and if a block has [`TERMS`] the derivatives, the second ones
+    /// times minus the weight. All are 0 for a row that is left out.
+    fn for_each_block<const K: usize>(
+        &self,
+        b: &[f64],
+        weighted: bool,
+        take: impl FnMut(Range<usize>, &Block<K>),
+    ) {
+        let theta = self.theta(b);
+        let model = self.count_model(theta, K > 1);
+        let compute = |rows: Range<usize>, terms: &mut Block<K>| {
+            self.block(b, theta, &model, rows.clone(), terms);
+            if weighted {
+                weigh(&self.w[rows.clone()], 3, terms);
+            }
+            let from = self.left_out.partition_point(|&i| i < rows.start);
+            for &i in self.left_out[from..].iter().take_while(|&&i| i < rows.end) {
+                terms.iter_mut().for_each(|v| v[i - rows.start] = 0.0);
+            }
+            rows.len()
         };
+        in_row_order(self.w.len(), self.x.threads(), compute, take);
+    }
+
+    /// The numbers of [`Self::observation`] for each of the `rows`.
+    fn block<const K: usize>(
+        &self,
+        b: &[f64],
+        theta: Option<f64>,
+        model: &CountModel<'_>,
+        rows: Range<usize>,
+        terms: &mut Block<K>,
+    ) {
+        let n = rows.len();
+        let index = |x: &DesignRows<'_>, b: &[f64], off: &[f64]| {
+            let mut index = [no_products(); ROWS];
+            x.add_dots(rows.clone(), b, &mut index[..n]);
+            let off = off[rows.clone()].iter();
+            index.iter_mut().zip(off).for_each(|(sum, off)| *sum += off);
+            index
+        };
+        let eta = index(&self.x, &b[..self.px], self.off);
+        let zeta = index(&self.z, &b[self.px..][..self.pz], self.off2);
+        let mut count = [[0.0; ROWS]; 6];
+        let numbers = if K > 1 { 6 } else { 1 };
+        match model {
+            CountModel::MeanDispersion(model) => {
+                model.rows(rows.clone(), &eta, &mut count[..numbers]);
+            }
+            CountModel::Poisson => {
+                let [ll, d_eta, _, d2_eta, _, _] = &mut count;
+                let mut mu = [0.0; ROWS];
+                self.counts.poisson(rows.clone(), &eta, &mut mu, ll);
+                let y = &self.counts.y[rows.clone()];
+                for (k, y) in y.iter().enumerate().take(if K > 1 { n } else { 0 }) {
+                    (d_eta[k], d2_eta[k]) = (y - mu[k], -mu[k]);
+                }
+            }
+        }
+        let y = &self.counts.y[rows];
+        let count_at = |k: usize| count.each_ref().map(|v| v[k]);
+        if self.count_only || self.probit {
+            for (k, &y) in y.iter().enumerate() {
+                let row = self.mixture(y, eta[k], zeta[k], theta, || count_at(k));
+                put_observation(terms, k, row);
+            }
+            return;
+        }
+        let odd = Arch::new().dispatch(LogitRows {
+            y,
+            zeta: &zeta,
+            count: &count,
+            terms: &mut terms[..],
+        });
+        // Far from all limits of `mixture`: no exponential, and no product of them, overflows, and
+        // no sum with 1 loses the other number.
+        let ln_alpha = theta.unwrap_or(0.0);
+        for (k, &y) in y.iter().enumerate() {
+            let inside = (eta[k].abs() < 300.0)
+                & (zeta[k].abs() < 700.0)
+                & ((eta[k] + ln_alpha > -36.0) | (y == 0.0) | self.zip);
+            if !inside || odd[k] {
+                let row = self.mixture(y, eta[k], zeta[k], theta, || count_at(k));
+                put_observation(terms, k, row);
+            }
+        }
+    }
+
+    /// A row with outcome `y` at its count index `eta`, its inflation index `zeta` and `theta`,
+    /// `ln(alpha)` within its limits. `count` has the numbers of the count model: the log likelihood
+    /// and its derivatives, in the order of `nb2_obs_derivs`.
+    fn mixture(
+        &self,
+        y: f64,
+        eta: f64,
+        zeta: f64,
+        theta: Option<f64>,
+        count: impl Fn() -> [f64; 6],
+    ) -> Observation {
         let missing = (f64::NEG_INFINITY, [0.0; 3], [[0.0; 3]; 3]);
         // Black-box: Stata has no likelihood where the mean overflows.
         if eta > 709.0 {
             return missing;
         }
-        let (y, mu) = (self.y[i], eta.exp());
-        let (count, c_e, c_t, c_ee, c_et, c_tt) = match theta {
-            Some(theta) => nb2_obs_derivs(y, eta, theta),
-            None => {
-                let ll = y * eta - mu - ln_gamma(y + 1.0);
-                (ll, y - mu, 0.0, -mu, 0.0, 0.0)
-            }
-        };
+        let mu = eta.exp();
+        let [count, c_e, c_t, c_ee, c_et, c_tt] = count();
         if self.count_only {
             let second = [[c_ee, 0.0, c_et], [0.0; 3], [c_et, 0.0, c_tt]];
             return (count, [c_e, 0.0, c_t], second);
@@ -218,7 +497,7 @@ impl ZinbMl<'_> {
         }
         // Without the rounding error of `ln(0!)`: a mean of 0 makes a zero outcome certain.
         let count = match y {
-            0.0 => count + ln_gamma(1.0),
+            0.0 => count + ln_gamma_of_1(),
             _ => count,
         };
         // Black-box: `exp()` of the index overflows there, and so does `exp(-zeta)` for a zero
@@ -255,8 +534,8 @@ impl ZinbMl<'_> {
             return (count + ln_other, [c_e, -hazard, c_t], second);
         }
         let zero = count.exp();
-        let all = sure + (ln_other + count).exp();
-        let own = (ln_other + count).exp() / all;
+        let both = (ln_other + count).exp();
+        let all = sure + both;
         // Black-box: the second derivatives for a zero outcome overflow much earlier. They are also
         // missing where both ways to a zero are so unlikely that `1 - (1-F)*(1-zero)` is exactly 0,
         // or, with `probit`, the square of their sum.
@@ -269,39 +548,37 @@ impl ZinbMl<'_> {
         } else {
             1.0 + zeta.exp() == 1.0 && 1.0 - zero == 1.0
         };
-        // Black-box: `1 - zero` is exactly 0 for a row that is zero for sure either way, unlike
-        // `-expm1(count)`; `direction` depends on it.
-        let (rest, both) = ((1.0 - zero) / all, own * (1.0 - own));
-        let g_z = f * rest;
-        if steep || lost {
-            return (all.ln(), [own * c_e, g_z, own * c_t], [[f64::NAN; 3]; 3]);
-        }
-        let cross = -(f / all) * (zero / all);
-        let second = [
-            [
-                own * c_ee + both * c_e * c_e,
-                cross * c_e,
-                own * c_et + both * c_e * c_t,
-            ],
-            [cross * c_e, df * rest - g_z * g_z, cross * c_t],
-            [
-                own * c_et + both * c_e * c_t,
-                cross * c_t,
-                own * c_tt + both * c_t * c_t,
-            ],
-        ];
-        (all.ln(), [own * c_e, g_z, own * c_t], second)
+        let mixed = ZeroOutcome {
+            zero,
+            both,
+            all,
+            f,
+            df,
+        };
+        let count = [c_e, c_t, c_ee, c_et, c_tt];
+        let second = if steep || lost {
+            [[f64::NAN; 3]; 3]
+        } else {
+            mixed.second(count)
+        };
+        (all.ln(), mixed.first(count), second)
     }
 
     fn scores(&self, b: &[f64]) -> Vec<f64> {
-        let at = self.at(b);
-        let mut out = Vec::with_capacity(self.fitted.len() * self.dim());
-        for &i in self.fitted {
-            let (_, [d_eta, d_zeta, d_theta], _) = at(i);
-            out.extend(self.x.row(i).iter().map(|x| d_eta * x));
-            out.extend(self.z.row(i).iter().map(|z| d_zeta * z));
-            out.extend((!self.zip).then_some(d_theta));
-        }
+        let n = self.w.len();
+        let mut out = Vec::with_capacity((n - self.left_out.len()) * self.dim());
+        let mut left_out = self.left_out.iter().peekable();
+        self.for_each_block(b, false, |rows, terms: &Block<TERMS>| {
+            for (k, i) in rows.enumerate() {
+                if left_out.next_if_eq(&&i).is_some() {
+                    continue;
+                }
+                let (d_eta, d_zeta, d_theta) = (terms[1][k], terms[2][k], terms[3][k]);
+                out.extend(self.x.row(i).iter().map(|x| d_eta * x));
+                out.extend(self.z.row(i).iter().map(|z| d_zeta * z));
+                out.extend((!self.zip).then_some(d_theta));
+            }
+        });
         out
     }
 }
@@ -312,9 +589,10 @@ impl MlProblem for ZinbMl<'_> {
     }
 
     fn loglik(&self, b: &[f64]) -> f64 {
-        let at = self.at(b);
-        let rows = self.fitted.iter();
-        let ll: f64 = rows.map(|&i| self.w[i] * at(i).0).sum();
+        let mut ll = 0.0;
+        self.for_each_block(b, true, |rows, [terms]: &Block<1>| {
+            add_up(&mut ll, &terms[..rows.len()]);
+        });
         if ll.is_finite() {
             ll
         } else {
@@ -323,35 +601,34 @@ impl MlProblem for ZinbMl<'_> {
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
-        let (p, at) = (self.dim(), self.at(b));
+        let p = self.dim();
         let (x, z, px, own) = (&self.x, &self.z, self.px, self.px + self.pz);
         let (mut ll, mut grad, mut neg_h) = (0.0, vec![0.0; p], vec![0.0; p * p]);
-        let mut xx = x.products(x, Cells::All);
-        let mut xz = x.products(z, Cells::All);
-        let mut zx = z.products(x, Cells::All);
-        let mut zz = z.products(z, Cells::All);
+        let mut xx = x.block_products(x, Cells::All);
+        let mut xz = x.block_products(z, Cells::All);
+        let mut zx = z.block_products(x, Cells::All);
+        let mut zz = z.block_products(z, Cells::All);
         // The cells of `ln(alpha)`.
         let mut last = vec![0.0; own + 1];
-        for &i in self.fitted {
-            let (l, first, second) = at(i);
-            let w = self.w[i];
-            ll += w * l;
-            x.add_row(i, w * first[0], 1.0, &mut grad[..px]);
-            z.add_row(i, w * first[1], 1.0, &mut grad[px..own]);
-            xx.add(i, -(w * second[0][0]));
+        self.for_each_block(b, true, |rows, terms: &Block<TERMS>| {
+            let [l, d_e, d_z, d_t, ee, ez, et, zz_, zt, tt] =
+                terms.each_ref().map(|v| &v[..rows.len()]);
+            add_up(&mut ll, l);
+            add_index(x, px, &rows, d_e, &mut grad[..px]);
+            xx.add(rows.start, ee, &mut neg_h, p);
             if self.pz > 0 {
-                let cross = -(w * second[0][1]);
-                xz.add(i, cross);
-                zx.add(i, cross);
-                zz.add(i, -(w * second[1][1]));
+                add_index(z, self.pz, &rows, d_z, &mut grad[px..own]);
+                xz.add(rows.start, ez, &mut neg_h[px..], p);
+                zx.add(rows.start, ez, &mut neg_h[px * p..], p);
+                zz.add(rows.start, zz_, &mut neg_h[px * p + px..], p);
             }
             if !self.zip {
-                grad[own] += w * first[2];
-                x.add_row(i, -(w * second[0][2]), 1.0, &mut last[..px]);
-                z.add_row(i, -(w * second[1][2]), 1.0, &mut last[px..own]);
-                last[own] -= w * second[2][2];
+                add_up(&mut grad[own], d_t);
+                add_index(x, px, &rows, et, &mut last[..px]);
+                add_index(z, self.pz, &rows, zt, &mut last[px..own]);
+                add_up(&mut last[own], tt);
             }
-        }
+        });
         xx.finish(&mut neg_h, p);
         if self.pz > 0 {
             xz.finish(&mut neg_h[px..], p);
@@ -580,13 +857,13 @@ pub(crate) fn maximize(
 /// Black-box (`iterate(0)`): a regression of `y/mean(y)` less the offset, and then one step of
 /// Newton's method if the likelihood is better there.
 fn poisson_start(prob: &ZinbMl<'_>) -> Vec<f64> {
-    let p = prob.px;
-    let total: f64 = prob.y.iter().zip(prob.w).map(|(y, w)| y * w).sum();
+    let (p, y) = (prob.px, prob.counts.y);
+    let total: f64 = y.iter().zip(prob.w).map(|(y, w)| y * w).sum();
     let mean = total / prob.w.iter().sum::<f64>();
     let (mut squares, mut products) = (vec![0.0; p * p], vec![0.0; p]);
     (prob.x).add_products(prob.w, &prob.x, Cells::All, &mut squares, p);
-    for i in 0..prob.y.len() {
-        let outcome = prob.y[i] / mean - prob.off[i];
+    for (i, y) in y.iter().enumerate() {
+        let outcome = y / mean - prob.off[i];
         prob.x.add_row(i, prob.w[i], outcome, &mut products);
     }
     let first = mat_vec(&sym_invsym_pivoted(&squares, p).0, &products, p);
@@ -662,7 +939,7 @@ pub(crate) fn named_base(terms: &[InteractionTerm], var: &str) -> Option<BaseSpe
 /// The single levels of each variable that are main effects.
 pub(crate) fn main_levels(terms: &ParsedTermList) -> BTreeMap<&str, BTreeSet<i64>> {
     let mut levels = BTreeMap::<&str, BTreeSet<i64>>::new();
-    for InteractionTerm { atoms } in &terms.terms {
+    for InteractionTerm { atoms, .. } in &terms.terms {
         if let [FactorAtom::SingleLevel { var, level, .. }] = &atoms[..] {
             levels.entry(var).or_default().insert(*level);
         }
@@ -686,7 +963,7 @@ fn as_marks(terms: &ParsedTermList, in_sample: &BTreeMap<String, Vec<i64>>) -> P
     let mains = main_levels(terms);
     let mut out = terms.clone();
     let open = lone_open(terms);
-    for InteractionTerm { atoms } in &mut out.terms {
+    for InteractionTerm { atoms, .. } in &mut out.terms {
         let several = |atom: &FactorAtom| {
             matches!(atom, FactorAtom::Factor { var, .. }
                 if in_sample.get(var).is_some_and(|levels| levels.len() > 1))
@@ -815,7 +1092,7 @@ pub(crate) fn refuse_other_forms(
         let own = |atom: &FactorAtom| atom.is_factor() && atom.var_name() == var;
         let full = |atom: &FactorAtom| own(atom) && matches!(atom, FactorAtom::Factor { .. });
         let mut terms = terms.terms.iter().filter(|term| term.atoms.len() > 1);
-        terms.any(|InteractionTerm { atoms }| {
+        terms.any(|InteractionTerm { atoms, .. }| {
             let single = atoms.iter().any(|atom| only_base(atom.var_name()));
             cloglog && atoms.iter().any(full) || single && atoms.iter().any(own)
         })
@@ -995,7 +1272,7 @@ type Shapes = BTreeMap<(String, Vec<String>), BTreeSet<i64>>;
 
 fn shapes_of(terms: &ParsedTermList) -> Shapes {
     let mut shapes = Shapes::new();
-    for InteractionTerm { atoms } in &terms.terms {
+    for InteractionTerm { atoms, .. } in &terms.terms {
         let mut vars: Vec<String> = atoms.iter().map(|a| a.var_name().to_string()).collect();
         vars.sort_unstable();
         for atom in atoms {
@@ -1055,7 +1332,7 @@ fn crossing<'a>(
     terms: &'a ParsedTermList,
     vars: &'a [String],
 ) -> impl Iterator<Item = &'a InteractionTerm> {
-    terms.terms.iter().filter(|InteractionTerm { atoms }| {
+    terms.terms.iter().filter(|InteractionTerm { atoms, .. }| {
         atoms.len() == vars.len() && atoms.iter().all(|a| vars.iter().any(|v| v == a.var_name()))
     })
 }
@@ -1185,7 +1462,7 @@ impl PlainTerms {
         let mut terms = as_marks(&as_level(terms, dataset, in_sample), in_sample);
         // `1bn.f#i.g 2.f#i.g` has the base that `fvset` names if level 0 is in the sample.
         let shapes = shapes_of(&terms);
-        for InteractionTerm { atoms } in &mut terms.terms {
+        for InteractionTerm { atoms, .. } in &mut terms.terms {
             let crossed = atoms.len() > 1;
             for atom in atoms {
                 if let FactorAtom::SingleLevel { var, base_none, .. } = atom
@@ -1221,7 +1498,7 @@ impl PlainTerms {
             late: BTreeSet::new(),
         };
         let set = |var: &str| fvset_level(dataset, var);
-        for (at, InteractionTerm { atoms }) in plain.terms.terms.iter_mut().enumerate() {
+        for (at, InteractionTerm { atoms, .. }) in plain.terms.terms.iter_mut().enumerate() {
             let marks = atoms.iter().map(|atom| match atom {
                 FactorAtom::SingleLevel {
                     var, level, base, ..
@@ -1442,7 +1719,7 @@ fn absent_bases(terms: &ParsedTermList, in_sample: &BTreeMap<String, Vec<i64>>) 
     let shapes = shapes_of(terms);
     let mut first = BTreeMap::new();
     let mut absent = Vec::new();
-    for InteractionTerm { atoms } in &terms.terms {
+    for InteractionTerm { atoms, .. } in &terms.terms {
         for atom in atoms {
             let var = atom.var_name();
             let crossed = *first.entry(var).or_insert(atoms.len() > 1);
@@ -1518,7 +1795,7 @@ fn estimated_columns(
     refuse_mixed_forms("zinb", terms)?;
     let own = with_only_level(terms, dataset, &in_sample);
     if own != *terms {
-        *design = expand_design_matrix(dataset, sample, &own, &equation, constant)?;
+        *design = expand_design_matrix_with_bases(dataset, sample, &own, &equation, constant)?;
     }
     let terms = &own;
     let absent = absent_bases(terms, &in_sample);
@@ -1549,9 +1826,9 @@ fn estimated_columns(
         terms
     };
     let (based, open) = (with(BaseSpec::Default), with(BaseSpec::None));
-    let mut other = expand_design_matrix(dataset, sample, &based, &equation, constant)?;
+    let mut other = expand_design_matrix_with_bases(dataset, sample, &based, &equation, constant)?;
     columns_with_bases(&mut other, &based, dataset, sample, w)?;
-    *design = expand_design_matrix(dataset, sample, &open, &equation, constant)?;
+    *design = expand_design_matrix_with_bases(dataset, sample, &open, &equation, constant)?;
     let mut kept = columns_with_bases(design, &open, dataset, sample, w)?;
     let shapes: BTreeSet<_> = design.spec.columns.iter().map(variables).collect();
     let mut listed = BTreeMap::<_, BTreeSet<i64>>::new();
@@ -1650,7 +1927,8 @@ fn columns_with_bases(
             &design.spec.columns[0].stripe.0,
             design.spec.include_constant,
         );
-        *design = expand_design_matrix(dataset, sample, &plain.terms, equation, constant)?;
+        *design =
+            expand_design_matrix_with_bases(dataset, sample, &plain.terms, equation, constant)?;
     }
     // Black-box: a base that `fvset` names, but that is not in the sample, has no columns in the
     // interactions if one of them comes before the main effect, unless that is of single levels.
@@ -1994,7 +2272,7 @@ fn columns_with_bases(
 /// The different lists of variables of the terms with this variable, in their order.
 fn crossed_with(terms: &ParsedTermList, var: &str) -> Vec<Vec<String>> {
     let mut lists = Vec::new();
-    for InteractionTerm { atoms } in &terms.terms {
+    for InteractionTerm { atoms, .. } in &terms.terms {
         let mut vars: Vec<String> = atoms.iter().map(|a| a.var_name().to_string()).collect();
         vars.sort_unstable();
         if vars.iter().any(|of| of == var) && !lists.contains(&vars) {
@@ -2102,7 +2380,7 @@ fn join_bases(
             let none = dataset.characteristic(var, "_fv_base") == Some("none");
             lists(var, first.copied(), if none { 1 } else { 2 })
         };
-        for InteractionTerm { atoms } in &terms.terms {
+        for InteractionTerm { atoms, .. } in &terms.terms {
             for atom in atoms.iter().filter(|atom| without(atom)) {
                 let var = atom.var_name();
                 if atoms.len() == 1 || matches!(atom, FactorAtom::Factor { .. }) || from_first(var)
@@ -2395,7 +2673,7 @@ pub(crate) fn typed_number(raw: &str) -> Option<f64> {
 /// The number in option `name`, `None` for a -1, which means that the option is not given.
 ///
 /// Black-box: another negative number is `r(125)`, a missing value `r(127)`, all else `r(198)`.
-fn number(name: &str, raw: &str) -> Result<Option<f64>, SessionError> {
+pub(crate) fn number(name: &str, raw: &str) -> Result<Option<f64>, SessionError> {
     let missing = raw
         .strip_prefix('.')
         .is_some_and(|letter| letter.len() < 2 && letter.chars().all(|c| c.is_ascii_lowercase()));
@@ -3065,6 +3343,9 @@ pub fn exec_zero_inflated(
     let n = data.sample.n_kept();
     let all_rows: Vec<usize> = (0..n).collect();
     let fitted = clustered_rows(session, &vce, &data.sample)?;
+    let mut later = fitted.iter().peekable();
+    let left_out = (0..n).filter(|i| later.next_if_eq(&i).is_none());
+    let left_out: Vec<usize> = left_out.collect();
     let (dataset, sample) = (session.dataset(), &data.sample);
     let (x_exp, x_terms) = (&mut data.expanded, &data.parsed_rhs);
     // Black-box: `zip` takes the columns that `poisson` estimates, also where a base is marked.
@@ -3089,6 +3370,7 @@ pub fn exec_zero_inflated(
     let threads = session.processors();
     let count_rows = || DesignRows::of(&x, n, px, threads);
     let cancel = session.cancel_token().clone();
+    let counts = Counts::new(&data.y, threads);
     let none = vec![0.0; n];
     // The Poisson model that option `zip` of `zinb` compares with.
     let compared = |zip: bool| zip && !poisson;
@@ -3102,11 +3384,11 @@ pub fn exec_zero_inflated(
         // Black-box: the Poisson model of option `zip` is always a logit one, with a constant and
         // without an offset.
         probit: probit && !compared(zip),
-        y: &data.y,
+        counts: &counts,
         w: &data.w,
         off: &off,
         off2: if compared(zip) { &none } else { &off2 },
-        fitted: &all_rows,
+        left_out: &[],
     };
 
     // Black-box (`iterate(0)`): a model without regressors comes first. It starts at the log of
@@ -3138,7 +3420,7 @@ pub fn exec_zero_inflated(
             if zip && !b0[0].is_finite() {
                 return Err(SessionError::runtime(504, "matrix has missing values"));
             }
-            let ones = DesignRows::owned(vec![1.0; n], n, 1);
+            let ones = DesignRows::owned(vec![1.0; n], n, 1).with_threads(threads);
             let null = model(ones, 1, z, null_z.len(), zip);
             let (null, _) = maximize(&null, b0, stop, &cancel)?;
             b[px - 1..].copy_from_slice(&null.b);
@@ -3168,7 +3450,7 @@ pub fn exec_zero_inflated(
         let kept_z: Vec<usize> = (0..null_z.len()).filter(kept).map(|k| null_z[k]).collect();
         let z = gather_x(z_exp, &all_rows, &kept_z);
         let full = ZinbMl {
-            fitted: &fitted,
+            left_out: &left_out,
             ..model(count_rows(), px, z, kept_z.len(), zip)
         };
         let (fit, log) = maximize(&full, b, stop, &cancel)?;
@@ -3189,7 +3471,10 @@ pub fn exec_zero_inflated(
         ll_cp = Some(fit_model(true, &own, &kept, stop)?.2.derivs.ll);
     }
     let (prob, kept_z, fit, log, ll_0) = fit_model(poisson, &z_exp, &null_z, command.stop)?;
-    let scores = prob.scores(&fit.b);
+    let scores = match needs_scores(&vce) {
+        true => prob.scores(&fit.b),
+        false => Vec::new(),
+    };
 
     let aux = match poisson {
         true => Vec::new(),
@@ -3257,6 +3542,7 @@ pub fn exec_zero_inflated(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::estimation::count_rows::nb2_obs_derivs;
 
     #[test]
     fn mixed_forms_are_refused() {
@@ -3312,29 +3598,114 @@ mod tests {
 
     /// Black-box (`from()`, `iterate(0)`): `ln(alpha)` counts from -18 to 18, and the largest
     /// count index of a zero outcome is 345.545, 354.545 and 363.545 for -30, 0 and 30.
+    /// The model `(y, eta) (zeta)` with an own index in every row.
+    struct Rows {
+        y: Vec<f64>,
+        eta: Vec<f64>,
+        zeta: Vec<f64>,
+    }
+
+    impl Rows {
+        /// The numbers of every row, from blocks and one by one.
+        fn both(&self, [zip, count_only, probit]: [bool; 3], theta: f64) -> [Vec<[f64; TERMS]>; 2] {
+            let n = self.y.len();
+            let ones = vec![1.0; n];
+            let prob = ZinbMl {
+                x: DesignRows::all(&[], n, 0),
+                z: DesignRows::all(&[], n, 0),
+                px: 0,
+                pz: 0,
+                zip,
+                count_only,
+                probit,
+                counts: &Counts::new(&self.y, 1),
+                w: &ones,
+                off: &self.eta,
+                off2: &self.zeta,
+                left_out: &[],
+            };
+            let b = &[theta][usize::from(zip)..];
+            let limited = prob.theta(b);
+            let mut blocks = Vec::new();
+            prob.for_each_block(b, false, |rows, terms: &Block<TERMS>| {
+                blocks.extend(rows.enumerate().map(|(k, _)| terms.map(|v| v[k])));
+            });
+            let mut ll = Vec::new();
+            prob.for_each_block(b, true, |rows, [terms]: &Block<1>| {
+                ll.extend_from_slice(&terms[..rows.len()]);
+            });
+            for (ll, row) in ll.iter().zip(&blocks) {
+                assert_eq!(ll.to_bits(), row[0].to_bits());
+            }
+            let row = |i: usize| {
+                let (y, eta) = (self.y[i], self.eta[i]);
+                let count = || match limited {
+                    Some(theta) => nb2_obs_derivs(y, eta, theta).into(),
+                    None => {
+                        let mu = eta.exp();
+                        [y * eta - mu - ln_gamma(y + 1.0), y - mu, 0.0, -mu, 0.0, 0.0]
+                    }
+                };
+                let mut row = [[0.0; ROWS]; TERMS];
+                let found = prob.mixture(y, eta, self.zeta[i], limited, count);
+                put_observation(&mut row, 0, found);
+                row.map(|v| v[0])
+            };
+            [blocks, (0..n).map(row).collect()]
+        }
+    }
+
+    #[test]
+    fn blocks_have_the_bits_of_single_rows() {
+        let part = |i: usize, by: f64| (i as f64 * by).fract();
+        for (eta, zeta) in [(2.0, 2.0), (30.0, 40.0), (400.0, 60.0), (720.0, 800.0)] {
+            let rows = Rows {
+                y: (0..1_500)
+                    .map(|i| (6.0 * part(i, 0.618) - 2.0).max(0.0).floor())
+                    .collect(),
+                eta: (0..1_500)
+                    .map(|i| eta * (2.0 * part(i, 0.7549) - 1.0))
+                    .collect(),
+                zeta: (0..1_500)
+                    .map(|i| zeta * (2.0 * part(i, 0.5698) - 1.0))
+                    .collect(),
+            };
+            for kind in 0..8 {
+                let kind = [kind & 1 > 0, kind & 2 > 0, kind & 4 > 0];
+                for theta in [-40.0, -20.0, -10.0, -1.0, 0.0, 3.0, 25.0] {
+                    let [blocks, single] = rows.both(kind, theta);
+                    for (i, (new, old)) in blocks.iter().zip(&single).enumerate() {
+                        for (new, old) in new.iter().zip(old) {
+                            assert!(
+                                new.to_bits() == old.to_bits() || (new.is_nan() && old.is_nan()),
+                                "{new:?} instead of {old:?}: {kind:?}, {theta}, y {}, {}, {}",
+                                rows.y[i],
+                                rows.eta[i],
+                                rows.zeta[i],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn ln_alpha_has_limits() {
         for y in [0.0, 3.0] {
-            let prob = ZinbMl {
-                x: DesignRows::all(&[1.0], 1, 1),
-                z: DesignRows::all(&[1.0], 1, 1),
-                px: 1,
-                pz: 1,
-                zip: false,
-                count_only: false,
-                probit: false,
-                y: &[y],
-                w: &[1.0],
-                off: &[0.0],
-                off2: &[0.0],
-                fitted: &[0],
+            let at = |eta: f64, theta| {
+                let rows = Rows {
+                    y: vec![y],
+                    eta: vec![eta],
+                    zeta: vec![-1.0],
+                };
+                rows.both([false; 3], theta)[0][0]
             };
-            let at = |eta, theta| prob.observation(0, eta, -1.0, Some(theta));
             assert_eq!(at(0.5, -18.0), at(0.5, -30.0));
             assert_eq!(at(0.5, 18.0), at(0.5, 40.0));
             assert_ne!(at(0.5, 17.0), at(0.5, 18.0));
             for (theta, most) in [(-30.0, 345.545), (0.0, 354.545), (30.0, 363.545)] {
-                let steep = |eta| at(eta, theta).2[0][0].is_nan();
+                let steep = |eta| at(eta, theta)[4].is_nan();
                 assert!(!steep(most - 0.01));
                 assert_eq!(steep(most + 0.01), y == 0.0);
             }

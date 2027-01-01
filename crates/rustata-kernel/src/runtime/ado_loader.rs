@@ -31,8 +31,8 @@ use sha2::{Digest, Sha256};
 
 use crate::dataset::ts_ops::{BoundTsRef, TsReader};
 use crate::dataset::{
-    ColumnData, PackedByte, PackedCol, PackedNum, StataNum, StataStorageType, StataValue,
-    StataVariable,
+    ColumnData, PackedByte, PackedCol, PackedDouble, PackedNum, StataNum, StataStorageType,
+    StataValue, StataVariable,
 };
 use crate::estimation::postest::{MATRIX_SCALAR_FUNCS, split_top_commas};
 use crate::runtime::expr::{Expr, eval_expr, eval_numeric_bound, parse_expr};
@@ -1445,6 +1445,22 @@ fn locate_ado_source(session: &StataSession, command: &str) -> Option<LocatedAdo
     locate_named_sources(session, &format!("{command}.ado"), false)
         .into_iter()
         .next()
+}
+
+/// The path of the first `file_name` on the ado path and what is in it, found and opened as an
+/// `.ado` file is, so never in a Stata installation. It is only read. The second value is `None`
+/// where the execution policy does not admit the file.
+pub(crate) fn read_text_on_ado_path(
+    session: &StataSession,
+    file_name: &str,
+) -> Option<(PathBuf, Option<Vec<u8>>)> {
+    let located = locate_named_sources(session, file_name, false).pop()?;
+    let path = located.search_dir.join(&located.rel);
+    let bytes = match session.execution_policy() {
+        Some(policy) => policy.read_admitted(&path).ok(),
+        None => located.source.read_bytes().ok(),
+    };
+    Some((path, bytes))
 }
 
 /// Whether `<command>.ado` can be located on the active ado-path.
@@ -7430,9 +7446,13 @@ fn checked_numlist(spec: &str, opts: &NumlistOptions) -> Result<String, SessionE
     Ok(rendered.join(" "))
 }
 
-/// A number typed as an option argument: decimal digits with an optional `e` or `d` exponent, not
-/// the words `inf` and `nan` that Rust also reads.
+/// A number typed as an option argument: decimal digits with an optional `e` or `d` exponent or
+/// the form of `%21x`, not the words `inf` and `nan` that Rust also reads.
 pub(crate) fn typed_number(text: &str) -> Option<f64> {
+    if text.contains(['x', 'X']) {
+        let number = crate::runtime::expr_ext::parse_stata_hex_float(text, true)?;
+        return number.finite();
+    }
     let numeric = |c: char| c.is_ascii_digit() || "+-.eEdD".contains(c);
     if !text.chars().all(numeric) {
         return None;
@@ -9739,7 +9759,7 @@ const LOWERCASE_ONLY: &[&str] = &[
 
 /// Whether an arm of the dispatcher runs `command` with native code. An `.ado` file of the same
 /// name is then never loaded.
-fn runs_natively(command: &str) -> bool {
+pub(crate) fn runs_natively(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
     let word = lower.as_str();
     if word != command && LOWERCASE_ONLY.contains(&word) {
@@ -12134,8 +12154,14 @@ fn markout_terms(
         if let Expr::TsVar { chain, var } = &ast {
             let shifted = BoundTsRef::bind(session.dataset(), chain, var)?;
             let shifted = shifted_reader(session, &shifted);
-            for (row, slot) in mask.iter_mut().enumerate() {
-                *slot = *slot && !number_marks_out(shifted.eval(first + row), sysmissok);
+            let mut values = [0.0; 64];
+            for (block, marks) in mask.chunks_mut(64).enumerate() {
+                let values = &mut values[..marks.len()];
+                shifted.fill(first + block * 64, values);
+                for (slot, value) in marks.iter_mut().zip(values) {
+                    let value = PackedDouble::from_raw(*value).to_stata_num();
+                    *slot = *slot && !number_marks_out(value, sysmissok);
+                }
             }
             continue;
         }
@@ -12271,19 +12297,15 @@ fn write_byte_marker_selection(
         }
     };
     let col = ColumnData::Byte(PackedCol::from_vec_with_hint(buf, Some(false)));
-    if session.dataset().variable(name).is_some() {
-        session
-            .dataset_mut()
-            .replace_variable_data_unchecked_valid(name, col)?;
-        session
-            .dataset_mut()
-            .set_variable_nonzero_bound(name, bound);
-        Ok(())
+    let data = session.dataset_mut();
+    if data.variable(name).is_some() {
+        data.replace_variable_data_unchecked_valid(name, col)?;
     } else {
-        let mut var = StataVariable::new(name, col);
-        var.set_nonzero_bound_unchecked(bound);
-        session.dataset_mut().add_variable_unchecked_valid(var)
+        data.add_variable_unchecked_valid(StataVariable::new(name, col))?;
     }
+    // The bound belongs to the cells of the variable in the data.
+    data.set_variable_nonzero_bound(name, bound);
+    Ok(())
 }
 
 fn flag_set(opts_text: &str, names: &[&str]) -> Result<Vec<bool>, SessionError> {

@@ -13,12 +13,17 @@
 //! after which PCG restarts from the current x.
 //! Converged columns are frozen (their direction is zeroed so the shared matvec leaves them
 //! untouched). Dot products use the fixed-chunk reduction (thread-count invariant).
+//!
+//! The probes are the only place where one column has an influence on another. [`Trail`] holds what
+//! a column contributed to them and what came of it, so that a later solve can do without the
+//! column and still decide as if it took part.
 
 use rayon::prelude::*;
 
 use crate::api::Ctx;
 use crate::error::RfError;
-use crate::par::{CHUNK, MAX_DISPATCH_WIDTH, Pool, alloc_par, dispatch_width, has_avx2_fma, sum_chunks, width};
+use crate::par::{CHUNK, MAX_DISPATCH_WIDTH, Pool, alloc_par, dispatch_width, has_avx2_fma, held, sum_chunks, width};
+use crate::precond::Used;
 
 /// Window length d of the stopping rule.
 pub const WINDOW: usize = 5;
@@ -49,6 +54,49 @@ pub struct Probe {
     pub remaining: f64,
 }
 
+/// The preconditioner at work: which of the better ones have been built, and what shows in the last
+/// bits of its results.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct State {
+    pub small: bool,
+    pub large: bool,
+    pub joint: bool,
+    pub used: Used,
+}
+
+/// What one column met at a probe.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Met {
+    pub k: usize,
+    /// Its own share in [`Probe::rho_hat`] and [`Probe::remaining`].
+    pub rho_hat: f64,
+    pub remaining: f64,
+    /// After the probe.
+    pub state: State,
+}
+
+/// The way of one column through a solve.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Trail {
+    /// The probes before it was done.
+    pub probes: Vec<Met>,
+    /// Iterations of the solve until it was done.
+    pub steps: usize,
+    /// Of all preconditioners that it met.
+    pub used: Used,
+}
+
+impl Trail {
+    pub fn bytes(&self) -> usize {
+        held(&self.probes)
+    }
+
+    /// Whether the two columns can have been in one solve.
+    pub fn agrees(&self, other: &Trail) -> bool {
+        self.probes.iter().zip(&other.probes).all(|(a, b)| (a.k, a.state) == (b.k, b.state))
+    }
+}
+
 /// The reduced system as seen by PCG.
 pub trait CgSystem {
     /// q = S p (m x w row-major).
@@ -68,6 +116,10 @@ pub trait CgSystem {
     fn probe(&mut self, _p: &Probe, _pool: &Pool, _ctx: &Ctx) -> Result<Option<bool>, RfError> {
         Ok(None)
     }
+    /// The preconditioner at work. A system that says nothing here has no use for the trails.
+    fn state(&self) -> State {
+        State::default()
+    }
 }
 
 pub struct CgOutcome {
@@ -75,6 +127,40 @@ pub struct CgOutcome {
     pub escalated: bool,
     /// The final (re)start used an exact preconditioner: x solves S x = rhs directly.
     pub exact: bool,
+    /// Per column. `None` when a column of [`Others`] would have gone another way in this solve than
+    /// on its trail: then `x` is not that of the whole solve either, and is of no use.
+    pub trails: Option<Vec<Trail>>,
+}
+
+/// The columns of the whole solve that this one goes without.
+struct Others<'a> {
+    trails: &'a [&'a Trail],
+    /// Probes so far.
+    probes: usize,
+}
+
+impl Others<'_> {
+    /// Those that were not done at the next probe.
+    fn there(&self) -> impl Iterator<Item = &Met> + '_ {
+        self.trails.iter().filter_map(|t| t.probes.get(self.probes))
+    }
+
+    /// The next probe, at which the columns of this solve found `own`. Whether the preconditioner
+    /// changed, or `None` when one of the others would have gone on with another one.
+    fn probe(&mut self, sys: &mut dyn CgSystem, own: Probe, pool: &Pool, ctx: &Ctx) -> Result<Option<bool>, RfError> {
+        if self.there().any(|m| m.k != own.k) {
+            return Ok(None);
+        }
+        let p = self.there().fold(own, |p, m| Probe { k: p.k, rho_hat: p.rho_hat.max(m.rho_hat), remaining: p.remaining.max(m.remaining) });
+        let changed = match sys.probe(&p, pool, ctx)? {
+            Some(changed) => changed,
+            None => p.k == PROBE_AT && p.rho_hat > PROBE_RATIO && sys.can_escalate() && sys.escalate(pool, ctx)?,
+        };
+        let state = sys.state();
+        let same = self.there().all(|m| m.state == state);
+        self.probes += 1;
+        Ok(same.then_some(changed))
+    }
 }
 
 /// Per-column dot products of two m x w row-major blocks.
@@ -127,7 +213,8 @@ fn dots_chunk_inner<const W: usize>(a: &[f64], b: &[f64], w: usize, range: std::
 
 /// Solves S x = rhs for the w columns of `rhs` (m x w); `x` holds the start (warm or zero).
 /// `ss1`: per-column sum of squares after removing FE1 only; `ss0`: centered sum of squares
-/// (0 = constant column, stops at once).
+/// (0 = constant column, stops at once). `others`: the trails of the columns that belong to this
+/// solve but are known already.
 #[allow(clippy::too_many_arguments)]
 pub fn pcg(
     sys: &mut dyn CgSystem,
@@ -138,9 +225,12 @@ pub fn pcg(
     ss0: &[f64],
     tol: f64,
     maxiter: usize,
+    others: &[&Trail],
     pool: &Pool,
     ctx: &Ctx,
 ) -> Result<CgOutcome, RfError> {
+    let mut others = Others { trails: others, probes: 0 };
+    let mut trails = vec![Trail::default(); w];
     let n = rhs.len();
     let mut r = alloc_par(n, 0.0, pool)?;
     let mut z = alloc_par(n, 0.0, pool)?;
@@ -153,7 +243,7 @@ pub fn pcg(
     let floor: Vec<f64> = ss0.iter().map(|s| 1e-26 * s).collect();
     let mut thr = vec![0.0; w];
 
-    'restart: loop {
+    'restart: while w > 0 {
         // r = rhs - S x, z = M^-1 r, p = z, rho = r'z.
         let x_nonzero = if n <= CHUNK || pool.threads() <= 1 {
             x.iter().any(|v| *v != 0.0)
@@ -168,6 +258,10 @@ pub fn pcg(
         }
         ctx.check()?;
         sys.precond(&r, &mut z, pool);
+        let used = sys.state().used;
+        for (trail, _) in trails.iter_mut().zip(&active).filter(|(_, active)| **active) {
+            trail.used = trail.used.and(used);
+        }
         if sys.exact() {
             // x* = x + M^-1 (rhs - S x) for the active columns (the others stay frozen).
             let act = &active;
@@ -193,6 +287,9 @@ pub fn pcg(
                 });
             }
             iterations += 1;
+            for (trail, _) in trails.iter_mut().zip(&active).filter(|(_, active)| **active) {
+                trail.steps = iterations;
+            }
             exact = true;
             break 'restart;
         }
@@ -216,6 +313,9 @@ pub fn pcg(
                 return Err(RfError::Convergence(maxiter));
             }
             ctx.check()?;
+            for (trail, _) in trails.iter_mut().zip(&active).filter(|(_, active)| **active) {
+                trail.steps = iterations + 1;
+            }
             sys.matvec(&p, &mut q, pool)?;
             let pq = dots(&p, &q, w, pool);
             let mut gamma = vec![0.0; w];
@@ -260,18 +360,25 @@ pub fn pcg(
             if k == EARLY_PROBE_AT || k == PROBE_AT {
                 let (from, refv) = if k == PROBE_AT { (PROBE_FROM, &rho_from) } else { (EARLY_PROBE_FROM, &rho_early) };
                 let span = (k - from) as f64;
-                let (mut rho_hat, mut remaining) = (0.0f64, 0.0f64);
+                let mut all = Probe { k, rho_hat: 0.0, remaining: 0.0 };
                 let left = maxiter.saturating_sub(iterations) as f64;
-                for j in (0..w).filter(|&j| active[j] && refv[j] > 0.0) {
-                    let rh = (rho_new[j] / refv[j]).powf(1.0 / span);
-                    rho_hat = rho_hat.max(rh);
-                    let rem = if rh < 1.0 { (rho_new[j] / thr[j]).ln().max(0.0) / (1.0 / rh).ln() } else { left };
-                    remaining = remaining.max(rem.min(left));
+                for j in (0..w).filter(|&j| active[j]) {
+                    let (mut rh, mut rem) = (0.0f64, 0.0f64);
+                    if refv[j] > 0.0 {
+                        rh = (rho_new[j] / refv[j]).powf(1.0 / span);
+                        rem = if rh < 1.0 { (rho_new[j] / thr[j]).ln().max(0.0) / (1.0 / rh).ln() } else { left }.min(left);
+                        all.rho_hat = all.rho_hat.max(rh);
+                        all.remaining = all.remaining.max(rem);
+                    }
+                    trails[j].probes.push(Met { k, rho_hat: rh, remaining: rem, state: State::default() });
                 }
-                let changed = match sys.probe(&Probe { k, rho_hat, remaining }, pool, ctx)? {
-                    Some(changed) => changed,
-                    None => k == PROBE_AT && rho_hat > PROBE_RATIO && sys.can_escalate() && sys.escalate(pool, ctx)?,
+                let Some(changed) = others.probe(sys, all, pool, ctx)? else {
+                    return Ok(CgOutcome { iterations, escalated, exact, trails: None });
                 };
+                let state = sys.state();
+                for (trail, _) in trails.iter_mut().zip(&active).filter(|(_, active)| **active) {
+                    trail.probes.last_mut().expect("pushed above").state = state;
+                }
                 if changed {
                     escalated = true;
                     continue 'restart;
@@ -288,7 +395,15 @@ pub fn pcg(
             rho = rho_new;
         }
     }
-    Ok(CgOutcome { iterations, escalated, exact })
+    // The probes that only the others were there for.
+    loop {
+        let Some(k) = others.there().next().map(|m| m.k) else { break };
+        if others.probe(sys, Probe { k, rho_hat: 0.0, remaining: 0.0 }, pool, ctx)?.is_none() {
+            return Ok(CgOutcome { iterations, escalated, exact, trails: None });
+        }
+    }
+    let iterations = others.trails.iter().map(|t| t.steps).fold(iterations, usize::max);
+    Ok(CgOutcome { iterations, escalated, exact, trails: Some(trails) })
 }
 
 fn copy_slice(dst: &mut [f64], src: &[f64], pool: &Pool) {

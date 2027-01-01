@@ -72,17 +72,26 @@ pub(crate) fn exec_window_command(
     word: &str,
     rest: &str,
 ) -> Result<bool, SessionError> {
-    let is = |full: &str, min: usize| word.len() >= min && full.starts_with(word);
-    if is("browse", 2) {
-        exec_browse(session, rest, false)?;
-    } else if is("edit", 2) {
-        exec_browse(session, rest, true)?;
-    } else if is("doedit", 4) {
-        exec_doedit(session, rest)?;
-    } else {
-        return Ok(false);
+    match window_command(word) {
+        Some("browse") => exec_browse(session, rest, false)?,
+        Some("edit") => exec_browse(session, rest, true)?,
+        Some(_) => exec_doedit(session, rest)?,
+        None => return Ok(false),
     }
     Ok(true)
+}
+
+/// The full name of the command of this module that `word` names or shortens.
+fn window_command(word: &str) -> Option<&'static str> {
+    [("browse", 2), ("edit", 2), ("doedit", 4)]
+        .into_iter()
+        .find(|&(full, min)| word.len() >= min && full.starts_with(word))
+        .map(|(full, _)| full)
+}
+
+/// Whether [`exec_window_command`] runs `word`.
+pub(crate) fn opens_window(word: &str) -> bool {
+    window_command(word).is_some()
 }
 
 /// `browse|edit [varlist] [if] [in] [, nolabel]`

@@ -6,11 +6,14 @@
 //! cluster) are split into fixed chunks of [`CHUNK`], or into a data-determined number of row
 //! ranges ([`stream_sums`]), and partial sums are combined in order.
 
+use std::ops::Range;
+
 use rayon::prelude::*;
 
 use crate::error::RfError;
 use crate::factor::{self, Codes};
-use crate::par::{self, CHUNK, Pool};
+use crate::par::{self, CHUNK, Pool, dispatch_width};
+use crate::stats::{Sums, add_rows};
 
 /// Relative pivot tolerance of [`invsym`]: a pivot is zero when it is <= `INVSYM_TOL`*(its
 /// original diagonal). Stata does not document the tolerance of Mata `invsym()`; plan sec. 3.2 fixes it.
@@ -215,15 +218,80 @@ fn mirror_upper(acc: &mut [f64], m: usize) {
     }
 }
 
+/// The design rows a_i (m values each) of a variance and their multipliers.
+pub(crate) trait Rows: Sync {
+    /// Fills `a` with the design row of row `i` and returns its multiplier.
+    fn row(&self, i: usize, a: &mut [f64]) -> f64;
+
+    /// The same for the rows `range`: their design rows side by side in `a`, the multipliers in `s`.
+    fn rows(&self, range: Range<usize>, a: &mut [f64], s: &mut [f64]) {
+        let m = a.len() / range.len().max(1);
+        for ((i, a), s) in range.zip(a.chunks_exact_mut(m.max(1))).zip(s) {
+            *s = self.row(i, a);
+        }
+    }
+}
+
+/// [`Rows`] of a function that fills one design row and returns its multiplier.
+pub(crate) struct ByRow<F>(pub F);
+
+impl<F: Fn(usize, &mut [f64]) -> f64 + Sync> Rows for ByRow<F> {
+    fn row(&self, i: usize, a: &mut [f64]) -> f64 {
+        self.0(i, a)
+    }
+}
+
+/// [`Rows`] in another order: row `k` is the row `order[k]`.
+struct Sorted<'a, R> {
+    rows: &'a R,
+    order: Option<&'a [u32]>,
+}
+
+impl<R: Rows> Rows for Sorted<'_, R> {
+    fn row(&self, i: usize, a: &mut [f64]) -> f64 {
+        self.rows.row(self.order.map_or(i, |order| order[i] as usize), a)
+    }
+
+    fn rows(&self, range: Range<usize>, a: &mut [f64], s: &mut [f64]) {
+        let m = a.len() / range.len().max(1);
+        match self.order {
+            None => self.rows.rows(range, a, s),
+            Some(order) => {
+                for ((&i, a), s) in order[range].iter().zip(a.chunks_exact_mut(m.max(1))).zip(s) {
+                    *s = self.rows.row(i as usize, a);
+                }
+            }
+        }
+    }
+}
+
+/// How many design rows are made at once.
+const TILE: usize = 128;
+
+/// Calls `f` with the design rows and multipliers of `range`, [`TILE`] rows at a time.
+fn tiles(rows: &impl Rows, range: Range<usize>, m: usize, mut f: impl FnMut(Range<usize>, &[f64], &[f64])) {
+    if m == 0 {
+        return;
+    }
+    let (mut a, mut s) = (vec![0.0; TILE * m], [0.0; TILE]);
+    for lo in range.clone().step_by(TILE) {
+        let tile = lo..(lo + TILE).min(range.end);
+        let (a, s) = (&mut a[..tile.len() * m], &mut s[..tile.len()]);
+        rows.rows(tile.clone(), a, s);
+        f(tile, a, s);
+    }
+}
+
 /// Robust meat sum_i m_i*a_i a_i^T (m x m). `row(i, a)` fills the design row a_i (length m) of row i
 /// and returns its multiplier m_i (reghdfe: e^2 unweighted, e^2*w for fw, (e*w_v)^2 for aw/pw).
 pub(crate) fn robust_meat(n: usize, m: usize, pool: &Pool, row: impl Fn(usize, &mut [f64]) -> f64 + Sync) -> Vec<f64> {
+    robust_meat_of(n, m, pool, &ByRow(row))
+}
+
+/// [`robust_meat`] of design rows that are made several at a time.
+pub(crate) fn robust_meat_of(n: usize, m: usize, pool: &Pool, rows: &impl Rows) -> Vec<f64> {
     let mut acc = par::sum_chunks(pool, n, CHUNK, m * m, |range, acc| {
-        let mut a = vec![0.0; m];
-        for i in range {
-            let s = row(i, &mut a);
-            add_outer_upper(acc, &a, s, m);
-        }
+        tiles(rows, range, m, |_, a, s| dispatch_width!(m, true, add_rows(a, Sums::Outer, m, Some(s), acc)));
     });
     mirror_upper(&mut acc, m);
     acc
@@ -240,21 +308,16 @@ pub(crate) fn group_rows(codes: &[u32], g: usize, pool: &Pool) -> Result<Option<
     Ok(Some(crate::structure::scatter_by_code(codes, g, pool)?.1))
 }
 
-/// Cluster meat sum_g s_g s_g^T with s_g = sum_{i in g} score_i*a_i (m x m). `row(i, a)` fills a_i and
-/// returns score_i (reghdfe: e_i*w_i with w = w_v, fw or 1). `codes` are row-order cluster codes < g.
+/// Cluster meat sum_g s_g s_g^T with s_g = sum_{i in g} score_i*a_i (m x m). The multipliers of `rows`
+/// are the score_i (reghdfe: e_i*w_i with w = w_v, fw or 1). `codes` are row-order cluster codes < g.
 ///
 /// Deterministic: positions in grouped order are split into fixed chunks; groups interior to a
 /// chunk are accumulated locally, groups crossing chunk boundaries are stitched in chunk order.
-pub(crate) fn cluster_meat(
-    codes: &[u32],
-    g: usize,
-    m: usize,
-    pool: &Pool,
-    row: impl Fn(usize, &mut [f64]) -> f64 + Sync,
-) -> Result<Vec<f64>, RfError> {
+pub(crate) fn cluster_meat(codes: &[u32], g: usize, m: usize, pool: &Pool, rows: &impl Rows) -> Result<Vec<f64>, RfError> {
     let n = codes.len();
     let perm = group_rows(codes, g, pool)?;
     let at = |pos: usize| -> usize { perm.as_ref().map_or(pos, |p| p[pos] as usize) };
+    let sorted = Sorted { rows, order: perm.as_deref() };
     struct Part {
         local: Vec<f64>,
         first: (u32, Vec<f64>),
@@ -262,30 +325,37 @@ pub(crate) fn cluster_meat(
     }
     let parts: Vec<Part> = par::map_chunks(pool, n, CHUNK, |_, range| {
         let mut local = vec![0.0; m * m];
-        let mut a = vec![0.0; m];
         let mut cur_g = codes[at(range.start)];
-        let mut cur = vec![0.0; m];
+        let first_g = cur_g;
         let mut first: Option<(u32, Vec<f64>)> = None;
-        for pos in range {
-            let i = at(pos);
-            let gi = codes[i];
-            if gi != cur_g {
-                let done = std::mem::replace(&mut cur, vec![0.0; m]);
-                if first.is_none() {
-                    first = Some((cur_g, done));
-                } else {
-                    add_outer_upper(&mut local, &done, 1.0, m);
-                }
-                cur_g = gi;
+        // The sums of the group at hand, then those of the groups that start in the tile.
+        let mut sums = vec![0.0; (TILE + 1) * m];
+        let mut groups = [0u32; TILE];
+        tiles(&sorted, range, m, |tile, a, s| {
+            let groups = &mut groups[..tile.len()];
+            let mut open = 0;
+            for (group, pos) in groups.iter_mut().zip(tile) {
+                let gi = codes[at(pos)];
+                open += u32::from(gi != cur_g);
+                (cur_g, *group) = (gi, open);
             }
-            let s = row(i, &mut a);
-            for (c, v) in cur.iter_mut().zip(&a) {
-                *c += s * v;
+            let open = open as usize;
+            dispatch_width!(m, true, add_rows(a, Sums::Groups(groups), m, Some(s), &mut sums));
+            let mut done = &sums[..open * m];
+            if open > 0 && first.is_none() {
+                first = Some((first_g, done[..m].to_vec()));
+                done = &done[m..];
             }
-        }
+            if !done.is_empty() {
+                dispatch_width!(m, false, add_rows(done, Sums::Outer, m, None, &mut local));
+            }
+            sums.copy_within(open * m..(open + 1) * m, 0);
+            sums[m..(open + 1) * m].fill(0.0);
+        });
+        sums.truncate(m);
         match first {
-            None => Part { local, first: (cur_g, cur), last: None },
-            Some(f) => Part { local, first: f, last: Some((cur_g, cur)) },
+            None => Part { local, first: (cur_g, sums), last: None },
+            Some(f) => Part { local, first: f, last: Some((cur_g, sums)) },
         }
     });
     let mut acc_local = vec![0.0; m * m];
@@ -336,7 +406,7 @@ const STREAM_MAX_TASKS: usize = 64;
 /// dimensions (`codes` in row order, `g` levels each) in one pass over the rows. The rows are cut
 /// into `tasks` fixed ranges, each summed in row order into its own sums, which are added in
 /// task order: the result depends only on the data and `tasks`, never on the thread count.
-fn stream_sums(dims: &[(&[u32], usize)], n: usize, m: usize, tasks: usize, pool: &Pool, row: &(impl Fn(usize, &mut [f64]) -> f64 + Sync)) -> Vec<Vec<f64>> {
+fn stream_sums(dims: &[(&[u32], usize)], n: usize, m: usize, tasks: usize, pool: &Pool, rows: &impl Rows) -> Vec<Vec<f64>> {
     let mut offs = Vec::with_capacity(dims.len());
     let mut len = 0usize;
     for &(_, g) in dims {
@@ -348,16 +418,12 @@ fn stream_sums(dims: &[(&[u32], usize)], n: usize, m: usize, tasks: usize, pool:
             .into_par_iter()
             .map(|t| {
                 let mut acc = vec![0.0; len];
-                let mut a = vec![0.0; m];
-                for i in t * n / tasks..(t + 1) * n / tasks {
-                    let s = row(i, &mut a);
-                    for (&(codes, _), &o) in dims.iter().zip(&offs) {
-                        let at = o + codes[i] as usize * m;
-                        for (c, v) in acc[at..at + m].iter_mut().zip(&a) {
-                            *c += s * v;
-                        }
+                tiles(rows, t * n / tasks..(t + 1) * n / tasks, m, |tile, a, s| {
+                    for (&(codes, g), &o) in dims.iter().zip(&offs) {
+                        let what = Sums::Groups(&codes[tile.clone()]);
+                        dispatch_width!(m, true, add_rows(a, what, m, Some(s), &mut acc[o..o + g * m]));
                     }
-                }
+                });
                 acc
             })
             .collect()
@@ -382,14 +448,14 @@ pub(crate) fn stream_score_sums(codes: &[u32], g: usize, m: usize, pool: &Pool, 
     }
     let n = codes.len();
     let tasks = (STREAM_BYTES / (8 * len).max(1)).clamp(1, STREAM_MAX_TASKS).min(n.div_ceil(CHUNK).max(1));
-    stream_sums(&[(codes, g)], n, m, tasks, pool, row).pop()
+    stream_sums(&[(codes, g)], n, m, tasks, pool, &ByRow(row)).pop()
 }
 
 /// sum_c s_c s_c^T (m x m) of cluster sums `sums` (g x m, row-major), clusters in order.
 fn meat_of_sums(sums: &[f64], m: usize) -> Vec<f64> {
     let mut meat = vec![0.0; m * m];
-    for s in sums.chunks_exact(m.max(1)) {
-        add_outer_upper(&mut meat, s, 1.0, m);
+    if m > 0 {
+        dispatch_width!(m, false, add_rows(sums, Sums::Outer, m, None, &mut meat));
     }
     mirror_upper(&mut meat, m);
     meat
@@ -412,7 +478,12 @@ pub(crate) fn multiway_meat(
     pool: &Pool,
     row: impl Fn(usize, &mut [f64]) -> f64 + Sync,
 ) -> Result<Vec<f64>, RfError> {
-    multiway_meat_scaled(dims, row_order, m, pool, |_| 1.0, row)
+    multiway_meat_of(dims, row_order, m, pool, &ByRow(row))
+}
+
+/// [`multiway_meat`] of design rows that are made several at a time.
+pub(crate) fn multiway_meat_of(dims: &[ClusterCodes], row_order: &[u32], m: usize, pool: &Pool, rows: &impl Rows) -> Result<Vec<f64>, RfError> {
+    multiway_meat_with(dims, row_order, m, pool, |_| 1.0, rows, STREAM_BYTES)
 }
 
 /// [`multiway_meat`] with every subset meat multiplied by `scale(G_S)`, G_S the number of
@@ -425,7 +496,7 @@ pub(crate) fn multiway_meat_scaled(
     scale: impl Fn(usize) -> f64,
     row: impl Fn(usize, &mut [f64]) -> f64 + Sync,
 ) -> Result<Vec<f64>, RfError> {
-    multiway_meat_with(dims, row_order, m, pool, scale, row, STREAM_BYTES)
+    multiway_meat_with(dims, row_order, m, pool, scale, &ByRow(row), STREAM_BYTES)
 }
 
 /// [`multiway_meat_scaled`] with `stream_bytes` for the sums of the streamed subsets: subsets (in
@@ -437,7 +508,7 @@ fn multiway_meat_with(
     m: usize,
     pool: &Pool,
     scale: impl Fn(usize) -> f64,
-    row: impl Fn(usize, &mut [f64]) -> f64 + Sync,
+    rows: &impl Rows,
     stream_bytes: usize,
 ) -> Result<Vec<f64>, RfError> {
     let q = dims.len();
@@ -473,10 +544,10 @@ fn multiway_meat_with(
         .collect();
     let tasks = (stream_bytes / (8 * len).max(1)).clamp(1, STREAM_MAX_TASKS).min(n.div_ceil(CHUNK).max(1));
     let stream_dims: Vec<(&[u32], usize)> = subs.iter().zip(&streamed).filter(|&(_, &s)| s).map(|((_, c, g), _)| (c.as_slice(), *g)).collect();
-    let mut sums = if stream_dims.is_empty() { Vec::new() } else { stream_sums(&stream_dims, n, m, tasks, pool, &row) }.into_iter();
+    let mut sums = if stream_dims.is_empty() { Vec::new() } else { stream_sums(&stream_dims, n, m, tasks, pool, rows) }.into_iter();
     let mut meat = vec![0.0; m * m];
     for ((sign, codes, g), s) in subs.iter().zip(&streamed) {
-        let part = if *s { meat_of_sums(&sums.next().expect("one sum per streamed subset"), m) } else { cluster_meat(codes, *g, m, pool, &row)? };
+        let part = if *s { meat_of_sums(&sums.next().expect("one sum per streamed subset"), m) } else { cluster_meat(codes, *g, m, pool, rows)? };
         let f = sign * scale(*g);
         for (a, v) in meat.iter_mut().zip(&part) {
             *a += f * v;
@@ -754,7 +825,7 @@ mod tests {
             s[codes[i] as usize][1] += e * a[1];
         }
         let brute: Vec<f64> = (0..4).map(|ij| s.iter().map(|v| v[ij / 2] * v[ij % 2]).sum()).collect();
-        let run = |t| par::with_pool(t, |pool| cluster_meat(&codes, 337, 2, pool, row)).unwrap().unwrap();
+        let run = |t| par::with_pool(t, |pool| cluster_meat(&codes, 337, 2, pool, &ByRow(row))).unwrap().unwrap();
         let a = run(1);
         assert_eq!(a, run(5));
         for (x, y) in a.iter().zip(&brute) {
@@ -762,11 +833,11 @@ mod tests {
         }
         let mut sorted = codes.clone();
         sorted.sort();
-        let b = par::with_pool(3, |pool| cluster_meat(&sorted, 337, 2, pool, |i, a| {
+        let b = par::with_pool(3, |pool| cluster_meat(&sorted, 337, 2, pool, &ByRow(|i: usize, a: &mut [f64]| {
             a[0] = 1.0;
             a[1] = i as f64;
             1.0
-        }))
+        })))
         .unwrap()
         .unwrap();
         assert!(b[0] > 0.0);
@@ -806,7 +877,7 @@ mod tests {
         let dims = [ClusterCodes { codes: &d0, g: g0 }, ClusterCodes { codes: &d1, g: g1 }];
         // Every subset streamed, only the two dimensions (not the intersection), none.
         for budget in [STREAM_BYTES, (g0 + g1) * m * 8 * STREAM_MIN_TASKS, 0] {
-            let run = |t| par::with_pool(t, |pool| multiway_meat_with(&dims, &row_order, m, pool, |_| 1.0, row, budget)).unwrap().unwrap();
+            let run = |t| par::with_pool(t, |pool| multiway_meat_with(&dims, &row_order, m, pool, |_| 1.0, &ByRow(row), budget)).unwrap().unwrap();
             let a = run(1);
             assert_eq!(a, run(4), "budget {budget}");
             for (x, y) in a.iter().zip(&brute) {

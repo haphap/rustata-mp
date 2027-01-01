@@ -2159,13 +2159,19 @@ fn report(session: &mut StataSession, est: &EstimationResult, show: &Show) {
         r.set_scalar("k_eform", StataScalar::from_f64(1.0));
     }
     if shown {
-        for line in format_report(est, show, k_f, &rows) {
+        for line in format_report(session, est, show, k_f, &rows) {
             session.write_output_line(&line);
         }
     }
 }
 
-fn format_report(est: &EstimationResult, show: &Show, k_f: usize, rows: &[Row]) -> Vec<String> {
+fn format_report(
+    session: &StataSession,
+    est: &EstimationResult,
+    show: &Show,
+    k_f: usize,
+    rows: &[Row],
+) -> Vec<String> {
     let scalar = |key: &str| match est.scalars.get(key) {
         Some(StataScalar::Float(v)) => *v,
         _ => f64::NAN,
@@ -2177,11 +2183,9 @@ fn format_report(est: &EstimationResult, show: &Show, k_f: usize, rows: &[Row]) 
     fixed.v = (0..k_f * k_f)
         .map(|i| est.v[i / k_f * k + i % k_f])
         .collect();
-    let lines = fixed.format_table_at_level(show.level);
-    let split = lines.iter().position(String::is_empty).unwrap_or(0);
     let mut out = Vec::new();
     if !show.display.noheader {
-        out.extend_from_slice(&lines[..split]);
+        out.extend(fixed.header_lines());
         if !show.nogroup {
             let vars = est.macros.get("ivars").map_or("", String::as_str);
             let mut vars: Vec<&str> = vars.split_whitespace().collect();
@@ -2217,7 +2221,8 @@ fn format_report(est: &EstimationResult, show: &Show, k_f: usize, rows: &[Row]) 
         }
     }
     if !show.display.notable {
-        out.extend_from_slice(&lines[split..]);
+        out.push(String::new());
+        out.extend(fixed.table_lines(session, show.level));
     }
     if !show.noretable {
         out.push(format!(

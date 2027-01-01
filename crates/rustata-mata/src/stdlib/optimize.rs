@@ -47,6 +47,7 @@ pub(super) fn register(
             let outcome = run(c, &mut s, false)?;
             c.set(0, MataValue::structure(s.clone()))?;
             if c.name == "_optimize" {
+                say_error(c, &s, &outcome);
                 return Ok(rs(outcome.errorcode));
             }
             if outcome.errorcode != 0.0 {
@@ -60,6 +61,7 @@ pub(super) fn register(
             let outcome = run(c, &mut s, true)?;
             c.set(0, MataValue::structure(s.clone()))?;
             if c.name == "_optimize_evaluate" {
+                say_error(c, &s, &outcome);
                 return Ok(rs(outcome.errorcode));
             }
             if outcome.errorcode != 0.0 {
@@ -110,7 +112,7 @@ pub(super) fn register(
         "optimize_init_technique" [M::mutate_from(2, B::MutateSlot(1 << 0), E::PURE)] => |c| setter(c, "technique", lowercase_choice),
         "optimize_init_singularHmethod" [M::mutate_from(2, B::MutateSlot(1 << 0), E::PURE)] => |c| setter(c, "singularHmethod", lowercase_choice),
         "optimize_init_params" [M::mutate_from(2, B::MutateSlot(1 << 0), E::PURE)] => |c| setter(c, "params", real_any),
-        "optimize_init_nmsimplexdeltas" [M::mutate_from(2, B::MutateSlot(1 << 0), E::PURE)] => |c| setter(c, "nmsimplexdeltas", real_any),
+        "optimize_init_nmsimplexdeltas" [M::mutate_from(2, B::MutateSlot(1 << 0), E::PURE)] => |c| setter(c, "nmsimplexdeltas", simplex_deltas),
         "optimize_init_constraints" [M::mutate_from(2, B::MutateSlot(1 << 0), E::PURE)] => |c| setter(c, "constraints", real_any),
         "optimize_init_cluster" [M::mutate_from(2, B::MutateSlot(1 << 0), E::PURE)] => |c| setter(c, "cluster", |v| Ok(v.clone())),
         "optimize_init_colstripe" [M::mutate_from(2, B::MutateSlot(1 << 0), E::PURE)] => |c| setter(c, "colstripe", |v| Ok(v.clone())),
@@ -362,6 +364,49 @@ fn real_any(v: &MataValue) -> MataResult<MataValue> {
     }
 }
 
+/// `optimize_init_nmsimplexdeltas()` takes a row of numbers, also an empty one.
+fn simplex_deltas(v: &MataValue) -> MataResult<MataValue> {
+    let v = real_any(v)?;
+    if let MataValue::RealMatrix(m) = &v {
+        if m.rows() != 1 {
+            return Err(MataError::runtime(3202, "rowvector required"));
+        }
+        if m.as_slice().iter().any(|x| x.is_missing()) {
+            return Err(MataError::runtime(3498, "missing values not allowed"));
+        }
+    }
+    Ok(v)
+}
+
+/// The edges of the first simplex, one for each of the `n` parameters. One number counts for all of
+/// them, and so does any count of equal numbers, which Stata then keeps as one. A run that goes on with
+/// the last one takes them as they are, whatever `ptol` has become.
+fn simplex_edges(s: &mut MataStruct, n: usize) -> Result<Vec<f64>, Outcome> {
+    let deltas = numbers(s, "nmsimplexdeltas");
+    let ptol = field_f64(s, "ptol").unwrap_or(1e-6);
+    let (code, returncode, text) = if deltas.is_empty() {
+        (17.0, 111, "simplex delta required")
+    } else if restarts(s) && deltas.iter().any(|d| d.abs() < 10.0 * ptol) {
+        let text = "simplex delta value too small (must be greater than 10*ptol in absolute value)";
+        (19.0, 198, text)
+    } else if deltas.iter().all(|d| *d == deltas[0]) {
+        set_field(s, "nmsimplexdeltas", rs(deltas[0]));
+        return Ok(vec![deltas[0]; n]);
+    } else if deltas.len() == n {
+        return Ok(deltas);
+    } else {
+        let text = "simplex delta not conformable with parameter vector";
+        (18.0, 3499, text)
+    };
+    // The results of an earlier run stay, but for the parameters.
+    let converged = field(s, "r_converged");
+    let failed = fail(s, code, returncode, text);
+    set_field(s, "r_converged", converged);
+    let params = field(s, "params");
+    set_field(s, "r_params", params);
+    Err(failed)
+}
+
 /// `optimize_init_X(S, v)` stores `v`; `optimize_init_X(S)` returns the setting.
 fn setter(
     c: &mut Call<'_>,
@@ -490,6 +535,14 @@ fn fail(s: &mut MataStruct, errorcode: f64, returncode: i32, text: &str) -> Outc
     }
 }
 
+/// `_optimize()` returns the error, and prints its text unless `verbose` is 0.
+fn say_error(c: &mut Call<'_>, s: &MataStruct, outcome: &Outcome) {
+    if outcome.errorcode != 0.0 && field_f64(s, "verbose") != Some(0.0) {
+        c.host_mut()
+            .write_output(&format!("{}\n", outcome.errortext));
+    }
+}
+
 fn restarts(s: &MataStruct) -> bool {
     field_f64(s, "restart") == Some(1.0)
 }
@@ -558,6 +611,13 @@ fn run(c: &mut Call<'_>, s: &mut MataStruct, evaluate_only: bool) -> MataResult<
     let is_nm = technique.split_whitespace().next() == Some("nm");
     if is_nm && !evaluate_only {
         return run_nelder_mead(c, s);
+    }
+    if is_nm
+        && evaluator(s).is_ok()
+        && let Ok(p) = start(s)
+        && let Err(outcome) = simplex_edges(s, p.len())
+    {
+        return Ok(outcome);
     }
     run_derivative(c, s, &technique, evaluate_only)
 }
@@ -1090,14 +1150,16 @@ fn run_nelder_mead(c: &mut Call<'_>, s: &mut MataStruct) -> MataResult<Outcome> 
         Err(outcome) => return Ok(outcome),
     };
     let n = p0.len();
-    let deltas: Vec<f64> = match &field(s, "nmsimplexdeltas") {
-        MataValue::RealMatrix(m) if m.len() == n => m
-            .as_slice()
-            .iter()
-            .map(|x| x.value().unwrap_or(f64::NAN))
-            .collect(),
-        _ => return Ok(fail(s, 17.0, 111, "simplex delta required")),
+    let deltas = match simplex_edges(s, n) {
+        Ok(deltas) => deltas,
+        Err(outcome) => return Ok(outcome),
     };
+    if !numbers(s, "constraints").is_empty() {
+        return Err(MataError::runtime(
+            199,
+            "optimize(): technique nm with constraints",
+        ));
+    }
     let nargs = field_f64(s, "nargs").unwrap_or(0.0) as usize;
     let problem = Problem {
         name,
@@ -1148,60 +1210,66 @@ fn run_nelder_mead(c: &mut Call<'_>, s: &mut MataStruct) -> MataResult<Outcome> 
     let value0 = MataValue::RealMatrix(Matrix::scalar(reported[n]));
     set_field(s, "r_value0", value0);
 
-    let mut log = vec![reported[n]];
+    // The log has the values that are made larger, so those of a minimum with the other sign.
+    let mut log = vec![-vals[n]];
     let mut it = 0.0f64;
-    let converged;
+    let mut best;
+    let mut converged;
+    let mut missing = false;
+    // The order of the operations is Stata's, to the last bit: a value in the last place decides which
+    // way the simplex goes on a function that is flat or has steps.
     loop {
         let (lo, hi) = extremes(&vals);
-        let p_conv = slots[hi]
-            .iter()
-            .zip(&slots[lo])
-            .all(|(&a, &b)| reldif(a, b) < ptol);
-        if reldif(vals[hi], vals[lo]) < vtol || p_conv {
-            converged = true;
-            break;
-        }
-        if it >= maxiter {
-            converged = false;
+        // The parameters of an error are those of the start until the first step is done.
+        let kept = if it > 0.0 { lo } else { n };
+        best = (slots[kept].clone(), reported[kept], -vals[kept]);
+        let mut pairs = slots[lo].iter().zip(&slots[hi]);
+        converged = it > 0.0
+            && (reldif(vals[lo], vals[hi]) < vtol || pairs.all(|(&a, &b)| reldif(a, b) < ptol));
+        if converged || it >= maxiter {
             break;
         }
         it += 1.0;
         if it > 1.0 {
-            log.push(reported[lo]);
+            log.push(-vals[lo]);
         }
         let second = (0..=n)
             .filter(|&i| i != hi)
             .map(|i| vals[i])
             .fold(f64::NEG_INFINITY, f64::max);
+        let worst = &slots[hi];
         let mut centroid = vec![0.0; n];
-        for (i, v) in slots.iter().enumerate() {
-            if i != hi {
-                for (cj, vj) in centroid.iter_mut().zip(v) {
-                    *cj += vj;
-                }
+        for row in &slots {
+            for (cj, vj) in centroid.iter_mut().zip(row) {
+                *cj += vj;
             }
         }
-        for cj in &mut centroid {
-            *cj /= n as f64;
+        for (cj, wj) in centroid.iter_mut().zip(worst) {
+            *cj = (*cj - wj) / n as f64;
         }
-        let worst = slots[hi].clone();
         let r: Vec<f64> = centroid
             .iter()
-            .zip(&worst)
-            .map(|(cj, wj)| cj + (cj - wj))
+            .zip(worst)
+            .map(|(cj, wj)| 2.0 * cj - wj)
             .collect();
         let (fr, rr) = problem.eval(c, &r)?;
+        if rr.is_missing() {
+            missing = true;
+            break;
+        }
         if fr < vals[lo] {
-            let e: Vec<f64> = centroid
-                .iter()
-                .zip(&worst)
-                .map(|(cj, wj)| cj + 2.0 * (cj - wj))
-                .collect();
+            let further = |by: f64| -> Vec<f64> {
+                let pairs = r.iter().zip(&centroid);
+                pairs.map(|(rj, cj)| by * rj - cj).collect()
+            };
+            let mut by = 2.0;
+            let e = further(by);
             let (fe, re) = problem.eval(c, &e)?;
             if fe < fr {
                 let (mut x, mut fx, mut rx) = (e, fe, re);
                 loop {
-                    let y: Vec<f64> = x.iter().zip(&centroid).map(|(a, b)| 2.0 * a + b).collect();
+                    by *= 2.0;
+                    let y = further(by);
                     let (fy, ry) = problem.eval(c, &y)?;
                     if fy < fx {
                         (x, fx, rx) = (y, fy, ry);
@@ -1227,12 +1295,12 @@ fn run_nelder_mead(c: &mut Call<'_>, s: &mut MataStruct) -> MataResult<Outcome> 
                 vals[hi] = fr;
                 reported[hi] = rr;
             }
-            let best = slots[lo].clone();
+            let nearest = slots[lo].clone();
             for i in 0..=n {
                 if i != lo {
                     let v: Vec<f64> = slots[i]
                         .iter()
-                        .zip(&best)
+                        .zip(&nearest)
                         .map(|(a, b)| (a + b) / 2.0)
                         .collect();
                     let (fv, rvv) = problem.eval(c, &v)?;
@@ -1241,24 +1309,28 @@ fn run_nelder_mead(c: &mut Call<'_>, s: &mut MataStruct) -> MataResult<Outcome> 
                     reported[i] = rvv;
                 }
             }
+            missing = reported.iter().any(|value| value.is_missing());
+            if missing {
+                break;
+            }
         }
     }
-    let (lo, _) = extremes(&vals);
+    let (params, value, logged) = best;
     let params = rv(Matrix::row_vector(
-        slots[lo].iter().map(|x| MataReal::new(*x)).collect(),
+        params.into_iter().map(MataReal::new).collect(),
     ));
     set_field(s, "r_params", params);
-    if it > 0.0 {
-        log.push(reported[lo]);
+    if it > 0.0 && !missing {
+        log.push(logged);
     }
-    let log: Vec<f64> = log.iter().map(|x| x.value().unwrap_or(f64::NAN)).collect();
     post_log(s, &log);
     count_evaluations(s, [problem.calls.get(), 0, 0]);
-    set_field(
-        s,
-        "r_value",
-        MataValue::RealMatrix(Matrix::scalar(reported[lo])),
-    );
+    set_field(s, "r_value", MataValue::RealMatrix(Matrix::scalar(value)));
+    if missing {
+        set_field(s, "r_iterations", rs(it));
+        let text = "missing values returned by evaluator";
+        return Ok(fail(s, 3.0, 430, text));
+    }
     set_field(s, "r_iterations", rs(it + 1.0));
     set_field(s, "r_converged", rs(if converged { 1.0 } else { 0.0 }));
     set_field(s, "r_errorcode", rs(0.0));

@@ -4,16 +4,12 @@
 
 use super::{Options, floats, scalar};
 use crate::commands::result_tables::show;
-use crate::dataset::{StataDataset, StataNum};
-use crate::estimation::estout::abbrev_row_label;
-use crate::session::{MatrixCell, ReturnStore, StataMatrix, StataMissing};
-use std::collections::{BTreeMap, BTreeSet};
-
-const LINE: usize = 78;
-const MEANS: [&str; 4] = ["mean", "total", "proportion", "ratio"];
+use crate::dataset::StataDataset;
+use crate::estimation::coefficient_table::{Bases, LINE, Line, MEANS, Printed};
+use crate::session::{MatrixCell, ReturnStore, StataMatrix};
 
 /// The options for ratios: how the ratios and those of the constant are called, and the commands.
-pub(super) const RATIOS: [(&str, &str, &str, &str, &str); 5] = [
+pub(in crate::estimation) const RATIOS: [(&str, &str, &str, &str, &str); 5] = [
     (
         "or",
         "Odds ratio",
@@ -73,237 +69,6 @@ const DERIVED: [(&str, &str, f64, &str); 9] = [
     ("ln_p", "1/p", -1.0, "streg"),
     ("lngamma", "gamma", 1.0, "streg"),
 ];
-
-/// A part of a coefficient's name: `2` and `o` of `2o.g`, `c` and `L` of `cL.x`.
-struct Part<'a> {
-    level: Option<i64>,
-    marks: &'a str,
-    series: &'a str,
-    variable: &'a str,
-}
-
-impl<'a> Part<'a> {
-    fn of(text: &'a str) -> Self {
-        let split = text.rsplit_once('.').filter(|_| !text.contains('('));
-        let (operator, variable) = split.unwrap_or(("", text));
-        let marks = operator.trim_start_matches(|c: char| c.is_ascii_digit());
-        let series = marks.trim_start_matches(|c: char| c.is_ascii_lowercase());
-        Self {
-            level: operator[..operator.len() - marks.len()].parse().ok(),
-            marks: &marks[..marks.len() - series.len()],
-            series,
-            variable,
-        }
-    }
-
-    fn is_base(&self) -> bool {
-        self.marks.contains('b') && !self.marks.contains("bn")
-    }
-
-    fn is_omitted(&self) -> bool {
-        self.marks.contains('o')
-    }
-}
-
-/// How the rows of a term look.
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Plain,
-    /// A variable with a time-series operator.
-    Series,
-    Factor,
-    /// A product with factor levels.
-    Interaction,
-    /// A product of continuous variables.
-    Product,
-}
-
-struct Term<'a> {
-    parts: Vec<Part<'a>>,
-    kind: Kind,
-    /// The variables of the name in the pieces that a line can end with: `g#`, `c.x`.
-    pieces: Vec<String>,
-}
-
-impl<'a> Term<'a> {
-    fn of(name: &'a str) -> Self {
-        let texts: Vec<&str> = name.split_inclusive(['#', '@']).collect();
-        let parts = texts
-            .iter()
-            .map(|text| Part::of(text.trim_end_matches(['#', '@'])));
-        let parts: Vec<Part> = parts.collect();
-        let kind = match (&parts[..], parts.iter().any(|part| part.level.is_some())) {
-            ([_], true) => Kind::Factor,
-            ([part], false) if part.series.is_empty() => Kind::Plain,
-            ([_], false) => Kind::Series,
-            (_, true) => Kind::Interaction,
-            (_, false) => Kind::Product,
-        };
-        let pieces = parts.iter().zip(&texts).map(|(part, text)| {
-            let continuous = parts.len() > 1 && part.level.is_none();
-            let operator = match (continuous, kind) {
-                (true, _) => format!("c{}.", part.series),
-                (_, Kind::Series) => String::new(),
-                _ if part.series.is_empty() => String::new(),
-                _ => format!("{}.", part.series),
-            };
-            let mark = &text[text.trim_end_matches(['#', '@']).len()..];
-            format!("{operator}{}{mark}", part.variable)
-        });
-        let pieces = pieces.collect();
-        Self {
-            parts,
-            kind,
-            pieces,
-        }
-    }
-
-    /// The parts without their levels.
-    fn shape(&self) -> Vec<(bool, &'a str, &'a str)> {
-        let shape = |part: &Part<'a>| (part.level.is_some(), part.series, part.variable);
-        self.parts.iter().map(shape).collect()
-    }
-
-    fn levels(&self) -> impl Iterator<Item = (i64, &'a str)> + '_ {
-        let parts = self.parts.iter();
-        parts.filter_map(|part| Some((part.level?, part.variable)))
-    }
-
-    /// Whether the rows of both stand below one heading.
-    fn is_like(&self, other: &Self) -> bool {
-        let alone = |kind| matches!(kind, Kind::Plain | Kind::Series);
-        self.pieces == other.pieces
-            && (self.kind == other.kind || alone(self.kind) && alone(other.kind))
-    }
-}
-
-/// A line of the first column, and what separates it from the bar.
-type Name = (String, &'static str);
-
-/// How the rows are called.
-struct Names<'a> {
-    data: &'a StataDataset,
-    variables: Vec<String>,
-    /// The characters that the first column may have.
-    widest: usize,
-    /// The levels of each variable in the model.
-    levels: BTreeMap<&'a str, BTreeSet<i64>>,
-}
-
-impl Names<'_> {
-    fn short(&self, name: &str, width: usize) -> String {
-        abbrev_row_label(name, width, true, &self.variables)
-    }
-
-    fn label(&self, level: i64, variable: &str) -> Option<String> {
-        let name = self.data.variable(variable)?.value_label_name.as_ref()?;
-        let labels = self.data.value_labels().get(name)?;
-        labels.get(&i32::try_from(level).ok()?).cloned()
-    }
-
-    fn has_labels(&self, variable: &str) -> bool {
-        let name = self.data.variable(variable);
-        let name = name.and_then(|column| column.value_label_name.as_ref());
-        name.is_some_and(|name| self.data.value_labels().contains_key(name))
-    }
-
-    /// The variables of a term, on several lines if they need them.
-    fn heading(&self, term: &Term) -> Vec<Name> {
-        let limit = self.widest - 1;
-        let mut lines: Vec<String> = Vec::new();
-        let mut open = false;
-        for piece in &term.pieces {
-            let length = piece.chars().count();
-            match lines.last_mut() {
-                Some(line) if open && line.chars().count() + length <= limit => {
-                    line.push_str(piece)
-                }
-                _ if length <= limit => {
-                    lines.push(piece.clone());
-                    open = true;
-                }
-                // The operator of a long name has a line of its own.
-                _ => {
-                    let name = piece.trim_end_matches(['#', '@']);
-                    let (operator, variable) = name.rsplit_once('.').unwrap_or(("", name));
-                    lines.extend((!operator.is_empty()).then(|| format!("{operator}.")));
-                    lines.push(self.short(variable, limit) + &piece[name.len()..]);
-                    open = false;
-                }
-            }
-        }
-        let end = |line: &String| if line.ends_with(['#', '@']) { "" } else { " " };
-        let lines = lines.into_iter().map(|line| (line.clone(), end(&line)));
-        lines.collect()
-    }
-
-    /// The levels of a term, on several lines if labels or large numbers need them.
-    fn levels(&self, term: &Term) -> Vec<Name> {
-        let room = self.widest - 2;
-        let labels = term
-            .levels()
-            .map(|(level, variable)| self.label(level, variable));
-        let labels: Vec<Option<String>> = labels.collect();
-        let labelled = labels.iter().any(Option::is_some);
-        let single = labels.len() == 1;
-        let texts = term.levels().zip(labels).map(|((level, variable), label)| {
-            let most = self.levels[variable].last().filter(|_| !single);
-            let digits = most.map_or(0, |level| level.to_string().len());
-            let text = label.unwrap_or_else(|| format!("{level:>digits$}"));
-            let length = text.chars().count();
-            match text.contains(' ') || length > 32 {
-                _ if length <= room => text,
-                true => text.chars().take(room - 2).chain("..".chars()).collect(),
-                false => crate::commands::inspect::abbreviated_name(&text, room),
-            }
-        });
-        let texts: Vec<String> = texts.collect();
-        // The shares of a variable by groups: `women 1#low`.
-        let shares = term.parts[0].level.is_some() && term.pieces[0].ends_with('@');
-        let mut whole = texts[0].clone();
-        for (i, text) in texts.iter().enumerate().skip(1) {
-            whole += [" ", "#"][usize::from(labelled && !(shares && i == 1))];
-            whole += text;
-        }
-        if whole.chars().count() <= room {
-            return vec![(whole, "  ")];
-        }
-        if labelled {
-            let last = texts.len() - 1;
-            let end = |i| match i {
-                _ if i == last => "  ",
-                0 => " #",
-                _ if shares => " @",
-                _ => " #",
-            };
-            let texts = texts.into_iter().enumerate();
-            return texts.map(|(i, text)| (text, end(i))).collect();
-        }
-        let mut lines: Vec<Name> = Vec::new();
-        for text in texts {
-            match lines.last_mut() {
-                Some((line, _)) if line.chars().count() + 1 + text.len() <= room => {
-                    *line += &format!(" {text}");
-                }
-                _ => lines.push((text, "  ")),
-            }
-        }
-        lines
-    }
-}
-
-enum Line {
-    Divider,
-    /// The name of an equation, and what is behind the bar.
-    Equation(String, &'static str),
-    Row(Name, String),
-}
-
-/// The titles above the numbers, and the numbers of each coefficient.
-struct Columns {
-    titles: Vec<String>,
-    cells: Vec<String>,
-}
 
 pub(super) struct Report<'a> {
     pub(super) e: &'a ReturnStore,
@@ -499,11 +264,10 @@ impl Report<'_> {
         format!("Within VCE type: {name:>12}")
     }
 
-    /// The numbers behind the bar.
-    fn columns(&self) -> Columns {
+    /// The titles above the numbers.
+    fn titles(&self) -> Vec<String> {
         let narrow = self.is(&MEANS);
         let command = self.text("cmd_mi");
-        let (k, values) = (self.table.cols, &self.table.values);
         let title = match (narrow, self.eform) {
             (true, _) => command[..1].to_uppercase() + &command[1..],
             (_, title) => title.unwrap_or("Coefficient").to_string(),
@@ -521,163 +285,32 @@ impl Report<'_> {
             true => format!("{first}{limits:>25}"),
             false => format!("{first}      t    P>|t|{limits:>25}"),
         });
-        let mut shown = vec![
-            (0, "%9.0g", 11),
-            (1, "%9.0g", 11),
-            (2, "%8.2f", 9),
-            (3, "%5.3f", 8),
-            (4, "%9.0g", 13),
-            (5, "%9.0g", 12),
-        ];
-        if narrow {
-            shown.drain(2..4);
-            shown[2].2 = 14;
-        }
-        let cells = (0..k).map(|j| {
-            let cells = shown.iter().map(|(row, format, width)| {
-                let text = match values[row * k + j] {
-                    MatrixCell::Finite(x) => show(x, format),
-                    MatrixCell::Missing(StataMissing::B) => String::new(),
-                    MatrixCell::Missing(_) => ".".to_string(),
-                };
-                format!("{text:>width$}")
-            });
-            cells.collect()
-        });
-        let cells = cells.collect();
-        Columns { titles, cells }
-    }
-
-    /// Whether no row has the levels of the term.
-    fn is_empty(&self, term: &Term) -> bool {
-        let columns = term
-            .parts
-            .iter()
-            .filter(|part| part.level.is_some())
-            .map(|part| {
-                let plain = part.series.is_empty();
-                let column = self.data.variable(part.variable).filter(|_| plain)?;
-                Some((StataNum::from_f64(part.level? as f64), column.data()))
-            });
-        let columns: Option<Vec<_>> = columns.collect();
-        let rows = self.data.n_obs();
-        columns.is_some_and(|columns| {
-            let held = |row| {
-                columns
-                    .iter()
-                    .all(|(level, data)| data.get_num(row) == Some(*level))
-            };
-            rows > 0 && !(0..rows).any(held)
-        })
+        titles
     }
 
     fn table(&self) -> Vec<String> {
-        let Columns { titles, cells } = self.columns();
-        let body = if self.is(&MEANS) { 48 } else { 64 };
-        let stripes = &self.table.col_stripes;
-        let terms: Vec<Term> = stripes.iter().map(|(_, name)| Term::of(name)).collect();
-        let variables = self.data.variables().iter().map(|v| v.name.clone());
-        let mut names = Names {
-            data: self.data,
-            variables: variables.collect(),
-            widest: LINE - body,
-            levels: BTreeMap::new(),
-        };
-        for (level, variable) in terms.iter().flat_map(Term::levels) {
-            names.levels.entry(variable).or_default().insert(level);
-        }
-        let zero = |part: &Part| part.is_omitted() || part.is_base();
-        let empty = terms
-            .iter()
-            .map(|term| term.parts.iter().any(zero) && self.is_empty(term));
-        let empty: Vec<bool> = empty.collect();
-        let known = terms.iter().zip(stripes);
-        let known: BTreeSet<_> = known.map(|(term, own)| (&own.0, term.shape())).collect();
-        // A cell with base levels, if a term without some or all of them is in the model. A cell
-        // of bases only, unless no row has these levels.
-        let hidden = |j: usize| {
-            let (term, equation) = (&terms[j], &stripes[j].0);
-            let own = term.shape();
-            let rest = own.iter().zip(&term.parts);
-            let rest = rest.filter(|(_, part)| !part.is_base());
-            let rest: Vec<_> = rest.map(|(own, _)| *own).collect();
-            let covers = |(of, other): &(&String, Vec<_>)| {
-                let less = *of == equation && other.len() < own.len();
-                less && within(other, &own) && within(&rest, other)
-            };
-            let some = rest.len() < own.len() && !empty[j];
-            let bases = rest.is_empty() && !(own.len() > 1 && empty[j]);
-            bases || some && known.iter().any(covers)
-        };
+        let k = self.table.cols;
         let v = self.e.get_matrix("V_mi").map(floats).unwrap_or_default();
-        let ratios = |j: usize| self.table.values[8 * terms.len() + j] == MatrixCell::Finite(1.0);
-        let shown = |j: usize| {
-            let nothing = self.table.values[j] == MatrixCell::Finite(0.0)
-                && v.get(j * (terms.len() + 1)) == Some(&0.0);
-            let parts = &terms[j].parts;
-            let without = parts.iter().any(Part::is_omitted) || parts.iter().all(Part::is_base);
-            let note = match () {
-                () if without => match empty[j] {
-                    true => "(empty)",
-                    false => "(omitted)",
-                },
-                () if nothing && self.is(&["mean", "total", "proportion"]) => "(no observations)",
-                () => return cells[j].clone(),
-            };
-            let value = if ratios(j) { 1 } else { 0 };
-            format!("{value:>11}  {note}")
+        let offset = [self.text("offset"), self.text("offset1")].into_iter();
+        let offset = offset.clone().find(|name| !name.is_empty());
+        let base = scalar(self.e, "ibaseout").or_else(|| scalar(self.e, "i_base"));
+        let printed = Printed {
+            data: self.data,
+            table: self.table,
+            command: self.text("cmd_mi"),
+            depvar: self.text("depvar"),
+            titles: self.titles(),
+            percent: false,
+            offsets: [offset.unwrap_or_default(), self.text("offset2")],
+            base_outcome: base,
+            variances: (0..k).filter_map(|j| v.get(j * (k + 1)).copied()).collect(),
+            empty: None,
+            bases: Bases::None,
         };
-
-        let own = |j: &usize| stripes[*j].0 != "/";
-        let mut equations: Vec<&str> = (0..terms.len())
-            .filter(own)
-            .map(|j| &*stripes[j].0)
-            .collect();
-        equations.dedup();
-        let offset = |names_of: &[&str]| {
-            let name = names_of.iter().map(|name| self.text(name));
-            let name = name.into_iter().find(|name| !name.is_empty())?;
-            let note = ["(offset)", "(exposure)"][usize::from(name.starts_with("ln("))];
-            let name = (names.short(name, 12), " ");
-            Some(Line::Row(name, format!("{:>11}  {note}", 1)))
-        };
-        // Those of the first two equations.
-        let mut offsets = [offset(&["offset", "offset1"]), offset(&["offset2"])].into_iter();
-        let outcomes = self.is(&["mlogit", "mprobit"]);
-        let base_outcome = scalar(self.e, "ibaseout").or_else(|| scalar(self.e, "i_base"));
-        let mut lines = Vec::new();
-        let (mut start, mut place) = (0, 0.0);
-        while start < terms.len() {
-            let equation = &stripes[start].0;
-            place += 1.0;
-            if start == 0
-                && equation == "/"
-                && let Some(row) = offsets.next().flatten()
-            {
-                lines.extend([Line::Divider, row]);
-            }
-            let end = (start..terms.len())
-                .take_while(|j| stripes[*j].0 == *equation)
-                .count()
-                + start;
-            lines.push(Line::Divider);
-            let base = (start..end).all(|j| terms[j].parts.iter().any(zero));
-            // Other outcomes without estimates only have their name.
-            let base = base && outcomes && base_outcome.is_none_or(|base| base == place);
-            if equations.len() > 1 && equation != "/" {
-                let note = if base { "  (base outcome)" } else { "" };
-                lines.push(Line::Equation(equation.clone(), note));
-            }
-            if !base {
-                self.rows(&names, &terms, start..end, &hidden, &shown, &mut lines);
-            }
-            if equation != "/" {
-                lines.extend(offsets.next().flatten());
-            }
-            start = end;
-        }
-        lines.extend(self.derived());
-        self.draw(&names, &titles, body, lines)
+        let mut lines = printed.lines(self.derived());
+        let width = LINE.min(lines[0].len() + 1);
+        lines.extend(self.notes(self.is(&MEANS), width));
+        lines
     }
 
     /// The means of the standard deviations of `xtreg, fe` and `xtreg, re`.
@@ -761,137 +394,6 @@ impl Report<'_> {
         lines
     }
 
-    /// The rows of an equation.
-    fn rows(
-        &self,
-        names: &Names,
-        terms: &[Term],
-        columns: std::ops::Range<usize>,
-        hidden: &dyn Fn(usize) -> bool,
-        shown: &dyn Fn(usize) -> String,
-        lines: &mut Vec<Line>,
-    ) {
-        let blank = || Line::Row((String::new(), ""), String::new());
-        let first = lines.len();
-        // Whether a blank line follows before the next plain variable.
-        let mut pending = false;
-        let mut start = columns.start;
-        while start < columns.end {
-            let like = |j: &usize| terms[start].is_like(&terms[*j]);
-            let end = (start..columns.end).take_while(like).count() + start;
-            let rows: Vec<usize> = (start..end).filter(|j| !hidden(*j)).collect();
-            let series = (start..end).any(|j| terms[j].kind == Kind::Series);
-            let group = std::mem::replace(&mut start, end)..end;
-            let term = &terms[rows.first().copied().unwrap_or(group.start)];
-            // The only level of a factor without value labels needs no heading.
-            let labelled = term
-                .levels()
-                .any(|(_, variable)| names.has_labels(variable));
-            let small = term.levels().all(|(level, _)| level < 1000);
-            let Some(&top) = rows.first() else {
-                // A base alone has no row, but it separates its neighbours like a heading.
-                let many = |(_, variable)| names.levels[variable].len() > 2;
-                let heads = labelled || !small || term.levels().any(many);
-                pending |= term.kind == Kind::Factor && heads && lines.len() > first;
-                continue;
-            };
-            let kind = if series { Kind::Series } else { term.kind };
-            // Whether other terms have more levels of the factor.
-            let more = |(_, variable)| names.levels[variable].len() > group.len();
-            let more = kind == Kind::Factor && term.levels().any(more);
-            let few = rows.len() == 1 && group.len() <= 2 && !more;
-            let alone = few && small && !labelled;
-            if kind == Kind::Plain || kind == Kind::Factor && alone {
-                for &j in &rows {
-                    if std::mem::take(&mut pending) {
-                        lines.push(blank());
-                    }
-                    let part = &terms[j].parts[0];
-                    let level = part.level.map(|level| format!("{level}."));
-                    let name = level.unwrap_or_default() + &terms[j].pieces[0];
-                    let ancillary = self.table.col_stripes[j].0 == "/";
-                    let slash = ancillary && !name.starts_with('/') && !name.contains('(');
-                    let name = if slash { format!("/{name}") } else { name };
-                    let end = if name.ends_with(')') { "" } else { " " };
-                    let width = names.widest - end.len();
-                    lines.push(Line::Row((names.short(&name, width), end), shown(j)));
-                }
-                continue;
-            }
-            let leads = lines.len() == first;
-            if !leads {
-                lines.push(blank());
-            }
-            let mut push = |mut name: Vec<Name>, numbers: String| {
-                let last = name.pop();
-                lines.extend(name.into_iter().map(|name| Line::Row(name, String::new())));
-                lines.extend(last.map(|name| Line::Row(name, numbers)));
-            };
-            if kind == Kind::Product {
-                for &j in &rows {
-                    push(names.heading(term), shown(j));
-                }
-                pending = true;
-                continue;
-            }
-            push(names.heading(term), String::new());
-            for &j in &rows {
-                let name = match terms[j].parts[0].series {
-                    _ if kind != Kind::Series => names.levels(&terms[j]),
-                    "" => vec![("--.".to_string(), " ")],
-                    operator if operator.len() == 1 => vec![(format!("{operator}1."), " ")],
-                    operator => vec![(format!("{operator}."), " ")],
-                };
-                push(name, shown(j));
-            }
-            pending = match kind {
-                Kind::Series => rows.last().is_some_and(|j| terms[*j].kind == Kind::Series),
-                Kind::Factor => {
-                    let hides_last = group.end - 1 > top && !(leads && rows.len() == 1);
-                    more || hides_last || !(labelled && small)
-                }
-                _ => true,
-            };
-        }
-    }
-
-    /// The table with its rules and notes. The first column grows for long names and labels.
-    fn draw(&self, names: &Names, titles: &[String], body: usize, lines: Vec<Line>) -> Vec<String> {
-        let widths = lines.iter().map(|line| match line {
-            Line::Row((name, end), _) => {
-                let goes_on = name.ends_with(['#', '@']) || end.ends_with(['#', '@']);
-                name.chars().count() + end.len() + usize::from(goes_on)
-            }
-            Line::Equation(name, _) => name.chars().count() + 1,
-            Line::Divider => 0,
-        });
-        let width = widths.max().unwrap_or(0).clamp(13, names.widest);
-        let rule = "-".repeat(width + 1 + body);
-        let mut out = vec![rule.clone()];
-        for (i, title) in titles.iter().enumerate() {
-            let depvar = self.text("depvar");
-            let one = i + 1 == titles.len() && !self.is(&MEANS) && !depvar.contains(' ');
-            let depvar = if one {
-                names.short(depvar, width - 1)
-            } else {
-                String::new()
-            };
-            out.push(format!("{depvar:>0$} |{title}", width - 1));
-        }
-        out.extend(lines.into_iter().map(|line| match line {
-            Line::Divider => format!("{}+{}", "-".repeat(width), "-".repeat(body)),
-            Line::Equation(name, note) => {
-                format!("{:<width$}|{note}", names.short(&name, width - 1))
-            }
-            Line::Row((name, end), numbers) => {
-                format!("{name:>0$}{end}|{numbers}", width - end.len())
-            }
-        }));
-        out.push(rule);
-        out.extend(self.notes(body < 60, LINE.min(out[0].len() + 1)));
-        out
-    }
-
     fn notes(&self, narrow: bool, width: usize) -> Vec<String> {
         let mut notes = Vec::new();
         let stripes = &self.table.col_stripes;
@@ -959,12 +461,6 @@ impl Report<'_> {
             .flat_map(|text| wrapped(text, width, indent(text)));
         lines.collect()
     }
-}
-
-/// Whether `b` has all parts of `a`, repeated ones as often.
-fn within<T: PartialEq>(a: &[T], b: &[T]) -> bool {
-    let count = |of: &[T], x: &T| of.iter().filter(|other| *other == x).count();
-    a.iter().all(|x| count(a, x) <= count(b, x))
 }
 
 /// `text` in lines of at most `width` characters; all but the first are indented.

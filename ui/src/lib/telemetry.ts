@@ -39,7 +39,7 @@ export interface DesktopTelemetryState {
   configured: boolean;
 }
 
-const APP_VERSION = "0.2.0-beta.10";
+const APP_VERSION = "0.2.0-beta.11";
 const ANON_STORAGE_KEY = "rustata.telemetry.anon_id";
 
 /**

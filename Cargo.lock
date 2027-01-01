@@ -2157,7 +2157,7 @@ dependencies = [
 
 [[package]]
 name = "rustata-cli"
-version = "0.2.0-beta.10"
+version = "0.2.0-beta.11"
 dependencies = [
  "axum",
  "clap",
@@ -2179,7 +2179,7 @@ dependencies = [
 
 [[package]]
 name = "rustata-kernel"
-version = "0.2.0-beta.10"
+version = "0.2.0-beta.11"
 dependencies = [
  "calamine",
  "csv",
@@ -2206,7 +2206,7 @@ dependencies = [
 
 [[package]]
 name = "rustata-mata"
-version = "0.2.0-beta.10"
+version = "0.2.0-beta.11"
 dependencies = [
  "bytemuck",
  "faer",
@@ -2220,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "rustata-protocol"
-version = "0.2.0-beta.10"
+version = "0.2.0-beta.11"
 dependencies = [
  "rustata-kernel",
  "rustata-test-features",
@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "rustata-stata-test"
-version = "0.2.0-beta.10"
+version = "0.2.0-beta.11"
 dependencies = [
  "calamine",
  "dta",
@@ -2254,7 +2254,7 @@ dependencies = [
 
 [[package]]
 name = "rustata-test-features"
-version = "0.2.0-beta.10"
+version = "0.2.0-beta.11"
 dependencies = [
  "axum",
  "bitflags",

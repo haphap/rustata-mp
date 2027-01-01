@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use faer::Mat;
 use faer::prelude::Solve;
 
-use super::gr_edit::resolve_stata_color;
+use super::colors::resolve_stata_color;
 use super::{
     ParsedOption, SERIES_PALETTE, not_yet, numlist_arg, opt_is, parse_count, parse_options,
     parse_stata_width, split_options, split_quoted_tokens,

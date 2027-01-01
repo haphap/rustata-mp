@@ -5,7 +5,7 @@
 //! repetitions then run one by one, or need their order, which only costs time. To guess what a
 //! statement means would cost right results.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use crate::runtime::{
@@ -44,6 +44,8 @@ pub(super) const COMMANDS: &[(&str, Form)] = &[
     ("syntax", Form::Any),
     ("tempvar", Form::Like(are_names)),
     ("tempname", Form::Like(are_names)),
+    ("marksample", Form::With("novarlist strok zeroweight noby")),
+    ("markout", Form::With("strok sysmissok")),
     ("loc*al", Form::Like(is_plain_macro)),
     ("gl*obal", Form::Like(is_plain_macro)),
     ("sca*lar", Form::Like(is_plain_scalar)),
@@ -65,6 +67,7 @@ pub(super) const COMMANDS: &[(&str, Form)] = &[
         "bsample",
         Form::With("cl*uster(n) str*ata(n) id*cluster(n)"),
     ),
+    ("cou*nt", Form::With("")),
     ("su*mmarize", Form::With("d*etail mean*only")),
     (
         "reg*ress",
@@ -87,8 +90,44 @@ pub(super) const COMMANDS: &[(&str, Form)] = &[
         Form::With("r*obust cl*uster(n) vce(v) nocons*tant small l*evel(#)"),
     ),
     ("logit", Form::With(MODEL_OF_COUNTS)),
+    ("logistic", Form::With(MODEL_OF_COUNTS)),
     ("probit", Form::With(MODEL_OF_COUNTS)),
+    ("cloglog", Form::With(MODEL_OF_COUNTS)),
+    ("ologit", Form::With(MODEL_OF_COUNTS)),
+    ("oprobit", Form::With(MODEL_OF_COUNTS)),
     ("poisson", Form::With(MODEL_OF_COUNTS)),
+    ("nbreg", Form::With(MODEL_OF_COUNTS)),
+    (
+        "mlogit",
+        Form::With("b*aseoutcome(#) r*obust cl*uster(n) vce(v) nocons*tant nolog l*evel(#)"),
+    ),
+    (
+        "glm",
+        Form::With("f*amily(n) l*ink(n) r*obust cl*uster(n) vce(v) nocons*tant nolog l*evel(#)"),
+    ),
+    ("qreg", Form::With("q*uantile(#) vce(v) l*evel(#)")),
+    (
+        "tobit",
+        Form::With("ll ll(#) ul ul(#) r*obust cl*uster(n) vce(v) nocons*tant nolog l*evel(#)"),
+    ),
+    (
+        "clogit",
+        Form::With("gr*oup(n) r*obust cl*uster(n) vce(v) nolog l*evel(#)"),
+    ),
+    (
+        "stcox",
+        Form::With("bre*slow efr*on str*ata(n) r*obust cl*uster(n) vce(v) nohr nolog l*evel(#)"),
+    ),
+    (
+        "ppmlhdfe",
+        Form::With("a*bsorb(n) cl*uster(n) vce(v) exp*osure(n) off*set(n) l*evel(#)"),
+    ),
+    (
+        "mixed",
+        Form::With("reml mle var*iance cov*ariance(n) r*obust cl*uster(n) vce(v) nolog l*evel(#)"),
+    ),
+    ("mean", Form::With("over(n) vce(v) l*evel(#)")),
+    ("cor*relate", Form::With("c*ovariance")),
     (
         "ttest",
         Form::With("by(n) une*qual w*elch unp*aired l*evel(#)"),
@@ -97,6 +136,17 @@ pub(super) const COMMANDS: &[(&str, Form)] = &[
     ("lincom", Form::With("l*evel(#)")),
     ("predict", Form::With("xb r*esiduals stdp pr n e u ue xbu")),
 ];
+
+/// Whether `word` is a command in the list that fits a model.
+pub(super) fn is_estimator(word: &str) -> bool {
+    static WORDS: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        all_spellings(
+            "reg*ress areg reghdfe xtreg ivregress logit logistic probit cloglog ologit oprobit \
+             poisson nbreg mlogit glm qreg tobit clogit stcox ppmlhdfe mean",
+        )
+    });
+    WORDS.contains(word)
+}
 
 const MODEL_OF_COUNTS: &str = "r*obust cl*uster(n) vce(v) nocons*tant off*set(n) exp*osure(n) \
     nolog iter*ate(#) l*evel(#)";
@@ -231,6 +281,13 @@ fn is_plain_matrix(rest: &str) -> bool {
     let (word, tail) = word_and_rest(rest);
     if matches!(word, "rownames" | "colnames") {
         return is_assignment(tail);
+    }
+    // `score [type] name = M [if] [in] [, equation(#1)]`
+    if word == "score" && !is_value(tail) {
+        let is_plain = |(main, options): (&str, &str)| {
+            main.contains('=') && are_options(options, "eq*uation(n) forcezero")
+        };
+        return in_two(tail).is_some_and(is_plain);
     }
     let (name, tail) = word_and_rest(without_define(rest));
     // `M[1, 2] = ...`
@@ -453,7 +510,8 @@ mod tests {
         for statement in "\
             continue|continue, break|exit|error 459|version 17|version 17.0|args a b|args|\
             syntax varlist [if] [, a(string)]|tempvar a b|local a|local a = 1 + 2|local 0 x, y|\
-            local ++i|local a: word 1 of b c|local a : list b - c|global A 1|scalar a = 1|\
+            marksample a, novarlist|markout a x y|count if x == 1|local ++i|\
+            local a: word 1 of b c|local a : list b - c|global A 1|scalar a = 1|\
             scalar def a = 1|scalar define a=1|scalar def = 3|scalar drop a|matrix A = (1, 2)|\
             matrix A[1, 2] = 3|matrix define A = B'|mat drop A B|matrix rownames A = a b|\
             return scalar a = 1|return local a b|return matrix A = B, copy|return clear|\
@@ -462,7 +520,8 @@ mod tests {
             replace x in 1 = 2|sort x y, stable|expand 2, gen(a)|xtset x y|preserve|restore|\
             bsample, cluster(x) idcluster(a)|summarize x [aw = y], detail|\
             regress y i.g##c.x if x > 1, vce(cluster g) noconstant level(90)|reg y x, r|\
-            areg y x, a(g) cl(g)|reghdfe y x, absorb(g#z x) vce(robust)|xtreg y x, fe|\
+            areg y x, a(g) cl(g)|qreg y x, q(.25)|mean y, over(g)|corr y x|glm c x, family(poisson)|\
+            mlogit g x, baseoutcome(1)|reghdfe y x, absorb(g#z x) vce(robust)|xtreg y x, fe|\
             ivregress 2sls y (x = z), small|logit y x, nolog iterate(5)|poisson y x, exposure(z)|\
             ttest y, by(g) unequal|ttest y == 1|test x = z|lincom x + z|predict double e, resid|\
             own anything `goes', here|if x[1] mata: a = 1"
@@ -485,6 +544,7 @@ mod tests {
             clear all|clear mata|clear, noresult|set seed 1|set obs 5 6|set more off|set obs _N|\
             drop x, y|gen a = 1, before(x)|gen a = \"b|gen a = {x}|generate a = 1 // b|\
             replace x = `y'|replace x = 1, nopromote|sort x, stab|expand 2, generate|xtset|\
+            count, by(x)|marksample a, b|markout `a' x|\
             restore, not|restore, preserve|preserve, changed|bsample 5, weight(x)|\
             summarize x, format|summarize x, separator(0)|regress y x, vce(bootstrap)|\
             regress y x, vce(jackknife, reps(4))|regress y x, beta|regress y x, eform(a)|\

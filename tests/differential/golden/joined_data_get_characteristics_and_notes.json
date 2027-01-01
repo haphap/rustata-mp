@@ -1,0 +1,269 @@
+{
+  "schema_version": 1,
+  "case_id": "joined_data_get_characteristics_and_notes",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 6,
+      "variables": [
+        {
+          "name": "id",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": null,
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            }
+          ]
+        },
+        {
+          "name": "y",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": null,
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": -1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": -2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": -3.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": -4.0
+              }
+            }
+          ]
+        },
+        {
+          "name": "x",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": null,
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "missing",
+                "value": "."
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "missing",
+                "value": "."
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 2.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 3.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 4.0
+              }
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [
+        {
+          "target": "_dta",
+          "name": "both",
+          "value": "of the master"
+        },
+        {
+          "target": "_dta",
+          "name": "note0",
+          "value": "3"
+        },
+        {
+          "target": "_dta",
+          "name": "note1",
+          "value": "of the master"
+        },
+        {
+          "target": "_dta",
+          "name": "note2",
+          "value": "in both"
+        },
+        {
+          "target": "_dta",
+          "name": "note3",
+          "value": "of the using data"
+        },
+        {
+          "target": "_dta",
+          "name": "using",
+          "value": "of the using data"
+        },
+        {
+          "target": "id",
+          "name": "both",
+          "value": "of the master"
+        },
+        {
+          "target": "id",
+          "name": "note0",
+          "value": "1"
+        },
+        {
+          "target": "id",
+          "name": "note1",
+          "value": "about id"
+        },
+        {
+          "target": "id",
+          "name": "using",
+          "value": "of the using data"
+        },
+        {
+          "target": "x",
+          "name": "note0",
+          "value": "1"
+        },
+        {
+          "target": "x",
+          "name": "note1",
+          "value": "about x"
+        },
+        {
+          "target": "x",
+          "name": "using",
+          "value": "of the using data"
+        },
+        {
+          "target": "y",
+          "name": "note0",
+          "value": "2"
+        },
+        {
+          "target": "y",
+          "name": "note1",
+          "value": "about y"
+        },
+        {
+          "target": "y",
+          "name": "note2",
+          "value": "about y in the using data"
+        },
+        {
+          "target": "y",
+          "name": "using",
+          "value": "of the using data"
+        }
+      ],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "joinby id using using\n  rc 0, labels: __MERGE\n  _dta[both] = of the master\n  _dta[note0] = 3\n  _dta[note1] = of the master\n  _dta[note2] = in both\n  _dta[note3] = of the using data\n  _dta[using] = of the using data\n  id[both] = of the master\n  id[note0] = 1\n  id[note1] = about id\n  id[using] = of the using data\n  y[note0] = 2\n  y[note1] = about y\n  y[note2] = about y in the using data\n  y[using] = of the using data\n  x[note0] = 1\n  x[note1] = about x\n  x[using] = of the using data\njoinby id using using, unmatched(both)\n  rc 0, labels: __MERGE\n  _dta[both] = of the master\n  _dta[note0] = 3\n  _dta[note1] = of the master\n  _dta[note2] = in both\n  _dta[note3] = of the using data\n  _dta[using] = of the using data\n  id[both] = of the master\n  id[note0] = 1\n  id[note1] = about id\n  id[using] = of the using data\n  y[note0] = 2\n  y[note1] = about y\n  y[note2] = about y in the using data\n  y[using] = of the using data\n  x[note0] = 1\n  x[note1] = about x\n  x[using] = of the using data\ncross using using\n  rc 0, labels: \n  _dta[both] = of the master\n  _dta[note0] = 3\n  _dta[note1] = of the master\n  _dta[note2] = in both\n  _dta[note3] = of the using data\n  _dta[using] = of the using data\n  id[both] = of the master\n  id[note0] = 1\n  id[note1] = about id\n  id[using] = of the using data\n  y[note0] = 2\n  y[note1] = about y\n  y[note2] = about y in the using data\n  y[using] = of the using data\n  x[note0] = 1\n  x[note1] = about x\n  x[using] = of the using data\nmerge 1:m id using using\n  rc 0, labels: _merge\n  _dta[both] = of the master\n  _dta[note0] = 3\n  _dta[note1] = of the master\n  _dta[note2] = in both\n  _dta[note3] = of the using data\n  _dta[using] = of the using data\n  id[both] = of the master\n  id[note0] = 1\n  id[note1] = about id\n  id[using] = of the using data\n  y[note0] = 2\n  y[note1] = about y\n  y[note2] = about y in the using data\n  y[using] = of the using data\n  x[note0] = 1\n  x[note1] = about x\n  x[using] = of the using data\nappend using using\n  rc 0, labels: \n  _dta[both] = of the master\n  _dta[note0] = 3\n  _dta[note1] = of the master\n  _dta[note2] = in both\n  _dta[note3] = of the using data\n  _dta[using] = of the using data\n  id[both] = of the master\n  id[note0] = 1\n  id[note1] = about id\n  id[using] = of the using data\n  y[note0] = 2\n  y[note1] = about y\n  y[note2] = about y in the using data\n  y[using] = of the using data\n  x[note0] = 1\n  x[note1] = about x\n  x[using] = of the using data\n",
+    "output_files": {},
+    "completed": true
+  }
+}

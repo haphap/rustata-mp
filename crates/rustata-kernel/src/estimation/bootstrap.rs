@@ -28,8 +28,14 @@
 //! and every summary (`e(b_bs)`, `e(V)`, confidence intervals) is computed from the rounded
 //! replicates.
 
+mod draws;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+use regex::Regex;
 
 use crate::commands::data_glue::{eval_numeric, norm_cdf, norm_inv};
 use crate::commands::{
@@ -51,11 +57,13 @@ use crate::estimation::sample::{
     WeightKind, extract_raw_weight_clause, extract_weight_clause,
     extract_weight_clause_with_default,
 };
+use crate::estimation::simulate::Repeat;
 use crate::estimation::survival::{StregDist, post_streg_r_table};
 use crate::estimation::xtreg::valid_panel_time;
 use crate::runtime::ado_loader::{OptionToken, split_option_tokens};
 use crate::runtime::ado_spine::is_numeric_display_format;
 use crate::runtime::expr::{ByGroupContext, Expr, parse_expr};
+use crate::runtime::repetitions::{SharedData, repeat_all};
 use crate::session::{
     MatrixCell, ReturnStore, SessionError, StataMatrix, StataMissing, StataScalar, StataSession,
 };
@@ -75,19 +83,15 @@ struct UnitSample {
     order: Vec<usize>,
 }
 
-/// Draw `batch` uniforms.
-fn draw_batch(session: &StataSession, batch: usize) -> Result<Vec<f64>, SessionError> {
-    let mut out = Vec::with_capacity(batch);
-    for _ in 0..batch {
-        let u = session.rng_uniform();
-        if !u.is_finite() {
-            return Err(SessionError::not_implemented(
-                "bsample with a random-number generator state Rustata cannot draw from",
-            ));
-        }
-        out.push(u);
+/// Fill `out` with uniforms.
+fn draw_batch(session: &StataSession, out: &mut [f64]) -> Result<(), SessionError> {
+    session.rng_fill_uniform(out);
+    if out.iter().any(|u| !u.is_finite()) {
+        return Err(SessionError::not_implemented(
+            "bsample with a random-number generator state Rustata cannot draw from",
+        ));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Give every unit the index `floor(N_s * u) + 1`, sort the units by `(stratum, index, tie)` and
@@ -144,8 +148,11 @@ fn draw_units(
     let clustered = clusters.is_some();
     let n = strata.len();
     let batch = batch.max(n);
-    let u1 = draw_batch(session, batch)?;
-    let u2 = draw_batch(session, batch)?;
+    let draws = |count| {
+        let mut draws = vec![0.0; count];
+        draw_batch(session, &mut draws).map(|()| draws)
+    };
+    let (u1, u2) = (draws(batch)?, draws(batch)?);
     let (order, wp) = group_last_positions(strata, &u1, &u2);
 
     let mut weights = vec![0usize; n];
@@ -187,7 +194,7 @@ fn draw_units(
 
     // One draw per item, or per row of the expanded clusters (the first row of a copy counts).
     let rows_of = |u: usize| clusters.map_or(1, |starts| starts[u + 1] - starts[u]);
-    let draws = draw_batch(session, items.iter().map(|&u| rows_of(u)).sum())?;
+    let draws = draws(items.iter().map(|&u| rows_of(u)).sum())?;
     let mut row = 0;
     let mut picks: Vec<Vec<(f64, usize)>> = vec![Vec::new(); sizes.len()];
     for u in items {
@@ -218,9 +225,7 @@ pub(super) fn row_key(
 ) -> Result<Vec<KeyAtom>, SessionError> {
     let mut out = Vec::with_capacity(vars.len());
     for name in vars {
-        let var = ds
-            .variable(name)
-            .ok_or_else(|| SessionError::runtime(111, format!("variable {name} not found")))?;
+        let var = ds.variable(name).ok_or_else(|| not_there(name))?;
         match var.data().get(row) {
             Some(StataValue::Numeric(StataNum::Finite(v))) => out.push(KeyAtom::Num(v)),
             Some(StataValue::Str(s)) => out.push(KeyAtom::Str(s.into_bytes())),
@@ -240,25 +245,6 @@ pub(super) enum KeyAtom {
     Missing(StataMissing),
 }
 
-pub(super) fn cmp_keys(a: &[KeyAtom], b: &[KeyAtom]) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    for (x, y) in a.iter().zip(b) {
-        let ord = match (x, y) {
-            (KeyAtom::Num(p), KeyAtom::Num(q)) => p.total_cmp(q),
-            (KeyAtom::Str(p), KeyAtom::Str(q)) => p.cmp(q),
-            (KeyAtom::Missing(p), KeyAtom::Missing(q)) => p.cmp(q),
-            (KeyAtom::Missing(_), _) => Ordering::Greater,
-            (_, KeyAtom::Missing(_)) => Ordering::Less,
-            (KeyAtom::Num(_), KeyAtom::Str(_)) => Ordering::Less,
-            (KeyAtom::Str(_), KeyAtom::Num(_)) => Ordering::Greater,
-        };
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    Ordering::Equal
-}
-
 impl KeyAtom {
     pub(super) fn is_missing(&self) -> bool {
         match self {
@@ -275,19 +261,31 @@ pub(super) fn group_rows(
     vars: &[String],
     rows: impl IntoIterator<Item = usize>,
 ) -> Result<Vec<Vec<usize>>, SessionError> {
+    let rows: Vec<usize> = rows.into_iter().collect();
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
     if vars.is_empty() {
-        let rows: Vec<usize> = rows.into_iter().collect();
-        return Ok(if rows.is_empty() { vec![] } else { vec![rows] });
+        return Ok(vec![rows]);
     }
-    let mut keyed = Vec::new();
-    for r in rows {
-        keyed.push((row_key(ds, vars, r)?, r));
+    let column = |name: &String| ds.variable_index(name).ok_or_else(|| not_there(name));
+    let columns: Vec<usize> = vars.iter().map(column).collect::<Result<_, _>>()?;
+    let groups = ds.group_rows_sorted(&columns, &rows);
+    Ok(groups.iter().map(<[usize]>::to_vec).collect())
+}
+
+fn not_there(name: &str) -> SessionError {
+    SessionError::runtime(111, format!("variable {name} not found"))
+}
+
+/// Whether each row has a value in all variables `vars`.
+fn have_values(ds: &StataDataset, vars: &[String]) -> Result<Vec<bool>, SessionError> {
+    let mut have = vec![true; ds.n_obs()];
+    for name in vars {
+        let variable = ds.variable(name).ok_or_else(|| not_there(name))?;
+        variable.data().unselect_missing(&mut have);
     }
-    keyed.sort_by(|a, b| cmp_keys(&a.0, &b.0));
-    let groups = keyed.chunk_by(|a, b| cmp_keys(&a.0, &b.0).is_eq());
-    Ok(groups
-        .map(|rows| rows.iter().map(|(_, r)| *r).collect())
-        .collect())
+    Ok(have)
 }
 
 /// The `rows` of each stratum.
@@ -296,7 +294,7 @@ fn stratum_rows(
     design: &SamplingDesign,
     rows: impl IntoIterator<Item = usize>,
 ) -> Result<Vec<Vec<usize>>, SessionError> {
-    let has = have_strata(ds, &design.strata)?;
+    let has = have_values(ds, &design.strata)?;
     let groups = group_rows(ds, &design.strata, rows)?.into_iter();
     let (mut groups, without): (Vec<_>, Vec<_>) = groups.partition(|rows| has[rows[0]]);
     // Black-box Stata 19.5: of the rows with the same missing values, `bootstrap` puts the first one
@@ -424,6 +422,8 @@ struct SamplingUnits {
     thin: Option<Vec<usize>>,
     /// Whether the data are sorted by the variables of `strata()` after a sample.
     sorted: bool,
+    /// Whether unit `i` is row `i`, for all of them.
+    in_order: bool,
 }
 
 impl SamplingUnits {
@@ -490,6 +490,7 @@ impl SamplingUnits {
         };
         Ok(Self {
             batch: if clustered { strata.len() } else { n_total },
+            in_order: !clustered && rows.iter().enumerate().all(|(unit, &row)| unit == row),
             strata,
             rows,
             clusters: clustered.then_some(starts),
@@ -504,6 +505,17 @@ impl SamplingUnits {
         draw_units(session, &self.strata, self.batch, clusters, thin)
     }
 
+    /// [`UnitSample::layout`] of one bootstrap sample.
+    fn draw_layout(&self, session: &StataSession) -> Result<Vec<usize>, SessionError> {
+        let thin = self.thin.as_deref();
+        let rows = (self.clusters.is_none())
+            .then(|| draws::sampled_rows(session, &self.strata, self.batch, thin));
+        match rows.flatten() {
+            Some(rows) => rows,
+            None => self.draw(session).map(|sample| sample.layout),
+        }
+    }
+
     fn rows_of(&self, unit: usize) -> &[usize] {
         match &self.clusters {
             Some(starts) => &self.rows[starts[unit]..starts[unit + 1]],
@@ -513,10 +525,13 @@ impl SamplingUnits {
 
     /// Rows of the resampled data (with repeats), and for clusters the number of the drawn copy
     /// (`1..`) each of them belongs to.
-    fn sampled_rows(&self, sample: &UnitSample) -> (Vec<usize>, Vec<i32>) {
+    fn sampled_rows(&self, layout: Vec<usize>) -> (Vec<usize>, Vec<i32>) {
+        if self.in_order {
+            return (layout, Vec::new());
+        }
         let mut rows = Vec::with_capacity(self.rows.len());
         let mut copies = Vec::new();
-        for (copy, &unit) in sample.layout.iter().enumerate() {
+        for (copy, &unit) in layout.iter().enumerate() {
             rows.extend_from_slice(self.rows_of(unit));
             if self.clusters.is_some() {
                 copies.resize(rows.len(), copy as i32 + 1);
@@ -564,12 +579,6 @@ fn note_panel_order(ds: &mut StataDataset, keys: [&String; 2]) -> bool {
         ds.set_sort_keys(keys.map(String::clone).to_vec());
     }
     sorted
-}
-
-/// Whether each row has a value in every variable of `strata()`.
-fn have_strata(ds: &StataDataset, strata: &[String]) -> Result<Vec<bool>, SessionError> {
-    let has = |row| Ok(!row_key(ds, strata, row)?.iter().any(KeyAtom::is_missing));
-    (0..ds.n_obs()).map(has).collect()
 }
 
 /// Add the variable `idcluster()` names to resampled data: the number of the drawn cluster copy.
@@ -782,11 +791,9 @@ pub fn exec_bsample(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     }
     let (exp_text, if_expr, in_range) = extract_if_in(main)?;
     let mut eligible = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
-    if !design.strata.is_empty() {
-        for (r, keep) in eligible.iter_mut().enumerate() {
-            let key = row_key(session.dataset(), &design.strata, r)?;
-            *keep &= !key.iter().any(KeyAtom::is_missing);
-        }
+    let have = have_values(session.dataset(), &design.strata)?;
+    for (keep, have) in eligible.iter_mut().zip(have) {
+        *keep &= have;
     }
     let size = exp_text.trim();
     let n = eligible.iter().filter(|&&keep| keep).count();
@@ -821,10 +828,16 @@ pub fn exec_bsample(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         }
     }
     let units = SamplingUnits::new(session.dataset(), &eligible, &design, sizes.as_deref())?;
-    let sample = units.draw(session)?;
+    let mut layout = Vec::new();
+    let mut sample = None;
+    if design.weight.is_some() {
+        sample = Some(units.draw(session)?);
+    } else {
+        layout = units.draw_layout(session)?;
+    }
     count_bsample_sorts(session, &design, &eligible, sizes.is_some());
-    match &design.weight {
-        Some(name) => {
+    match design.weight.as_ref().zip(sample) {
+        Some((name, sample)) => {
             // Frequency of every row (`0` for rows not drawn or not eligible).
             let mut row_weights = vec![0usize; eligible.len()];
             for (u, &w) in sample.weights.iter().enumerate() {
@@ -859,7 +872,7 @@ pub fn exec_bsample(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             }
         }
         None => {
-            let (rows, copies) = units.sampled_rows(&sample);
+            let (rows, copies) = units.sampled_rows(layout);
             let mut ds = session.dataset().select_rows(&rows)?;
             if let Some(name) = &design.idcluster {
                 add_cluster_ids(&mut ds, name, &copies)?;
@@ -2065,8 +2078,9 @@ pub(crate) fn vce_bootstrap(
     // others choose the base anew in every repetition, and so does an equation in an option.
     let other_rule = "fracreg heckman ivregress truncreg xtivreg";
     let other_rule = other_rule.split(' ').any(|other| other == name);
-    let factor = regex::Regex::new(r"#|[\w)]\.[A-Za-z_(]").expect("a fixed pattern");
-    let refused = counted && (other_rule || others.iter().any(|o| factor.is_match(&o.raw)));
+    static FACTOR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"#|[\w)]\.[A-Za-z_(]").expect("a fixed pattern"));
+    let refused = counted && (other_rule || others.iter().any(|o| FACTOR.is_match(&o.raw)));
     // Black-box Stata 19.5: `ib(FREQ).g` is r(111).
     if refused || by_name > main.replace("B(", "b(").matches("b(freq").count() {
         let form = format!("{name}, vce(bootstrap) with the most frequent level as the base");
@@ -2135,16 +2149,18 @@ const ROW_ORDER: &str = r"\[|\b_n\b|\bsum\s*\(";
 /// Stata 19.5: the `vce(bootstrap)` forms do that after they cleared the stored results, and some
 /// sort the data first (`sorts`). Of the values of `c()`, these are the same then.
 pub(super) fn may_change(condition: &str, sorts: bool) -> bool {
-    let order = ROW_ORDER;
-    let stored = r"\b_(?:b|coef|se|rc)\b";
-    let number = r"(?:eps|max|min|smallest)(?:byte|int|long|float|double)|max_\w+|sysdir_\w+";
-    let setting = "N|level|matsize|maxvar|stata_version|userversion|alpha|ALPHA|Mons|Months|Wdays\
-        |Weekdays|bit|byteorder|console|dirsep|edition|edition_real|hostname|machine_type|mode|os\
-        |osdtl|pwd|tmpdir|username|MP|SE";
-    let setting = format!(r"\bc\s*\(\s*(?:pi|{number}|{setting})\s*\)");
-    let parts = format!(r"{setting}|({order})|({stored})|(\w+)\s*\(");
-    let parts = regex::Regex::new(&parts).expect("a fixed pattern");
-    parts.captures_iter(&outside_quotes(condition)).any(|part| {
+    static PARTS: LazyLock<Regex> = LazyLock::new(|| {
+        let order = ROW_ORDER;
+        let stored = r"\b_(?:b|coef|se|rc)\b";
+        let number = r"(?:eps|max|min|smallest)(?:byte|int|long|float|double)|max_\w+|sysdir_\w+";
+        let setting = "N|level|matsize|maxvar|stata_version|userversion|alpha|ALPHA|Mons|Months\
+            |Wdays|Weekdays|bit|byteorder|console|dirsep|edition|edition_real|hostname\
+            |machine_type|mode|os|osdtl|pwd|tmpdir|username|MP|SE";
+        let setting = format!(r"\bc\s*\(\s*(?:pi|{number}|{setting})\s*\)");
+        let parts = format!(r"{setting}|({order})|({stored})|(\w+)\s*\(");
+        Regex::new(&parts).expect("a fixed pattern")
+    });
+    PARTS.captures_iter(&outside_quotes(condition)).any(|part| {
         let listed = |call: &str| ROW_FUNCTIONS.split_whitespace().any(|f| f == call);
         let other_call = part.get(3).is_some_and(|call| !listed(call.as_str()));
         (sorts && part.get(1).is_some()) || part.get(2).is_some() || other_call
@@ -2244,11 +2260,13 @@ const COUNTS_ROWS: &[&str] = &[
 /// Whether a variable of `text` has a lag, lead, difference or seasonal difference: `L.x`, `iL2.x`,
 /// `LD.x` or `L(1/2).x`.
 fn has_lags(text: &str) -> bool {
-    // `co`, `ibn`, `ib2`, `2bn`, `ib(first)` ...
-    let factor = r"(?:[ic]?o?|i?bn|i?o?b?(?:#?\d+|\([^()]*\))(?:bn?|o)?)";
-    let lag = r"(?:[lfds]\d*)*[lfds](?:\d*|\([^()]*\))\.[\p{L}_(]";
-    let lag = regex::Regex::new(&format!(r"(?i)(?:^|\W){factor}{lag}")).expect("a fixed pattern");
-    lag.is_match(&outside_quotes(text))
+    static LAG: LazyLock<Regex> = LazyLock::new(|| {
+        // `co`, `ibn`, `ib2`, `2bn`, `ib(first)` ...
+        let factor = r"(?:[ic]?o?|i?bn|i?o?b?(?:#?\d+|\([^()]*\))(?:bn?|o)?)";
+        let lag = r"(?:[lfds]\d*)*[lfds](?:\d*|\([^()]*\))\.[\p{L}_(]";
+        Regex::new(&format!(r"(?i)(?:^|\W){factor}{lag}")).expect("a fixed pattern")
+    });
+    text.contains('.') && LAG.is_match(&outside_quotes(text))
 }
 
 /// Commands whose table `bootstrap _b, eform` shows as in Stata; others refuse the option there or
@@ -2275,7 +2293,7 @@ const SHOWS_EFORM: [&str; 14] = [
 pub fn exec_bootstrap(
     session: &mut StataSession,
     rest: &str,
-    run: &mut dyn FnMut(&mut StataSession, &str) -> Result<(), SessionError>,
+    run: &Repeat<'_>,
 ) -> Result<(), SessionError> {
     let colon = find_top_level(rest, ':').ok_or_else(|| {
         SessionError::syntax("bootstrap requires a command after the `:` separator")
@@ -2298,7 +2316,7 @@ pub fn exec_bootstrap(
 pub(crate) fn run_bootstrap(
     session: &mut StataSession,
     call: BootstrapCall,
-    run: &mut dyn FnMut(&mut StataSession, &str) -> Result<(), SessionError>,
+    run: &Repeat<'_>,
 ) -> Result<(), SessionError> {
     let mut sorted = None;
     let result = bootstrap_and_post(session, call, run, &mut sorted);
@@ -2306,6 +2324,15 @@ pub(crate) fn run_bootstrap(
         sorted.finish(session);
     }
     result
+}
+
+/// Numbers that are equal only if they are the same, missing values too.
+pub(super) fn bits(numbers: impl Iterator<Item = f64>) -> Vec<u64> {
+    numbers.map(f64::to_bits).collect()
+}
+
+pub(super) fn from_bits(bits: Vec<u64>) -> Vec<f64> {
+    bits.into_iter().map(f64::from_bits).collect()
 }
 
 /// The rows of data that a bootstrap has put in the order of panels and times.
@@ -2387,11 +2414,7 @@ impl SortedRows {
 }
 
 /// Whether `regress` can read the variables, the rows and the weight of a command that has failed.
-fn has_rows_to_fit(
-    session: &mut StataSession,
-    command: &str,
-    run: &mut dyn FnMut(&mut StataSession, &str) -> Result<(), SessionError>,
-) -> bool {
+fn has_rows_to_fit(session: &mut StataSession, command: &str, run: &Repeat<'_>) -> bool {
     let (_, args) = split_bootstrap_command(command);
     let args = args.unwrap_or_default();
     let main = &args[..find_top_level(args, ',').unwrap_or(args.len())];
@@ -2412,7 +2435,7 @@ fn has_rows_to_fit(
 fn bootstrap_and_post(
     session: &mut StataSession,
     call: BootstrapCall,
-    run: &mut dyn FnMut(&mut StataSession, &str) -> Result<(), SessionError>,
+    run: &Repeat<'_>,
     rows_sorted: &mut Option<SortedRows>,
 ) -> Result<(), SessionError> {
     let (mut command, vce, panel) = (call.command, call.vce, call.panel);
@@ -2531,7 +2554,9 @@ fn bootstrap_and_post(
     // lost, as after `collapse (max) time, by(panel)`.
     let numbers = ids.is_some_and(|ids| ds.ts_panel() == Some(ids.as_str()));
     let reads_xtset = vce.is_some() || lags || numbers;
-    let xtset = declared(ds, panel.as_deref().filter(|_| declares)).filter(|_| reads_xtset);
+    // To check the panels takes a look at every row.
+    let of_command = panel.as_deref().filter(|_| declares);
+    let xtset = reads_xtset.then(|| declared(ds, of_command)).flatten();
     let is_panel = |name: &String| xtset.as_ref().is_some_and(|(panel, _)| panel == name);
     let ids_are_panels = ids.is_some_and(is_panel);
     let renumbers = ids_are_panels && !opts.design.cluster.iter().any(is_panel);
@@ -2838,7 +2863,7 @@ fn bootstrap_and_post(
         // Black-box Stata 19.5: `e(N)` and `e(sample)` do not count the rows without a stratum, which
         // are drawn all the same. But a condition leaves them out if `e(sample)` has all rows, and so
         // do whole panels unless all rows are used.
-        let mut esample = have_strata(session.dataset(), &opts.design.strata)?;
+        let mut esample = have_values(session.dataset(), &opts.design.strata)?;
         let all = |rows: &[bool]| !rows.contains(&false);
         let leaves_out = if whole_panels {
             !condition.is_empty() || !all(&used)
@@ -2958,15 +2983,17 @@ fn bootstrap_and_post(
             }
         }
         if keeps && single {
-            let named = r"(?i)(\)|\w)?b\((?:first|last|freq|frequent)\)\.";
-            let named = regex::Regex::new(named).expect("a fixed pattern");
+            static NAMED: LazyLock<Regex> = LazyLock::new(|| {
+                let named = r"(?i)(\)|\w)?b\((?:first|last|freq|frequent)\)\.";
+                Regex::new(named).expect("a fixed pattern")
+            });
             let kept = |found: &regex::Captures| {
                 format!("{}.", found.get(1).map_or("i", |before| before.as_str()))
             };
             // An equation in an option chooses its base anew.
             let comma = find_top_level(&command, ',').unwrap_or(command.len());
             let (main, options) = command.split_at(comma);
-            command = Cow::Owned(format!("{}{options}", named.replace_all(main, kept)));
+            command = Cow::Owned(format!("{}{options}", NAMED.replace_all(main, kept)));
         }
         let mut in_sample = used.clone();
         if whole_panels {
@@ -2982,17 +3009,14 @@ fn bootstrap_and_post(
             in_sample.retain(|_| *rows.next().expect("a flag for each row"));
             used.retain(|&row| row);
         }
-        let counted = have_strata(&base, &opts.design.strata)?;
+        let counted = have_values(&base, &opts.design.strata)?;
         let not_counted = counted.iter().filter(|&&row| !row).count();
         let eligible = vec![true; base.n_obs()];
-        for r in 0..base.n_obs() {
-            let cluster = row_key(&base, &opts.design.cluster, r)?;
-            if cluster.iter().any(KeyAtom::is_missing) {
-                return Err(SessionError::runtime(
-                    459,
-                    "missing values in the variables of cluster()",
-                ));
-            }
+        if have_values(&base, &opts.design.cluster)?.contains(&false) {
+            return Err(SessionError::runtime(
+                459,
+                "missing values in the variables of cluster()",
+            ));
         }
         session.set_dataset(base.clone());
         if let Some(seed) = &opts.seed {
@@ -3078,32 +3102,30 @@ fn bootstrap_and_post(
             if weight.is_some() {
                 data.add_variable(StataVariable::new(&read, weights_times(1.0)))?;
             }
-            let mut run_on = |session: &mut StataSession,
-                              data: &StataDataset,
-                              weights: &str,
-                              condition: &str| {
-                let mut command = command.clone();
-                if let Some(weight) = &weight {
-                    let kind = weight.kind.stata_name();
-                    let given = format!("[{kind}= {}]", weight.expr);
-                    replace_weight(&mut command, &given, &format!("[{kind}= {weights}]"));
-                }
-                add_to_command(&mut command, &format!(" if {condition}"), None);
-                session.set_dataset(data.clone());
-                session.r_returns_mut().clear();
-                session.set_output_enabled(false);
-                let result = run(session, &command);
-                session.set_output_enabled(prev_output);
-                result?;
-                // The number of rows it counts
-                let [e, r] = [session.e_returns(), session.r_returns()];
-                Ok::<_, SessionError>(match e.get_scalar("N").or(r.get_scalar("N")) {
-                    Some(StataScalar::Float(n)) => Some(*n),
-                    _ => None,
-                })
-            };
+            let run_on =
+                |session: &mut StataSession, data: StataDataset, weights: &str, condition: &str| {
+                    let mut command = command.clone();
+                    if let Some(weight) = &weight {
+                        let kind = weight.kind.stata_name();
+                        let given = format!("[{kind}= {}]", weight.expr);
+                        replace_weight(&mut command, &given, &format!("[{kind}= {weights}]"));
+                    }
+                    add_to_command(&mut command, &format!(" if {condition}"), None);
+                    session.set_dataset(data);
+                    session.r_returns_mut().clear();
+                    session.set_output_enabled(false);
+                    let result = run(session, &command);
+                    session.set_output_enabled(prev_output);
+                    result?;
+                    // The number of rows it counts
+                    let [e, r] = [session.e_returns(), session.r_returns()];
+                    Ok::<_, SessionError>(match e.get_scalar("N").or(r.get_scalar("N")) {
+                        Some(StataScalar::Float(n)) => Some(*n),
+                        _ => None,
+                    })
+                };
             let first_run = session.take_estimation_snapshot();
-            let all = run_on(session, &data, &read, &touse)?;
+            let all = run_on(session, data.clone(), &read, &touse)?;
             if eclass && session.e_sample().is_none() {
                 return Err(SessionError::runtime(459, "bca needs e(sample)"));
             }
@@ -3152,20 +3174,23 @@ fn bootstrap_and_post(
                 data = data.select_rows_when_read(groups.concat())?;
                 data.set_sort_keys(keys);
             }
-            for (i, unit) in (1..).zip(&units) {
+            let source = SharedData::new(data);
+            let replicate = |session: &mut StataSession, i: usize| {
                 session.check_cancelled()?;
+                let unit = &units[i];
                 // Black-box Stata 19.5: a run that did not use just the other rows is missing.
                 let others = all.map(|n| n - unit.len() as f64);
                 let is_right = |n: Option<f64>| match (n, others) {
                     (Some(n), Some(others)) => counts_all(kind, n, others),
                     (n, others) => n == others,
                 };
+                let place = i + 1;
                 let result = if by_copy {
-                    let less = format!("{read} - ({number} == {i})");
-                    run_on(session, &data, &less, &touse)
+                    let less = format!("{read} - ({number} == {place})");
+                    run_on(session, source.copy(), &less, &touse)
                 } else {
-                    let others = format!("{touse} & {number} != {i}");
-                    run_on(session, &data, &grown, &others)
+                    let others = format!("{touse} & {number} != {place}");
+                    run_on(session, source.copy(), &grown, &others)
                 };
                 let values = match result {
                     Err(err) if err.is_interrupted() => return Err(err),
@@ -3176,8 +3201,11 @@ fn bootstrap_and_post(
                 };
                 // Black-box Stata 19.5: these are held as floats, also with `double`.
                 let held = |x: f64| f64::from(x as f32);
-                jackknife.push(values.into_iter().map(held).collect());
-            }
+                Ok(bits(values.into_iter().map(held)))
+            };
+            let mut runs = Vec::with_capacity(units.len());
+            repeat_all(session, units.len(), false, replicate, &mut runs)?;
+            jackknife = runs.into_iter().map(from_bits).collect();
             let complete = |rep: &&Vec<f64>| rep.iter().all(|x| x.is_finite());
             if jackknife.iter().filter(complete).count() < 2 {
                 return Err(SessionError::runtime(
@@ -3202,8 +3230,6 @@ fn bootstrap_and_post(
         }
 
         // 3. Replications.
-        let mut reps: Vec<Vec<f64>> = Vec::with_capacity(opts.reps);
-        let mut drawn_rows = Vec::with_capacity(opts.reps);
         let units = SamplingUnits::new(&base, &eligible, &opts.design, sizes.as_deref());
         let units = units.and_then(|units| match units.clusters {
             Some(_) if units.strata.len() == 1 => {
@@ -3228,96 +3254,73 @@ fn bootstrap_and_post(
             times.windows(2).any(|pair| pair[1] - pair[0] < delta)
         };
         let doubled: Vec<bool> = (0..units.strata.len()).map(has_twice).collect();
-        let mut outcome: Result<(), SessionError> = Ok(());
-        for _ in 0..opts.reps {
-            if let Err(err) = session.check_cancelled() {
-                outcome = Err(err);
-                break;
+        let checks_times = repeats_times || doubled.contains(&true);
+        // The rows of the last sample, for an error after it was drawn.
+        const NONE: usize = usize::MAX;
+        let last_rows = AtomicUsize::new(NONE);
+        let base_order = base.sort_keys().to_vec();
+        let source = SharedData::new(base.clone());
+        let replicate = |session: &mut StataSession, _| {
+            last_rows.store(NONE, Relaxed);
+            session.check_cancelled()?;
+            let layout = units.draw_layout(session)?;
+            // Black-box Stata 19.5: a draw with a time twice in a panel ends it all.
+            let mut seen = BTreeSet::new();
+            let twice = |&u: &usize| doubled[u] || repeats_times && !seen.insert(u);
+            let is_refused = checks_times && layout.iter().any(twice);
+            let (rows, copies) = units.sampled_rows(layout);
+            let n_rows = rows.len();
+            last_rows.store(n_rows, Relaxed);
+            if is_refused {
+                session.skip_sort(n_rows);
+                return Err(SessionError::runtime(451, "repeated time values"));
             }
-            let (rows, copies) = match units.draw(session) {
-                Ok(sample) => {
-                    // Black-box Stata 19.5: a draw with a time twice in a panel ends it all.
-                    let mut seen = BTreeSet::new();
-                    let twice = |&u: &usize| doubled[u] || repeats_times && !seen.insert(u);
-                    if sample.layout.iter().any(twice) {
-                        let rows = units.sampled_rows(&sample).0.len();
-                        drawn_rows.push(rows);
-                        session.skip_sort(rows);
-                        outcome = Err(SessionError::runtime(451, "repeated time values"));
-                        break;
-                    }
-                    units.sampled_rows(&sample)
+            let mut ds = source.rows(rows)?;
+            if let Some(name) = &opts.design.idcluster {
+                add_cluster_ids(&mut ds, name, &copies)?;
+            }
+            if let Some(panel) = &panel {
+                let ids = copies.iter().map(|&c| PackedLong::finite(c)).collect();
+                ds.replace_variable_data(panel, ColumnData::Long(ids))?;
+                // The copies are numbered in their order, and the rows of each keep theirs.
+                if base_order.first() == Some(panel) {
+                    ds.set_sort_keys(base_order.clone());
                 }
-                Err(err) => {
-                    outcome = Err(err);
-                    break;
-                }
-            };
-            drawn_rows.push(rows.len());
+            }
             let mut sorted = true;
-            let resampled = base.select_rows_when_read(rows).and_then(|mut ds| {
-                if let Some(name) = &opts.design.idcluster {
-                    add_cluster_ids(&mut ds, name, &copies)?;
-                }
-                if let Some(panel) = &panel {
-                    let ids = copies.iter().map(|&c| PackedLong::finite(c)).collect();
-                    ds.replace_variable_data(panel, ColumnData::Long(ids))?;
-                    // The copies are numbered in their order, and the rows of each keep theirs.
-                    if base.sort_keys().first() == Some(panel) {
-                        ds.set_sort_keys(base.sort_keys().to_vec());
-                    }
-                }
-                if let Some((panel, time)) = xtset.as_ref().filter(|_| units.clusters.is_some()) {
-                    sorted = note_panel_order(&mut ds, [panel, time]);
-                }
-                Ok(ds)
-            });
-            let ready = resampled.and_then(|ds| {
-                session.set_dataset(ds);
-                match &xtset {
-                    Some((panel, time)) if !sorted => {
-                        // [`count_sorts_of_samples`] counts this sort.
-                        let numbers = session.sort_stream();
-                        let keys = format!("{panel} {time}");
-                        let done = crate::commands::data::exec_sort(session, &keys);
-                        session.set_sort_stream(numbers);
-                        done
-                    }
-                    _ => Ok(()),
-                }
-            });
-            if ready.is_err() {
-                outcome = ready;
-                break;
+            if let Some((panel, time)) = xtset.as_ref().filter(|_| units.clusters.is_some()) {
+                sorted = note_panel_order(&mut ds, [panel, time]);
+            }
+            session.set_dataset(ds);
+            if let Some((panel, time)) = xtset.as_ref().filter(|_| !sorted) {
+                // [`count_sorts_of_samples`] counts this sort.
+                let numbers = session.sort_stream();
+                let done = crate::commands::data::exec_sort(session, &format!("{panel} {time}"));
+                session.set_sort_stream(numbers);
+                done?;
             }
             session.set_output_enabled(opts.noisily && prev_output);
             let result = run(session, &command);
             session.set_output_enabled(prev_output);
             let mut values = match result {
                 Ok(()) if !rejects(session).unwrap_or(true) => evaluate(session),
-                Err(err) if err.is_interrupted() => {
-                    outcome = Err(err);
-                    break;
-                }
+                Err(err) if err.is_interrupted() => return Err(err),
                 _ => vec![f64::NAN; k],
             };
             if values.iter().any(|v| !v.is_finite()) {
                 values = vec![f64::NAN; k];
             }
-            let stored: Vec<f64> = values
-                .iter()
-                .map(|&v| {
-                    if !v.is_finite() {
-                        f64::NAN
-                    } else if opts.double {
-                        v
-                    } else {
-                        f64::from(v as f32)
-                    }
-                })
-                .collect();
-            reps.push(stored);
-        }
+            let stored = |v: f64| if opts.double { v } else { f64::from(v as f32) };
+            Ok((n_rows, bits(values.into_iter().map(stored))))
+        };
+        let mut found = Vec::with_capacity(opts.reps);
+        let outcome = repeat_all(session, opts.reps, opts.noisily, replicate, &mut found);
+        let (mut drawn_rows, reps): (Vec<usize>, Vec<_>) = found.into_iter().unzip();
+        let reps: Vec<Vec<f64>> = reps.into_iter().map(from_bits).collect();
+        let last_rows = last_rows.into_inner();
+        // Threads that a break stops note their samples in any order.
+        let failed = matches!(&outcome, Err(err) if !err.is_interrupted());
+        drawn_rows.extend((failed && last_rows != NONE).then_some(last_rows));
         let drawn = Drawn {
             base: &base,
             sizes: &drawn_rows,
@@ -3758,7 +3761,7 @@ impl Replicated {
         let mut depvar = String::new();
         let mut cmd = self.prefix;
         if self.keeps {
-            scalars = model_e.scalars.clone();
+            scalars = model_e.scalars.clone().into();
             macros = model_e.macros.clone();
             extra = model_e.matrices.clone();
             extra.remove("b");
@@ -4005,6 +4008,9 @@ pub(crate) fn post_table_r(
         shown,
         replayed_est: None,
     }));
+    if super::coefficient_table::is_shown_later(&result.cmd) {
+        super::coefficient_table::show_stored_table(session, level, Default::default());
+    }
 }
 
 /// Gauss-Jordan inverse of a small dense matrix (`None` when singular).
@@ -4306,13 +4312,16 @@ mod tests {
         session
             .run_script("set obs 20\ngen y = _n\ngen x = y^2\ngen str5 s = \"a\"\ngen z = 1\n")
             .unwrap();
-        let mut copied = Vec::new();
-        let mut run = |session: &mut StataSession, command: &str| {
+        session.set_processors(1).unwrap();
+        let copied = std::sync::Mutex::new(Vec::new());
+        let run = |session: &mut StataSession, command: &str| {
             let result = session.run_script(command).map(|_| ());
-            copied.push(session.dataset().names_of_copied_columns().join(" "));
+            let names = session.dataset().names_of_copied_columns().join(" ");
+            copied.lock().unwrap().push(names);
             result
         };
-        exec_bootstrap(&mut session, "r(mean), reps(2) bca: summarize x", &mut run).unwrap();
+        exec_bootstrap(&mut session, "r(mean), reps(2) bca: summarize x", &run).unwrap();
+        let copied = copied.into_inner().unwrap();
         // One run on the data in memory, one for the count of the jackknife, 20 that leave one row out
         // and two samples.
         assert_eq!(copied.len(), 24);
@@ -4333,19 +4342,19 @@ mod tests {
             .run_script("set obs 20\ngen x = 21 - _n\nsort x\n")
             .unwrap();
         let before = session.dataset().clone();
-        let mut runs = 0;
-        let mut run = |session: &mut StataSession, command: &str| {
-            runs += 1;
+        let runs = AtomicUsize::new(0);
+        let run = |session: &mut StataSession, command: &str| {
+            let earlier = runs.fetch_add(1, Relaxed);
             session.run_script("replace x = 0 in 1\ncapture gen y = 1\n")?;
             session.run_script(command)?;
-            if runs == 3 {
+            if earlier == 2 {
                 return Err(SessionError::interrupted());
             }
             Ok(())
         };
-        let result = exec_bootstrap(&mut session, "r(mean), reps(5): summarize x", &mut run);
+        let result = exec_bootstrap(&mut session, "r(mean), reps(5): summarize x", &run);
         assert!(result.unwrap_err().is_interrupted());
-        assert_eq!(runs, 3);
+        assert_eq!(runs.into_inner(), 3);
         assert_eq!(*session.dataset(), before);
     }
 

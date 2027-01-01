@@ -4,15 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::byte_text::{display_text, is_escape};
+use crate::commands::column_numbers::{MaskRows, Rows, Work, in_turn};
 use crate::commands::stats::resolve_varlist_as_listed;
 use crate::commands::vars_egen::label_key;
 use crate::commands::{
-    RowSelection, eval_row_mask, eval_row_selection, extract_if_in, parse_options, resolve_varlist,
+    RowSelection, eval_row_selection, extract_if_in, parse_options, resolve_varlist,
     resolve_varlist_repeats, split_options,
 };
+use crate::dataset::dta_io::{DtaSelector, DtaSubset};
 use crate::dataset::ts_ops::{materialize_ts_columns, with_ts_columns};
 use crate::dataset::{
-    ColumnData, StataNum, StataStorageType, StataValue, StataVariable, StrLValue,
+    ColumnData, StataDataset, StataNum, StataStorageType, StataValue, StataVariable, StrLValue,
 };
 use crate::estimation::factor::{
     BaseSpec, FactorAtom, InteractionTerm, expand_plain_wildcards, parse_factor_varlist,
@@ -106,29 +108,42 @@ fn summarize(session: &mut StataSession, rest: &str) -> Result<(), SessionError>
     // Store r() from the last summarized variable (matching Stata).
     let mut last_stats: Option<SummaryStats> = None;
 
-    for (idx, col_item) in cols.iter().enumerate() {
-        let is_last = idx + 1 == cols.len();
-        // When output is suppressed (`quietly` or `meanonly`), only the last variable's stats
-        // are needed for `r()`.
-        if !emit_output && !is_last {
-            continue;
+    // When output is suppressed (`quietly` or `meanonly`), only the last variable's stats
+    // are needed for `r()`.
+    let cols = if emit_output {
+        &cols[..]
+    } else {
+        &cols[cols.len().saturating_sub(1)..]
+    };
+    let data = session.dataset();
+    let columns: Vec<Option<&ColumnData>> = cols.iter().map(|item| item.column(data)).collect();
+    let rows = selection.count();
+    let work = Work {
+        numbers: cols.len() * rows,
+        shared_from: 1 << 20,
+        held: 0,
+    };
+    let summaries = in_turn(session.processors(), cols.len(), &work, |_, k| {
+        match (&cols[k], columns[k]) {
+            (SummarizeCol::Virtual { values, .. }, _) => {
+                compute_summary_stats_virtual(values, !meanonly)
+            }
+            (SummarizeCol::Var(_), column) => compute_summary_stats_selection(
+                column.expect("resolved variable"),
+                &selection,
+                !meanonly,
+            ),
         }
-        let (name, stats, row) = match col_item {
-            SummarizeCol::Var(name) => {
-                let var = session.dataset().variable(name).expect("resolved variable");
-                let stats = compute_summary_stats_selection(var.data(), &selection, !meanonly);
-                (name.as_str(), stats, CellRow::Numbers)
-            }
-            SummarizeCol::Virtual { label, values, row } => {
-                let stats = compute_summary_stats_virtual(values, !meanonly);
-                (label.as_str(), stats, *row)
-            }
-        };
+    });
+
+    for (item, stats) in cols.iter().zip(summaries) {
+        let row = item.row();
         if let Some(table) = table
             .as_mut()
             .filter(|_| row != CellRow::Hidden || stats.n == 0)
         {
-            table.row(session, name, row, [stats.n as f64; 2], stats.shown());
+            let counts = [stats.n as f64; 2];
+            table.row(session, item.name(), row, counts, stats.shown());
         }
         last_stats = Some(stats);
     }
@@ -215,6 +230,32 @@ pub(crate) enum SummarizeCol {
         values: Vec<(usize, Option<f64>)>,
         row: CellRow,
     },
+}
+
+impl SummarizeCol {
+    /// The name or the term, as it is shown.
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Var(name) => name,
+            Self::Virtual { label, .. } => label,
+        }
+    }
+
+    /// The variable that it is, if it is one.
+    pub(crate) fn column<'a>(&self, data: &'a StataDataset) -> Option<&'a ColumnData> {
+        match self {
+            Self::Var(name) => Some(data.variable(name)?.data()),
+            Self::Virtual { .. } => None,
+        }
+    }
+
+    /// What its line shows.
+    pub(crate) fn row(&self) -> CellRow {
+        match self {
+            Self::Var(_) => CellRow::Numbers,
+            Self::Virtual { row, .. } => *row,
+        }
+    }
 }
 
 /// A factor variable of a term.
@@ -782,13 +823,7 @@ impl SummaryStats {
 
 /// `summarize` moments of `col` over the `mask` rows (shared with `outreg2 ..., sum(log)`).
 pub(crate) fn compute_summary_stats(col: &ColumnData, mask: &[bool]) -> SummaryStats {
-    compute_summary_stats_inner(col, true, |f| {
-        for (row, &active) in mask.iter().enumerate() {
-            if active {
-                f(row);
-            }
-        }
-    })
+    compute_summary_stats_inner(col, true, &MaskRows(mask))
 }
 
 /// Allocation-free streaming `summarize` moments over a [`RowSelection`], preserving exact
@@ -798,13 +833,13 @@ pub(crate) fn compute_summary_stats_selection(
     selection: &RowSelection,
     need_var: bool,
 ) -> SummaryStats {
-    compute_summary_stats_inner(col, need_var, |f| selection.for_each_row(f))
+    compute_summary_stats_inner(col, need_var, selection)
 }
 
 fn compute_summary_stats_inner(
     col: &ColumnData,
     need_var: bool,
-    for_each_row: impl Fn(&mut dyn FnMut(usize)),
+    rows: &impl Rows<Weight = ()>,
 ) -> SummaryStats {
     let empty = || SummaryStats {
         n: 0,
@@ -823,7 +858,7 @@ fn compute_summary_stats_inner(
             let mut sum = 0.0_f64;
             let mut min_v = f64::INFINITY;
             let mut max_v = f64::NEG_INFINITY;
-            for_each_row(&mut |row| {
+            rows.each(|row, ()| {
                 if let Some(v) = cells[row].finite_f64() {
                     n += 1;
                     sum += v;
@@ -838,7 +873,7 @@ fn compute_summary_stats_inner(
             let (var, sd) = if need_var && n >= 2 {
                 let mut ss = 0.0_f64;
                 let mut corr = 0.0_f64;
-                for_each_row(&mut |row| {
+                rows.each(|row, ()| {
                     if let Some(v) = cells[row].finite_f64() {
                         let d = v - mean;
                         ss += d * d;
@@ -869,6 +904,19 @@ fn compute_summary_stats_inner(
         ColumnData::Float(v) => stream_typed!(v),
         ColumnData::Double(v) => stream_typed!(v),
         ColumnData::Str(_) | ColumnData::StrL(_) => empty(),
+    }
+}
+
+/// Reads what a file says about its variables, and none of its observations.
+struct OnlyVariables {
+    /// How many observations the file has; `None`: they were all read, or nothing was.
+    n_obs: Option<usize>,
+}
+
+impl DtaSelector for OnlyVariables {
+    fn choose(&mut self, _file: &StataDataset, n_obs: usize) -> DtaSubset {
+        self.n_obs = Some(n_obs);
+        DtaSubset::default()
     }
 }
 
@@ -904,11 +952,15 @@ pub fn exec_describe(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     }
 
     // `describe [varlist] using file` leaves the data in memory alone, changed or not.
-    let file = using.map(|file| crate::commands::wrangle::load_using_file(session, &file));
+    let mut variables = OnlyVariables { n_obs: None };
+    let file = using.map(|file| {
+        crate::commands::wrangle::load_using_part(session, &file, Some(&mut variables))
+    });
     let file = file.transpose()?;
     let data = file.as_ref().unwrap_or(session.dataset());
     let var_names = resolve_varlist(data, list.trim(), true)?;
-    let (n_obs, n_vars) = (data.n_obs(), data.n_vars());
+    let n_obs = variables.n_obs.unwrap_or(data.n_obs());
+    let n_vars = data.n_vars();
     let mut results = ReturnStore::default();
     let width = data.variables().iter().map(|var| match var.storage_type() {
         StataStorageType::Byte => 1,
@@ -1583,7 +1635,9 @@ pub fn exec_list(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
         "" => resolve_varlist(session.dataset(), "", true)?,
         varlist => resolve_varlist_repeats(session.dataset(), varlist)?,
     };
-    let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
+    let selection = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
+    let mut rows = Vec::with_capacity(selection.count());
+    selection.for_each_row(|row| rows.push(row));
     let dataset = session.dataset();
     let variables = |option: &str| match options.argument(option) {
         Some(varlist) => resolve_varlist(dataset, varlist, false).map_err(|err| {
@@ -1633,7 +1687,6 @@ pub fn exec_list(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
         _ => Some(options.number("header", 0, 0, 100_000)?),
     };
 
-    let rows: Vec<usize> = (0..mask.len()).filter(|&row| mask[row]).collect();
     let column = |name: &String| ListColumn::new(session, name, &options);
     let mut columns: Vec<ListColumn> = names.iter().map(column).collect();
     let mut kinds = Vec::new();
@@ -1685,8 +1738,8 @@ pub fn exec_list(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
     let labeled = !kinds.is_empty() && labvar.is_none();
     // Room for the last observation of `in`, whatever `if` leaves of them.
     let last = match in_range {
-        Some(range) => range.resolve(mask.len())?.end() + 1,
-        None => mask.len(),
+        Some(range) => range.resolve(dataset.n_obs())?.end() + 1,
+        None => dataset.n_obs(),
     };
     let digits = last.to_string().len();
     let gutter = match (obs, labeled) {
@@ -1718,6 +1771,8 @@ pub fn exec_list(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
 /// `r(N)` (observations used) and `r(r)` (number of distinct levels).
 pub fn exec_levelsof(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
     use crate::dataset::ColumnData;
+    /// Up to so many rows a sort is faster than a table of the values of the whole column.
+    const FEW_TO_SORT: usize = 1000;
     let (main, opts_raw) = split_options(rest);
     let opts = parse_options(opts_raw)?;
     let mut local_name: Option<String> = None;
@@ -1760,15 +1815,36 @@ pub fn exec_levelsof(session: &mut StataSession, rest: &str) -> Result<(), Sessi
             "too many variables specified"
         }));
     }
-    let mut mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
+    let selection = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
     let ds = session.dataset();
     let column = ds.variable_index(&names[0]).expect("resolved variable");
     let data = ds.variables()[column].data();
-    if !include_missing {
+    let is_string = matches!(data, ColumnData::Str(_) | ColumnData::StrL(_));
+    let sorted_levels = |mut levels: Vec<StataNum>| {
+        levels.sort_by(|a, b| a.cmp_stata(*b));
+        levels.dedup_by(|a, b| a.cmp_stata(*b) == std::cmp::Ordering::Equal);
+        levels
+    };
+    // A few numbers of many are put in order at once. Everything else needs a flag for each row.
+    let is_few = !is_string && selection.count() <= FEW_TO_SORT;
+    let few = is_few.then(|| selection.few_rows(ds.n_obs())).flatten();
+    let few: Option<Vec<StataNum>> = few.map(|rows| {
+        let cells = rows.into_iter().filter_map(|row| data.get_num(row));
+        cells
+            .filter(|x| include_missing || x.finite().is_some())
+            .collect()
+    });
+    let mut mask = match few {
+        Some(_) => Vec::new(),
+        None => selection.to_mask(ds.n_obs()),
+    };
+    if few.is_none() && !include_missing {
         data.unselect_missing(&mut mask);
     }
-    let used = mask.iter().filter(|&&on| on).count();
-    let is_string = matches!(data, ColumnData::Str(_) | ColumnData::StrL(_));
+    let used = match &few {
+        Some(cells) => cells.len(),
+        None => mask.iter().filter(|&&on| on).count(),
+    };
     let (display_rendered, macro_rendered): (Vec<String>, Vec<String>) = if is_string {
         ds.column_levels(column, &mask, session.processors())
             .first_rows
@@ -1785,15 +1861,14 @@ pub fn exec_levelsof(session: &mut StataSession, rest: &str) -> Result<(), Sessi
             })
             .unzip()
     } else {
-        let levels: Vec<StataNum> = if let Some(levels) = data.few_levels(&mask) {
+        let levels: Vec<StataNum> = if let Some(cells) = few {
+            sorted_levels(cells)
+        } else if let Some(levels) = data.few_levels(&mask) {
             let firsts = levels.first_rows.iter();
             firsts.filter_map(|&row| data.get_num(row)).collect()
         } else {
             let selected = (0..mask.len()).filter(|&row| mask[row]);
-            let mut levels: Vec<StataNum> = selected.filter_map(|row| data.get_num(row)).collect();
-            levels.sort_by(|a, b| a.cmp_stata(*b));
-            levels.dedup_by(|a, b| a.cmp_stata(*b) == std::cmp::Ordering::Equal);
-            levels
+            sorted_levels(selected.filter_map(|row| data.get_num(row)).collect())
         };
         let nums: Vec<String> = levels
             .into_iter()
@@ -1855,7 +1930,7 @@ pub fn exec_inspect(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     }
     let (varlist_raw, if_expr, in_range) = extract_if_in(main)?;
     let var_names = resolve_varlist_as_listed(session.dataset(), &varlist_raw, true)?;
-    let mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
+    let sample = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
     if var_names.is_empty() {
         return Ok(());
     }
@@ -1909,12 +1984,9 @@ pub fn exec_inspect(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         let mut unique: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
         let mut too_many_unique = false;
 
-        for (row, &keep) in mask.iter().enumerate() {
-            if !keep {
-                continue;
-            }
+        sample.for_each_row(|row| {
             let Some(StataNum::Finite(v)) = data.get_num(row) else {
-                continue;
+                return;
             };
             n_nonmiss += 1;
             if v < 0.0 {
@@ -1949,7 +2021,7 @@ pub fn exec_inspect(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                     n_undoc += 1;
                 }
             }
-        }
+        });
 
         let unique_opt = (!too_many_unique).then_some(unique.len());
         let undoc_opt = val_label.map(|_| n_undoc);

@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "case_id": "reshape_keeps_the_label_of_an_earlier_j",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 0,
+      "variables": [],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "reshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(t)\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\n(3 observations created)\nreshape wide w, i(id) j(n)\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLabw] = Label of w\n  _dta[__XijVarLaby] = Label of y\nreshape long\n  rc 0, labels: T\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\n  id %9.0g [] \n  n %15.0g [T] Label of t\n  w %9.0g [] Label of w\nreshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(t)\n  rc 0, labels: left unused\n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape long\n  rc 0, labels: T left unused\n  _dta[Res_Xi] = kept\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  id %9.0g [] \n  t %15.0g [T] Label of t\n  y %9.0g [] Label of y\n  kept %9.0g [unused] \nreshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(t)\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\n(3 observations created)\nreshape wide w, i(id) j(n)\n  rc 0, labels: \n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLabw] = Label of w\n  _dta[__XijVarLaby] = Label of y\nreshape long\n  rc 0, labels: T\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\n  id %9.0g [] \n  n %15.0g [T] Label of t\n  w %9.0g [] Label of w\nreshape wide y abcdefghijklmnopqrstuvwxyz1 abcdefghijklmnopqrstuvwxyz2 abcdefghijklmnopqrstu, i(id) j(t)\n  rc 0, labels: left unused\n  _dta[__JValLab] =  -3 `\"negative\"'  1 `\"one\"'  2 `\"a \"quoted\" text\"' \n  _dta[__JValLabName] = T\n  _dta[__JVarLab] = Label of t\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  _dta[__XijVarLaby] = Label of y\nreshape long\n  rc 0, labels: T unused\n  _dta[Res_Xi] = kept\n  _dta[__XijVarLab1] = abcdefghijklmnopqrstuvwxyz1 Label of z1\n  _dta[__XijVarLab2] = abcdefghijklmnopqrstu Label of u\n  _dta[__XijVarLabTotal] = 2\n  id %9.0g [] \n  t %15.0g [T] Label of t\n  y %9.0g [] Label of y\n  kept %9.0g [unused] \n",
+    "output_files": {},
+    "completed": true
+  }
+}

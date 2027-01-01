@@ -6,16 +6,19 @@
 //!   or per statistic (`columns(statistics)`), plus `e(N)` and the `cmd`/`subcmd`/`wtype`/
 //!   `wexp`/`stats`/`vars`/`byvar` macros. It posts neither `e(b)` nor `e(sample)`.
 
-use crate::commands::data_glue::pctile_cuts;
+use crate::commands::data_glue::{detail_percentile, pctile_cuts, place_percentiles};
 use crate::commands::{
-    eval_row_mask, extract_if_in, parse_options, resolve_varlist, split_options,
+    SelectedRows, eval_row_mask, eval_row_selection, extract_if_in, parse_options, resolve_varlist,
+    split_options,
 };
-use crate::dataset::{ColumnData, StataNum, StataValue};
+use crate::dataset::{ColumnData, StataDataset, StataNum, StataValue, StataVariable};
+use crate::estimation::pairwise::{numbers_of_columns, sums_of_pairs, sums_side_by_side};
 use crate::estimation::sample::{WeightKind, extract_weight_clause};
-use crate::runtime::expr::{eval_expr, parse_expr};
+use crate::runtime::expr::{Expr, eval_expr, parse_expr};
 use crate::session::{
     MatrixCell, SessionError, StataMatrix, StataMissing, StataScalar, StataSession,
 };
+use rustata_mata::pairwise::{Both, place_of_pair};
 
 /// Execute `estpost [subcommand ...]`.
 pub fn exec_estpost(session: &mut StataSession, rest: &str) -> Result<(), SessionError> {
@@ -127,84 +130,104 @@ fn canonical_stats(token: &str) -> Result<Vec<String>, SessionError> {
     ))
 }
 
-/// One statistic over `(value, weight)` pairs; `None` is missing.
-pub(crate) fn tabstat_stat(
-    name: &str,
+/// The percentile that a statistic is named after.
+fn percent_of(name: &str) -> Option<u32> {
+    name.strip_prefix('p').and_then(|p| p.parse().ok())
+}
+
+/// The statistics `names` of `(value, weight)` pairs; `None` is missing. Every sum runs over the
+/// pairs in their order, so a statistic has the same bits whichever others are asked for.
+pub(crate) fn tabstat_stats<S: AsRef<str>>(
+    names: &[S],
     vals: &[(f64, f64)],
     kind: Option<WeightKind>,
-) -> Option<f64> {
+) -> Vec<Option<f64>> {
+    let names = || names.iter().map(AsRef::as_ref);
     let n = vals.len() as f64;
-    let w_sum: f64 = vals.iter().map(|(_, w)| w).sum();
-    let count = if kind == Some(WeightKind::Frequency) {
-        w_sum
-    } else {
-        n
-    };
-    match name {
-        "count" => return Some(count),
-        "sum" => return Some(vals.iter().map(|(x, w)| x * w).sum()),
-        _ => {}
+    // As `Iterator::sum` begins.
+    let mut sums = [-0.0; 2];
+    let first = vals.first().map_or(f64::NAN, |v| v.0);
+    let (mut lowest, mut highest) = (first, first);
+    for (x, w) in vals {
+        sums[0] += w;
+        sums[1] += x * w;
+        lowest = if x.total_cmp(&lowest).is_lt() {
+            *x
+        } else {
+            lowest
+        };
+        highest = if x.total_cmp(&highest).is_gt() {
+            *x
+        } else {
+            highest
+        };
     }
-    if vals.is_empty() {
-        return None;
-    }
-    let mean = vals.iter().map(|(x, w)| x * w).sum::<f64>() / w_sum;
+    let [w_sum, sum] = sums;
+    let frequency = kind == Some(WeightKind::Frequency);
+    let count = if frequency { w_sum } else { n };
+    let mean = sum / w_sum;
     // Analytic weights are rescaled to sum to the observation count.
-    let scale = if kind == Some(WeightKind::Frequency) {
-        1.0
-    } else {
-        n / w_sum
-    };
-    let moment = |k: i32| {
-        vals.iter()
-            .map(|(x, w)| w * scale * (x - mean).powi(k))
-            .sum::<f64>()
-    };
-    let variance = || (count > 1.0).then(|| moment(2) / (count - 1.0));
-    match name {
-        "mean" => Some(mean),
-        "max" => vals.iter().map(|v| v.0).max_by(f64::total_cmp),
-        "min" => vals.iter().map(|v| v.0).min_by(f64::total_cmp),
-        "range" => {
-            let mut lo = vals[0].0;
-            let mut hi = vals[0].0;
-            for &(x, _) in &vals[1..] {
-                if x.total_cmp(&lo) == std::cmp::Ordering::Less {
-                    lo = x;
-                }
-                if x.total_cmp(&hi) == std::cmp::Ordering::Greater {
-                    hi = x;
-                }
-            }
-            Some(hi - lo)
+    let scale = if frequency { 1.0 } else { n / w_sum };
+    // Sums of the second, third and fourth power of the distance from the mean.
+    let has_shape = names().any(|name| matches!(name, "skewness" | "kurtosis"));
+    let has_spread = names().any(|name| matches!(name, "variance" | "sd" | "cv" | "semean"));
+    let mut powers = [-0.0; 3];
+    if has_shape {
+        for (x, w) in vals {
+            let (weight, distance) = (w * scale, x - mean);
+            let square = distance * distance;
+            powers[0] += weight * square;
+            powers[1] += weight * (distance * square);
+            powers[2] += weight * (square * square);
         }
-        "variance" => variance(),
-        "sd" => variance().map(f64::sqrt),
-        "cv" => variance().map(|v| v.sqrt() / mean),
-        "semean" => variance().map(|v| (v / count).sqrt()),
-        "skewness" => {
-            let m2 = moment(2) / count;
-            Some(moment(3) / count / m2.powf(1.5))
+    } else if has_spread {
+        for (x, w) in vals {
+            let distance = x - mean;
+            powers[0] += w * scale * (distance * distance);
         }
-        "kurtosis" => {
-            let m2 = moment(2) / count;
-            Some(moment(4) / count / (m2 * m2))
-        }
-        "iqr" => {
-            let mut sorted: Vec<(f64, f64)> = vals.to_vec();
-            sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let q = pctile_cuts(&sorted, &[25.0, 75.0], kind.is_some());
-            Some(q[1] - q[0])
-        }
-        _ => name
-            .strip_prefix('p')
-            .and_then(|p| p.parse::<f64>().ok())
-            .map(|p| {
-                let mut sorted: Vec<(f64, f64)> = vals.to_vec();
-                sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-                pctile_cuts(&sorted, &[p], kind.is_some())[0]
-            }),
     }
+    let variance = (count > 1.0).then(|| powers[0] / (count - 1.0));
+    let m2 = powers[0] / count;
+    // The percentiles of all names, from one order of the values.
+    let mut percents: Vec<u32> = names().filter_map(percent_of).collect();
+    if names().any(|name| name == "iqr") {
+        percents.extend([25, 75]);
+    }
+    percents.sort_unstable();
+    percents.dedup();
+    let cuts = if percents.is_empty() || vals.is_empty() {
+        Vec::new()
+    } else if kind.is_some() {
+        let mut sorted = vals.to_vec();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let wanted: Vec<f64> = percents.iter().map(|&p| f64::from(p)).collect();
+        pctile_cuts(&sorted, &wanted, true)
+    } else {
+        let mut values: Vec<f64> = vals.iter().map(|v| v.0).collect();
+        place_percentiles(&mut values, &percents, false);
+        let cut = |&p: &u32| detail_percentile(&values, f64::from(p));
+        percents.iter().map(cut).collect()
+    };
+    let percentile = |p: u32| Some(cuts[percents.binary_search(&p).ok()?]);
+    let value = |name: &str| match name {
+        "count" => Some(count),
+        "sum" => Some(sum),
+        "sum_w" => Some(w_sum),
+        _ if vals.is_empty() => None,
+        "mean" => Some(mean),
+        "max" => Some(highest),
+        "min" => Some(lowest),
+        "range" => Some(highest - lowest),
+        "variance" => variance,
+        "sd" => variance.map(f64::sqrt),
+        "cv" => variance.map(|v| v.sqrt() / mean),
+        "semean" => variance.map(|v| (v / count).sqrt()),
+        "skewness" => Some(powers[1] / count / m2.powf(1.5)),
+        "kurtosis" => Some(powers[2] / count / (m2 * m2)),
+        "iqr" => Some(percentile(75)? - percentile(25)?),
+        _ => percent_of(name).and_then(percentile),
+    };
+    names().map(value).collect()
 }
 
 fn row_vector(row: &str, cols: Vec<(String, String)>, values: Vec<Option<f64>>) -> StataMatrix {
@@ -347,10 +370,7 @@ fn estpost_tabstat(session: &mut StataSession, rest: &str) -> Result<(), Session
     let mut mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
     let ds = session.dataset();
     let n_obs = ds.n_obs();
-    let num_value = |col: &ColumnData, row: usize| match col.get(row) {
-        Some(StataValue::Numeric(StataNum::Finite(x))) => Some(x),
-        _ => None,
-    };
+    let num_value = |col: &ColumnData, row: usize| col.get_num(row).and_then(StataNum::finite);
     let mut cols = Vec::with_capacity(vars.len());
     for name in &vars {
         let var = ds
@@ -386,101 +406,57 @@ fn estpost_tabstat(session: &mut StataSession, rest: &str) -> Result<(), Session
             _ => None,
         }
     };
-    let mut weights = vec![1.0; n_obs];
     // Black-box Stata 19.5: the weights are validated on every `if`/`in` row, before rows are
     // dropped for a missing `by()` group, `listwise`, or missing every requested variable (a
     // negative `fweight` on a row where `x` is missing is still `r(402)`); a zero or missing
     // weight drops the row.
-    if let Some(ast) = &weight_ast {
-        for row in 0..n_obs {
-            if !mask[row] {
-                continue;
-            }
-            match eval_expr(ast, session, Some(row))?.as_num()? {
-                StataNum::Finite(w) if w < 0.0 => {
-                    return Err(SessionError::runtime(402, "negative weights encountered"));
-                }
-                StataNum::Finite(w) if kind == Some(WeightKind::Frequency) && w.fract() != 0.0 => {
-                    return Err(SessionError::runtime(
-                        401,
-                        "may not use noninteger frequency weights",
-                    ));
-                }
-                StataNum::Finite(w) if w > 0.0 => weights[row] = w,
-                _ => mask[row] = false,
-            }
-        }
+    let weights = match &weight_ast {
+        Some(ast) => row_weights(session, kind, ast, &mut mask)?,
+        None => vec![1.0; n_obs],
+    };
+    if let Some(column) = by_col.filter(|_| !include_missing) {
+        column.unselect_missing(&mut mask);
     }
-    for (row, in_sample) in mask.iter_mut().enumerate().take(n_obs) {
-        if !*in_sample {
-            continue;
-        }
-        if by_col.is_some() && !include_missing {
-            let missing = match group_of(row) {
-                None | Some(GroupKey::Missing(_)) => true,
-                Some(GroupKey::Str(s)) => s.is_empty(),
-                Some(GroupKey::Num(_)) => false,
-            };
-            if missing {
-                *in_sample = false;
-                continue;
-            }
-        }
-        if listwise && cols.iter().any(|c| num_value(c, row).is_none()) {
-            *in_sample = false;
-            continue;
-        }
-        // Black-box Stata 19.5: an observation missing on every requested variable is not in
-        // the sample (`e(N)`, groups), e.g. `x` only in row 1, `y` only in row 2 -> `e(N) = 2`.
-        if cols.iter().all(|c| num_value(c, row).is_none()) {
-            *in_sample = false;
-        }
-    }
+    // Black-box Stata 19.5: an observation missing on every requested variable is not in the
+    // sample (`e(N)`, groups), e.g. `x` only in row 1, `y` only in row 2 -> `e(N) = 2`.
+    unselect_empty_rows(&cols, listwise, &mut mask);
     let n_sample = mask.iter().filter(|m| **m).count();
     if n_sample == 0 {
         return Err(SessionError::runtime(2000, "no observations"));
     }
 
-    // Groups in sorted order (numeric ascending, strings bytewise), then the total.
-    let mut groups: Vec<GroupKey> = Vec::new();
-    if by_col.is_some() {
-        for row in (0..n_obs).filter(|r| mask[*r]) {
-            if let Some(g) = group_of(row)
-                && !groups.contains(&g)
-            {
-                groups.push(g);
-            }
-        }
+    let sample_rows: Vec<usize> = (0..n_obs).filter(|r| mask[*r]).collect();
+    // (label, rows) per column group: in sorted order, then the total.
+    let mut col_groups: Vec<(String, Vec<usize>)> = Vec::new();
+    if let Some(b) = &byvar {
+        let column = ds.variable_index(b).expect("the variable of by()");
+        let found = ds.group_rows_sorted(&[column], &sample_rows);
+        let keyed = found
+            .iter()
+            .filter_map(|rows| Some((group_of(*rows.first()?)?, rows.to_vec())));
+        let mut groups: Vec<(GroupKey, Vec<usize>)> = keyed.collect();
         // Numeric ascending, then the missing codes `. < .a < ... < .z`, then strings.
         let rank = |k: &GroupKey| match k {
             GroupKey::Num(_) => 0,
             GroupKey::Missing(_) => 1,
             GroupKey::Str(_) => 2,
         };
-        groups.sort_by(|a, b| match (a, b) {
+        groups.sort_by(|a, b| match (&a.0, &b.0) {
             (GroupKey::Num(x), GroupKey::Num(y)) => x.total_cmp(y),
             (GroupKey::Missing(x), GroupKey::Missing(y)) => x.cmp(y),
             (GroupKey::Str(x), GroupKey::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
-            _ => rank(a).cmp(&rank(b)),
+            (a, b) => rank(a).cmp(&rank(b)),
         });
-    }
-    // (label, rows) per column group; `None` group key = all sample rows.
-    let mut col_groups: Vec<(String, Vec<usize>)> = Vec::new();
-    let sample_rows: Vec<usize> = (0..n_obs).filter(|r| mask[*r]).collect();
-    if let Some(b) = &byvar {
-        for g in &groups {
-            let rows = sample_rows
-                .iter()
-                .copied()
-                .filter(|r| group_of(*r).as_ref() == Some(g))
-                .collect();
-            col_groups.push((group_label(session, b, g), rows));
+        // Texts that are stored in another way can still read the same.
+        join_equal_keys(&mut groups);
+        for (key, rows) in groups {
+            col_groups.push((group_label(session, b, &key), rows));
         }
         if total {
-            col_groups.push(("Total".to_string(), sample_rows.clone()));
+            col_groups.push(("Total".to_string(), sample_rows));
         }
     } else {
-        col_groups.push((String::new(), sample_rows.clone()));
+        col_groups.push((String::new(), sample_rows));
     }
 
     // values[v][g][s]
@@ -494,10 +470,7 @@ fn estpost_tabstat(session: &mut StataSession, rest: &str) -> Result<(), Session
                         .iter()
                         .filter_map(|&r| num_value(col, r).map(|x| (x, weights[r])))
                         .collect();
-                    stats
-                        .iter()
-                        .map(|s| tabstat_stat(s, &pairs, kind))
-                        .collect()
+                    tabstat_stats(&stats, &pairs, kind)
                 })
                 .collect()
         })
@@ -579,26 +552,106 @@ fn eval_estpost_weights(
             format!("{}s not allowed", kind.map_or("", |k| k.stata_name())),
         ));
     }
-    let weight_ast = weight.map(|w| parse_expr(&w.expr)).transpose()?;
-    let mut weights = vec![1.0; n_obs];
-    if let Some(ast) = &weight_ast {
-        for row in 0..n_obs {
-            if !mask[row] {
-                continue;
+    match weight {
+        Some(weight) => row_weights(session, kind, &parse_expr(&weight.expr)?, mask),
+        None => Ok(vec![1.0; n_obs]),
+    }
+}
+
+/// Leaves out the rows without a value in one of `columns` (`listwise`), or else in all of them.
+fn unselect_empty_rows(columns: &[&ColumnData], listwise: bool, mask: &mut [bool]) {
+    if listwise {
+        columns.iter().for_each(|c| c.unselect_missing(mask));
+        return;
+    }
+    let Some((first, others)) = columns.split_first() else {
+        return;
+    };
+    let before = mask.to_vec();
+    first.unselect_missing(mask);
+    for column in others {
+        if *mask == before {
+            return;
+        }
+        let mut known = before.clone();
+        column.unselect_missing(&mut known);
+        mask.iter_mut().zip(known).for_each(|(on, k)| *on |= k);
+    }
+}
+
+/// One group for all that has the same key, with its rows in the order of the data. Equal keys
+/// follow each other.
+fn join_equal_keys<K: PartialEq>(groups: &mut Vec<(K, Vec<usize>)>) {
+    groups.dedup_by(|next, group| {
+        let same = next.0 == group.0;
+        if same {
+            group.1.append(&mut next.1);
+            group.1.sort_unstable();
+        }
+        same
+    });
+}
+
+/// The two groups of `by_name`, `mask` leaves the rows of neither: whether each row is in the
+/// second one. `r(420)` for another number of groups.
+fn two_groups(
+    ds: &StataDataset,
+    by_name: &str,
+    mask: &mut [bool],
+) -> Result<Vec<bool>, SessionError> {
+    let column = ds.variable_index(by_name).expect("the variable of by()");
+    let data = ds.variables()[column].data();
+    let rows: Vec<usize> = (0..mask.len()).filter(|&row| mask[row]).collect();
+    let found = ds.group_rows_sorted(&[column], &rows);
+    let is_group = |rows: &&[usize]| match rows.first().and_then(|&row| data.get(row)) {
+        Some(StataValue::Numeric(value)) => value.finite().is_some(),
+        Some(StataValue::Str(text)) => !text.is_empty(),
+        _ => false,
+    };
+    let (groups, others): (Vec<&[usize]>, Vec<&[usize]>) = found.iter().partition(is_group);
+    others.concat().iter().for_each(|&row| mask[row] = false);
+    let [_, second] = groups[..] else {
+        return Err(SessionError::runtime(
+            420,
+            format!("more or fewer than 2 groups found in {by_name}"),
+        ));
+    };
+    let mut is_second = vec![false; mask.len()];
+    second.iter().for_each(|&row| is_second[row] = true);
+    Ok(is_second)
+}
+
+/// The weight of each row of `mask`. Rows whose weight is zero or missing leave it.
+fn row_weights(
+    session: &StataSession,
+    kind: Option<WeightKind>,
+    weight: &Expr,
+    mask: &mut [bool],
+) -> Result<Vec<f64>, SessionError> {
+    // Mostly a variable.
+    let column = match weight {
+        Expr::Ident(name) => session.dataset().variable(name).map(StataVariable::data),
+        _ => None,
+    };
+    let column = column.filter(|column| column.storage_type().is_numeric());
+    let mut weights = vec![1.0; session.dataset().n_obs()];
+    for (row, on) in mask.iter_mut().enumerate().filter(|(_, on)| **on) {
+        let value = match column.and_then(|column| column.get_num(row)) {
+            Some(value) => value,
+            None => eval_expr(weight, session, Some(row))?.as_num()?,
+        };
+        match value {
+            StataNum::Finite(w) if w < 0.0 => {
+                return Err(SessionError::runtime(402, "negative weights encountered"));
             }
-            match eval_expr(ast, session, Some(row))?.as_num()? {
-                StataNum::Finite(w) if w < 0.0 => {
-                    return Err(SessionError::runtime(402, "negative weights encountered"));
-                }
-                StataNum::Finite(w) if kind == Some(WeightKind::Frequency) && w.fract() != 0.0 => {
-                    return Err(SessionError::runtime(
-                        401,
-                        "may not use noninteger frequency weights",
-                    ));
-                }
-                StataNum::Finite(w) if w > 0.0 => weights[row] = w,
-                _ => mask[row] = false,
+            StataNum::Finite(w) if kind == Some(WeightKind::Frequency) && w.fract() != 0.0 => {
+                return Err(SessionError::runtime(
+                    401,
+                    "may not use noninteger frequency weights",
+                ));
             }
+            StataNum::Finite(w) if w > 0.0 => weights[row] = w,
+            _ => *on = false,
         }
     }
     Ok(weights)
@@ -649,10 +702,20 @@ fn estpost_summarize(session: &mut StataSession, rest: &str) -> Result<(), Sessi
         out
     };
     let kind = weight.as_ref().map(|w| w.kind);
-    let mut mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
-    let weights = eval_estpost_weights(session, weight.as_ref(), &mut mask)?;
+    let sample = eval_row_selection(session, if_expr.as_deref(), in_range.as_ref())?;
+    let n_obs = session.dataset().n_obs();
+    // The rows of the sample, in a loop over groups a few of many.
+    let mut rows: Vec<usize>;
+    let mut weights = None;
+    if weight.is_some() {
+        let mut mask = sample.into_mask(n_obs);
+        weights = Some(eval_estpost_weights(session, weight.as_ref(), &mut mask)?);
+        rows = SelectedRows::Flags(&mask, 0).collect();
+    } else {
+        rows = sample.rows().collect();
+    }
+    let weight_of = |row: usize| weights.as_ref().map_or(1.0, |weights| weights[row]);
     let ds = session.dataset();
-    let n_obs = ds.n_obs();
 
     let mut cols = Vec::with_capacity(vars.len());
     let mut raw_cols = Vec::with_capacity(vars.len());
@@ -672,39 +735,24 @@ fn estpost_summarize(session: &mut StataSession, rest: &str) -> Result<(), Sessi
         if cols.iter().any(Option::is_none) {
             return Err(SessionError::runtime(2000, "no observations"));
         }
-        for (row, on) in mask.iter_mut().enumerate().take(n_obs) {
-            if !*on {
-                continue;
-            }
-            if cols.iter().any(|c| {
-                c.is_some_and(|col| {
-                    !matches!(col.get(row), Some(StataValue::Numeric(StataNum::Finite(_))))
-                })
-            }) {
-                *on = false;
-            }
-        }
+        rows.retain(|&row| {
+            cols.iter()
+                .flatten()
+                .all(|col| matches!(col.get_num(row), Some(StataNum::Finite(_))))
+        });
     } else if !raw_cols.is_empty() {
-        for (row, on) in mask.iter_mut().enumerate().take(n_obs) {
-            if !*on {
-                continue;
-            }
-            let any_nonmissing = raw_cols.iter().any(|col| match col.get(row) {
-                Some(StataValue::Numeric(StataNum::Finite(_))) => true,
-                Some(StataValue::Str(s)) => !s.is_empty(),
-                Some(StataValue::StrBytes(b)) => !b.is_empty(),
-                Some(StataValue::StrL(l)) => !l.as_bytes().is_empty(),
-                _ => false,
-            });
-            if !any_nonmissing {
-                *on = false;
-            }
-        }
+        rows.retain(|&row| {
+            raw_cols.iter().any(|col| match col {
+                ColumnData::Str(texts) => !texts.is_row_empty(row),
+                ColumnData::StrL(texts) => !texts[row].as_bytes().is_empty(),
+                numbers => matches!(numbers.get_num(row), Some(StataNum::Finite(_))),
+            })
+        });
     }
 
     // Black-box Stata 19.5: `estpost summarize [fw=w]` posts unweighted observation count in `e(N)`
     // while `e(count)` holds the frequency-weighted count.
-    let n_sample: f64 = mask.iter().take(n_obs).filter(|&&on| on).count() as f64;
+    let n_sample = rows.len() as f64;
 
     let stat_specs: Vec<(&str, &str)> = if detail {
         vec![
@@ -741,35 +789,27 @@ fn estpost_summarize(session: &mut StataSession, rest: &str) -> Result<(), Sessi
         ]
     };
 
-    let mut per_var_pairs: Vec<Vec<(f64, f64)>> = Vec::with_capacity(vars.len());
-    for col_opt in &cols {
-        let mut pairs = Vec::new();
-        if let Some(col) = col_opt {
-            for row in 0..n_obs {
-                if !mask[row] {
-                    continue;
-                }
-                if let Some(StataValue::Numeric(StataNum::Finite(x))) = col.get(row) {
-                    pairs.push((x, weights[row]));
+    let calc_names: Vec<&str> = stat_specs.iter().map(|spec| spec.1).collect();
+    // The statistics of each variable. A text has none, but a count of 0.
+    let per_var: Vec<Vec<Option<f64>>> = cols
+        .iter()
+        .map(|col| {
+            let mut pairs = Vec::new();
+            if let Some(col) = col {
+                for &row in &rows {
+                    if let Some(StataNum::Finite(x)) = col.get_num(row) {
+                        pairs.push((x, weight_of(row)));
+                    }
                 }
             }
-        }
-        per_var_pairs.push(pairs);
-    }
+            tabstat_stats(&calc_names, &pairs, kind)
+        })
+        .collect();
 
     let stripes: Vec<(String, String)> = vars.iter().map(|v| (String::new(), v.clone())).collect();
     let mut matrices: Vec<(String, StataMatrix)> = Vec::with_capacity(stat_specs.len());
-    for &(mat_name, calc_name) in &stat_specs {
-        let vals: Vec<Option<f64>> = per_var_pairs
-            .iter()
-            .map(|pairs| {
-                if calc_name == "sum_w" {
-                    Some(pairs.iter().map(|(_, w)| *w).sum())
-                } else {
-                    tabstat_stat(calc_name, pairs, kind)
-                }
-            })
-            .collect();
+    for (at, &(mat_name, _)) in stat_specs.iter().enumerate() {
+        let vals: Vec<Option<f64>> = per_var.iter().map(|stats| stats[at]).collect();
         matrices.push((
             mat_name.to_string(),
             row_vector("r1", stripes.clone(), vals),
@@ -790,11 +830,10 @@ fn estpost_summarize(session: &mut StataSession, rest: &str) -> Result<(), Sessi
         e.set_matrix(name, m);
     }
     session.set_active_estimation(None);
-    let sample_vec = if post_esample {
-        mask
-    } else {
-        vec![false; n_obs]
-    };
+    let mut sample_vec = vec![false; n_obs];
+    if post_esample {
+        rows.iter().for_each(|&row| sample_vec[row] = true);
+    }
     session.set_e_sample(Some(sample_vec))?;
     Ok(())
 }
@@ -878,32 +917,7 @@ fn estpost_correlate(session: &mut StataSession, rest: &str) -> Result<(), Sessi
         cols.push(var.data());
     }
 
-    if listwise {
-        for (row, on) in mask.iter_mut().enumerate().take(n_obs) {
-            if !*on {
-                continue;
-            }
-            if cols
-                .iter()
-                .any(|col| !matches!(col.get(row), Some(StataValue::Numeric(StataNum::Finite(_)))))
-            {
-                *on = false;
-            }
-        }
-    } else {
-        for (row, on) in mask.iter_mut().enumerate().take(n_obs) {
-            if !*on {
-                continue;
-            }
-            if !cols
-                .iter()
-                .any(|col| matches!(col.get(row), Some(StataValue::Numeric(StataNum::Finite(_)))))
-            {
-                *on = false;
-            }
-        }
-    }
-
+    unselect_empty_rows(&cols, listwise, &mut mask);
     let n_sample: f64 = mask.iter().take(n_obs).filter(|&&on| on).count() as f64;
 
     let mut pairs_idx: Vec<(usize, usize)> = Vec::new();
@@ -926,38 +940,41 @@ fn estpost_correlate(session: &mut StataSession, rest: &str) -> Result<(), Sessi
     let mut p_cells: Vec<MatrixCell> = Vec::with_capacity(pairs_idx.len());
     let mut cnt_vals = Vec::with_capacity(pairs_idx.len());
 
-    for &(i, j) in &pairs_idx {
-        let mut xs = Vec::new();
-        let mut ys = Vec::new();
-        let mut ws = Vec::new();
-        for row in 0..n_obs {
-            if !mask[row] {
-                continue;
-            }
-            if let (
-                Some(StataValue::Numeric(StataNum::Finite(xv))),
-                Some(StataValue::Numeric(StataNum::Finite(yv))),
-            ) = (cols[i].get(row), cols[j].get(row))
-            {
-                xs.push(xv);
-                ys.push(yv);
-                ws.push(weights[row]);
-            }
-        }
-        let n_eff: f64 = if kind == Some(WeightKind::Frequency) {
-            ws.iter().sum()
-        } else {
-            xs.len() as f64
+    // The weight goes to the first variable of a pair, in `sums_of_pairs` to the later column.
+    let threads = session.processors();
+    let reversed: Vec<&ColumnData> = cols.iter().rev().copied().collect();
+    let numbers = numbers_of_columns(threads, &reversed, &mask);
+    let weights = weight.as_ref().map(|_| weights.as_slice());
+    let last = vars.len() - 1;
+    let sums: Vec<Both> = if full_matrix {
+        let all = sums_of_pairs(threads, &numbers, weights);
+        let of_pair = |&(i, j): &(usize, usize)| all[place_of_pair(last - i, last - j)];
+        pairs_idx.iter().map(of_pair).collect()
+    } else {
+        let partners: Vec<&[f64]> = numbers[..last].iter().rev().map(Vec::as_slice).collect();
+        let first = vec![numbers[last].as_slice(); last];
+        sums_side_by_side(threads, &first, &partners, weights)
+    };
+    let varies = |x: &[f64]| {
+        let mut numbers = x.iter().filter(|x| !x.is_nan());
+        let first = numbers.next();
+        numbers.any(|x| Some(x) != first)
+    };
+
+    for (&(i, j), both) in pairs_idx.iter().zip(&sums) {
+        let n_eff = match kind {
+            Some(WeightKind::Frequency) => both.weight,
+            _ => both.rows as f64,
         };
         cnt_vals.push(Some(n_eff));
-        if xs.len() < 2 {
+        if both.rows < 2 {
             rho_vals.push(None);
             p_cells.push(MatrixCell::Missing(StataMissing::Dot));
             continue;
         }
         if i == j || vars[i] == vars[j] {
-            let has_var = xs.iter().any(|&v| v != xs[0]);
-            rho_vals.push(if has_var { Some(1.0) } else { None });
+            let has_var = varies(&numbers[last - i]);
+            rho_vals.push(has_var.then_some(1.0));
             p_cells.push(MatrixCell::Missing(if has_var {
                 StataMissing::Z
             } else {
@@ -965,19 +982,7 @@ fn estpost_correlate(session: &mut StataSession, rest: &str) -> Result<(), Sessi
             }));
             continue;
         }
-        let wsum: f64 = ws.iter().sum();
-        let mx: f64 = xs.iter().zip(&ws).map(|(x, w)| x * w).sum::<f64>() / wsum;
-        let my: f64 = ys.iter().zip(&ws).map(|(y, w)| y * w).sum::<f64>() / wsum;
-        let mut sxx = 0.0;
-        let mut syy = 0.0;
-        let mut sxy = 0.0;
-        for ((&x, &y), &w) in xs.iter().zip(&ys).zip(&ws) {
-            let dx = x - mx;
-            let dy = y - my;
-            sxx += w * dx * dx;
-            syy += w * dy * dy;
-            sxy += w * dx * dy;
-        }
+        let (sxx, syy, sxy) = (both.xx, both.yy, both.xy);
         if sxx <= 0.0 || syy <= 0.0 {
             rho_vals.push(None);
             p_cells.push(MatrixCell::Missing(StataMissing::Dot));
@@ -1086,9 +1091,10 @@ fn estpost_ttest(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
     let ds = session.dataset();
     let n_obs = ds.n_obs();
 
-    let by_var = ds
-        .variable(&by_name)
-        .ok_or_else(|| SessionError::runtime(111, format!("variable {by_name} not found")))?;
+    if ds.variable(&by_name).is_none() {
+        let message = format!("variable {by_name} not found");
+        return Err(SessionError::runtime(111, message));
+    }
     let mut cols = Vec::with_capacity(vars.len());
     for name in &vars {
         let var = ds
@@ -1102,63 +1108,8 @@ fn estpost_ttest(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
         cols.push(var.data());
     }
 
-    // Identify the two distinct non-missing values of `byvar` in ascending order.
-    let mut group_keys: Vec<GroupKey> = Vec::new();
-    let by_key_of = |row: usize| -> Option<GroupKey> {
-        match by_var.data().get(row) {
-            Some(StataValue::Numeric(StataNum::Finite(x))) => Some(GroupKey::Num(x)),
-            Some(StataValue::Str(s)) if !s.is_empty() => Some(GroupKey::Str(s)),
-            _ => None,
-        }
-    };
-    for (row, on) in mask.iter_mut().enumerate().take(n_obs) {
-        if !*on {
-            continue;
-        }
-        if let Some(k) = by_key_of(row) {
-            if !group_keys.contains(&k) {
-                group_keys.push(k);
-            }
-        } else {
-            *on = false;
-        }
-    }
-    group_keys.sort_by(|a, b| match (a, b) {
-        (GroupKey::Num(x), GroupKey::Num(y)) => x.total_cmp(y),
-        (GroupKey::Str(x), GroupKey::Str(y)) => x.cmp(y),
-        _ => std::cmp::Ordering::Equal,
-    });
-    if group_keys.len() != 2 {
-        return Err(SessionError::runtime(
-            420,
-            format!("more or fewer than 2 groups found in {by_name}"),
-        ));
-    }
-    if listwise {
-        for (row, on) in mask.iter_mut().enumerate().take(n_obs) {
-            if !*on {
-                continue;
-            }
-            if cols
-                .iter()
-                .any(|col| !matches!(col.get(row), Some(StataValue::Numeric(StataNum::Finite(_)))))
-            {
-                *on = false;
-            }
-        }
-    } else if !cols.is_empty() {
-        for (row, on) in mask.iter_mut().enumerate().take(n_obs) {
-            if !*on {
-                continue;
-            }
-            let any_finite = cols
-                .iter()
-                .any(|col| matches!(col.get(row), Some(StataValue::Numeric(StataNum::Finite(_)))));
-            if !any_finite {
-                *on = false;
-            }
-        }
-    }
+    let is_second = two_groups(ds, &by_name, &mut mask)?;
+    unselect_empty_rows(&cols, listwise, &mut mask);
 
     let n_sample = mask.iter().filter(|&&m| m).count() as f64;
     let stripes: Vec<(String, String)> = vars.iter().map(|v| (String::new(), v.clone())).collect();
@@ -1170,17 +1121,9 @@ fn estpost_ttest(session: &mut StataSession, rest: &str) -> Result<(), SessionEr
     for col in &cols {
         let mut g1 = Vec::new();
         let mut g2 = Vec::new();
-        for (row, &on) in mask.iter().enumerate().take(n_obs) {
-            if !on {
-                continue;
-            }
-            let Some(StataValue::Numeric(StataNum::Finite(x))) = col.get(row) else {
-                continue;
-            };
-            if by_key_of(row).as_ref() == Some(&group_keys[0]) {
-                g1.push(x);
-            } else {
-                g2.push(x);
+        for (x, &is_second) in col.values_or_nan(&mask).into_iter().zip(&is_second) {
+            if !x.is_nan() {
+                if is_second { &mut g2 } else { &mut g1 }.push(x);
             }
         }
         let n1 = g1.len() as f64;
@@ -1328,9 +1271,10 @@ fn estpost_prtest(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     let ds = session.dataset();
     let n_obs = ds.n_obs();
 
-    let by_var = ds
-        .variable(&by_name)
-        .ok_or_else(|| SessionError::runtime(111, format!("variable {by_name} not found")))?;
+    if ds.variable(&by_name).is_none() {
+        let message = format!("variable {by_name} not found");
+        return Err(SessionError::runtime(111, message));
+    }
     let mut cols = Vec::with_capacity(vars.len());
     for name in &vars {
         let var = ds
@@ -1344,62 +1288,8 @@ fn estpost_prtest(session: &mut StataSession, rest: &str) -> Result<(), SessionE
         cols.push(var.data());
     }
 
-    let mut group_keys: Vec<GroupKey> = Vec::new();
-    let by_key_of = |row: usize| -> Option<GroupKey> {
-        match by_var.data().get(row) {
-            Some(StataValue::Numeric(StataNum::Finite(x))) => Some(GroupKey::Num(x)),
-            Some(StataValue::Str(s)) if !s.is_empty() => Some(GroupKey::Str(s)),
-            _ => None,
-        }
-    };
-    for (row, on) in mask.iter_mut().enumerate().take(n_obs) {
-        if !*on {
-            continue;
-        }
-        if let Some(k) = by_key_of(row) {
-            if !group_keys.contains(&k) {
-                group_keys.push(k);
-            }
-        } else {
-            *on = false;
-        }
-    }
-    group_keys.sort_by(|a, b| match (a, b) {
-        (GroupKey::Num(x), GroupKey::Num(y)) => x.total_cmp(y),
-        (GroupKey::Str(x), GroupKey::Str(y)) => x.cmp(y),
-        _ => std::cmp::Ordering::Equal,
-    });
-    if group_keys.len() != 2 {
-        return Err(SessionError::runtime(
-            420,
-            format!("more or fewer than 2 groups found in {by_name}"),
-        ));
-    }
-    if listwise {
-        for (row, on) in mask.iter_mut().enumerate().take(n_obs) {
-            if !*on {
-                continue;
-            }
-            if cols
-                .iter()
-                .any(|col| !matches!(col.get(row), Some(StataValue::Numeric(StataNum::Finite(_)))))
-            {
-                *on = false;
-            }
-        }
-    } else if !cols.is_empty() {
-        for (row, on) in mask.iter_mut().enumerate().take(n_obs) {
-            if !*on {
-                continue;
-            }
-            let any_finite = cols
-                .iter()
-                .any(|col| matches!(col.get(row), Some(StataValue::Numeric(StataNum::Finite(_)))));
-            if !any_finite {
-                *on = false;
-            }
-        }
-    }
+    let is_second = two_groups(ds, &by_name, &mut mask)?;
+    unselect_empty_rows(&cols, listwise, &mut mask);
 
     let n_sample = mask.iter().filter(|&&m| m).count() as f64;
     let stripes: Vec<(String, String)> = vars.iter().map(|v| (String::new(), v.clone())).collect();
@@ -1411,24 +1301,17 @@ fn estpost_prtest(session: &mut StataSession, rest: &str) -> Result<(), SessionE
     for (vi, col) in cols.iter().enumerate() {
         let mut g1 = Vec::new();
         let mut g2 = Vec::new();
-        for (row, &on) in mask.iter().enumerate().take(n_obs) {
-            if !on {
+        for (x, &is_second) in col.values_or_nan(&mask).into_iter().zip(&is_second) {
+            if x.is_nan() {
                 continue;
             }
-            let Some(StataValue::Numeric(StataNum::Finite(x))) = col.get(row) else {
-                continue;
-            };
             if x != 0.0 && x != 1.0 {
                 return Err(SessionError::runtime(
                     450,
                     format!("{} is not a 0/1 variable", vars[vi]),
                 ));
             }
-            if by_key_of(row).as_ref() == Some(&group_keys[0]) {
-                g1.push(x);
-            } else {
-                g2.push(x);
-            }
+            if is_second { &mut g2 } else { &mut g1 }.push(x);
         }
         let n1 = g1.len() as f64;
         let n2 = g2.len() as f64;
@@ -1686,37 +1569,42 @@ fn fisher_exact_2x2(a: u64, b: u64, c: u64, d: u64) -> (f64, f64) {
     (p_two.min(1.0), p_one.min(1.0))
 }
 
-fn read_tab_level(col: &ColumnData, row: usize, include_missing: bool) -> Option<TabLevel> {
+fn read_tab_level(col: &ColumnData, row: usize) -> Option<TabLevel> {
     match col.get(row)? {
         StataValue::Numeric(StataNum::Finite(v)) => Some(TabLevel::Num(v)),
-        StataValue::Numeric(StataNum::Missing(m)) => {
-            include_missing.then_some(TabLevel::Missing(m))
-        }
-        StataValue::Str(s) => {
-            if s.is_empty() && !include_missing {
-                None
-            } else {
-                Some(TabLevel::Str(s))
-            }
-        }
-        StataValue::StrBytes(b) => {
-            if b.is_empty() && !include_missing {
-                None
-            } else {
-                Some(TabLevel::Str(
-                    crate::byte_text::bytes_to_text(&b).into_owned(),
-                ))
-            }
-        }
-        StataValue::StrL(l) => {
-            let s = crate::byte_text::bytes_to_text(l.as_bytes()).into_owned();
-            if s.is_empty() && !include_missing {
-                None
-            } else {
-                Some(TabLevel::Str(s))
-            }
-        }
+        StataValue::Numeric(StataNum::Missing(m)) => Some(TabLevel::Missing(m)),
+        StataValue::Str(s) => Some(TabLevel::Str(s)),
+        StataValue::StrBytes(b) => Some(TabLevel::Str(
+            crate::byte_text::bytes_to_text(&b).into_owned(),
+        )),
+        StataValue::StrL(l) => Some(TabLevel::Str(
+            crate::byte_text::bytes_to_text(l.as_bytes()).into_owned(),
+        )),
     }
+}
+
+/// The levels of the variable `name` in `rows`, in Stata's order, each with its rows.
+fn levels_with_rows(ds: &StataDataset, name: &str, rows: &[usize]) -> Vec<(TabLevel, Vec<usize>)> {
+    let column = ds.variable_index(name).expect("a variable of the table");
+    let data = ds.variables()[column].data();
+    let found = ds.group_rows_sorted(&[column], rows);
+    let level = |rows: &[usize]| Some((read_tab_level(data, *rows.first()?)?, rows.to_vec()));
+    let mut levels: Vec<(TabLevel, Vec<usize>)> = found.iter().filter_map(level).collect();
+    levels.sort_by(|a, b| a.0.cmp_stata(&b.0));
+    join_equal_keys(&mut levels);
+    levels
+}
+
+/// The levels of [`levels_with_rows`], and which of them each row of the data has.
+fn levels_of_rows(ds: &StataDataset, name: &str, rows: &[usize]) -> (Vec<TabLevel>, Vec<usize>) {
+    let mut level_of_row = vec![0; ds.n_obs()];
+    let number = |(at, (level, rows)): (usize, (TabLevel, Vec<usize>))| {
+        rows.iter().for_each(|&row| level_of_row[row] = at);
+        level
+    };
+    let levels = levels_with_rows(ds, name, rows);
+    let levels = levels.into_iter().enumerate().map(number).collect();
+    (levels, level_of_row)
 }
 
 /// Execute `estpost tabulate var1 [var2] [if] [in] [weight] [, nototal missing nolabel esample quietly elabels chi2 exact lrchi2 gamma taub v]`.
@@ -1798,33 +1686,12 @@ fn estpost_tabulate(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     let kind = weight.as_ref().map(|w| w.kind);
     let mut mask = eval_row_mask(session, if_expr.as_deref(), in_range.as_ref())?;
     let n_obs = session.dataset().n_obs();
-    let weights = if let Some(w) = &weight {
-        if kind == Some(WeightKind::Probability) {
+    let weights = match &weight {
+        Some(_) if kind == Some(WeightKind::Probability) => {
             return Err(SessionError::runtime(101, "pweights not allowed"));
         }
-        let ast = parse_expr(&w.expr)?;
-        let mut ws = vec![1.0; n_obs];
-        for row in 0..n_obs {
-            if !mask[row] {
-                continue;
-            }
-            match eval_expr(&ast, session, Some(row))?.as_num()? {
-                StataNum::Finite(v) if v < 0.0 => {
-                    return Err(SessionError::runtime(402, "negative weights encountered"));
-                }
-                StataNum::Finite(v) if kind == Some(WeightKind::Frequency) && v.fract() != 0.0 => {
-                    return Err(SessionError::runtime(
-                        401,
-                        "may not use noninteger frequency weights",
-                    ));
-                }
-                StataNum::Finite(v) if v > 0.0 => ws[row] = v,
-                _ => mask[row] = false,
-            }
-        }
-        ws
-    } else {
-        vec![1.0; n_obs]
+        Some(weight) => row_weights(session, kind, &parse_expr(&weight.expr)?, &mut mask)?,
+        None => vec![1.0; n_obs],
     };
 
     if vars.len() == 1 {
@@ -1834,51 +1701,31 @@ fn estpost_tabulate(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             .variable(var_name)
             .ok_or_else(|| SessionError::runtime(111, format!("variable {var_name} not found")))?
             .data();
-        let mut obs: Vec<(usize, TabLevel, f64)> = Vec::new();
-        for row in 0..n_obs {
-            if !mask[row] {
-                continue;
-            }
-            if let Some(lv) = read_tab_level(col, row, include_missing) {
-                obs.push((row, lv, weights[row]));
-            } else {
-                mask[row] = false;
-            }
+        if !include_missing {
+            col.unselect_missing(&mut mask);
         }
-        if obs.is_empty() {
+        let rows: Vec<usize> = (0..n_obs).filter(|&row| mask[row]).collect();
+        if rows.is_empty() {
             return Err(SessionError::runtime(2000, "no observations"));
         }
-        let n_unweighted = obs.len() as f64;
-        let raw_wsum: f64 = obs.iter().map(|(_, _, w)| *w).sum();
+        let n_unweighted = rows.len() as f64;
+        let raw_wsum: f64 = rows.iter().map(|&row| weights[row]).sum();
         let w_scale = if kind == Some(WeightKind::Analytic) {
             n_unweighted / raw_wsum
         } else {
             1.0
         };
-        let total_n: f64 = obs.iter().map(|(_, _, w)| *w * w_scale).sum();
+        let sum_of = |rows: &[usize]| -> f64 { rows.iter().map(|&r| weights[r] * w_scale).sum() };
+        let total_n = sum_of(&rows);
 
-        let mut levels: Vec<TabLevel> = Vec::new();
-        let mut counts: Vec<f64> = Vec::new();
-        for &(_, ref lv, w) in &obs {
-            if let Some(pos) = levels.iter().position(|x| x == lv) {
-                counts[pos] += w * w_scale;
-            } else {
-                levels.push(lv.clone());
-                counts.push(w * w_scale);
-            }
-        }
-        let mut order: Vec<usize> = (0..levels.len()).collect();
+        let levels = levels_with_rows(session.dataset(), var_name, &rows);
+        let mut levels: Vec<(TabLevel, f64)> = (levels.into_iter())
+            .map(|(level, rows)| (level, sum_of(&rows)))
+            .collect();
         if sort_freq {
-            order.sort_by(|&a, &b| {
-                counts[b]
-                    .total_cmp(&counts[a])
-                    .then_with(|| levels[a].cmp_stata(&levels[b]))
-            });
-        } else {
-            order.sort_by(|&a, &b| levels[a].cmp_stata(&levels[b]));
+            levels.sort_by(|a, b| b.1.total_cmp(&a.1));
         }
-        let sorted_levels: Vec<TabLevel> = order.iter().map(|&i| levels[i].clone()).collect();
-        let sorted_counts: Vec<f64> = order.iter().map(|&i| counts[i]).collect();
+        let (sorted_levels, sorted_counts): (Vec<TabLevel>, Vec<f64>) = levels.into_iter().unzip();
         let r_count = sorted_levels.len();
 
         let (mut names, labels_macro, _) =
@@ -1942,58 +1789,34 @@ fn estpost_tabulate(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             .variable(col_var)
             .ok_or_else(|| SessionError::runtime(111, format!("variable {col_var} not found")))?
             .data();
-        let mut obs: Vec<(usize, TabLevel, TabLevel, f64)> = Vec::new();
-        for row in 0..n_obs {
-            if !mask[row] {
-                continue;
-            }
-            if let (Some(rl), Some(cl)) = (
-                read_tab_level(rcol, row, include_missing),
-                read_tab_level(ccol, row, include_missing),
-            ) {
-                obs.push((row, rl, cl, weights[row]));
-            } else {
-                mask[row] = false;
-            }
+        if !include_missing {
+            rcol.unselect_missing(&mut mask);
+            ccol.unselect_missing(&mut mask);
         }
-        if obs.is_empty() {
+        let rows: Vec<usize> = (0..n_obs).filter(|&row| mask[row]).collect();
+        if rows.is_empty() {
             return Err(SessionError::runtime(2000, "no observations"));
         }
-        let n_unweighted = obs.len() as f64;
-        let raw_wsum: f64 = obs.iter().map(|(_, _, _, w)| *w).sum();
+        let n_unweighted = rows.len() as f64;
+        let raw_wsum: f64 = rows.iter().map(|&row| weights[row]).sum();
         let w_scale = if kind == Some(WeightKind::Analytic) {
             n_unweighted / raw_wsum
         } else {
             1.0
         };
-        let total_n: f64 = obs.iter().map(|(_, _, _, w)| *w * w_scale).sum();
+        let total_n: f64 = rows.iter().map(|&row| weights[row] * w_scale).sum();
 
-        let mut row_levels: Vec<TabLevel> = Vec::new();
-        let mut col_levels: Vec<TabLevel> = Vec::new();
-        for (_, rl, cl, _) in &obs {
-            if !row_levels.iter().any(|x| x == rl) {
-                row_levels.push(rl.clone());
-            }
-            if !col_levels.iter().any(|x| x == cl) {
-                col_levels.push(cl.clone());
-            }
-        }
-        row_levels.sort_by(TabLevel::cmp_stata);
-        col_levels.sort_by(TabLevel::cmp_stata);
+        let (row_levels, row_level) = levels_of_rows(session.dataset(), row_var, &rows);
+        let (col_levels, col_level) = levels_of_rows(session.dataset(), col_var, &rows);
         let r_count = row_levels.len();
         let c_count = col_levels.len();
 
         let mut grid = vec![vec![0.0; c_count]; r_count];
         let mut row_totals = vec![0.0; r_count];
         let mut col_totals = vec![0.0; c_count];
-        for &(_, ref rl, ref cl, w) in &obs {
-            let ri = row_levels
-                .binary_search_by(|x| x.cmp_stata(rl))
-                .expect("sorted row level");
-            let ci = col_levels
-                .binary_search_by(|x| x.cmp_stata(cl))
-                .expect("sorted col level");
-            let ww = w * w_scale;
+        for &row in &rows {
+            let (ri, ci) = (row_level[row], col_level[row]);
+            let ww = weights[row] * w_scale;
             grid[ri][ci] += ww;
             row_totals[ri] += ww;
             col_totals[ci] += ww;
@@ -2235,7 +2058,7 @@ fn estpost_tabulate(session: &mut StataSession, rest: &str) -> Result<(), Sessio
 
 #[cfg(test)]
 mod tests {
-    use crate::session::StataSession;
+    use super::*;
 
     /// Black-box Stata 19: `estpost` leaves `r()` empty and posts an all-zero `e(sample)`.
     #[test]
@@ -2250,5 +2073,96 @@ mod tests {
         let sample = session.e_sample().expect("e(sample) is posted");
         assert_eq!(sample.len(), 12);
         assert!(sample.iter().all(|s| !s));
+    }
+
+    /// One statistic on its own, by its formula.
+    fn alone(name: &str, vals: &[(f64, f64)], kind: Option<WeightKind>) -> Option<f64> {
+        let w_sum: f64 = vals.iter().map(|(_, w)| w).sum();
+        let sum: f64 = vals.iter().map(|(x, w)| x * w).sum();
+        let n = vals.len() as f64;
+        let frequency = kind == Some(WeightKind::Frequency);
+        let (count, scale) = if frequency {
+            (w_sum, 1.0)
+        } else {
+            (n, n / w_sum)
+        };
+        let mean = sum / w_sum;
+        let moment = |k: i32| {
+            let term = |(x, w): &(f64, f64)| w * scale * (x - mean).powi(k);
+            vals.iter().map(term).sum::<f64>()
+        };
+        let variance = || (count > 1.0).then(|| moment(2) / (count - 1.0));
+        let cut = |p: f64| {
+            let mut sorted = vals.to_vec();
+            sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+            pctile_cuts(&sorted, &[p], kind.is_some())[0]
+        };
+        let m2 = moment(2) / count;
+        match name {
+            "count" => Some(count),
+            "sum" => Some(sum),
+            "sum_w" => Some(w_sum),
+            _ if vals.is_empty() => None,
+            "mean" => Some(mean),
+            "max" => vals.iter().map(|v| v.0).max_by(f64::total_cmp),
+            "min" => vals.iter().map(|v| v.0).min_by(f64::total_cmp),
+            "variance" => variance(),
+            "sd" => variance().map(f64::sqrt),
+            "cv" => variance().map(|v| v.sqrt() / mean),
+            "semean" => variance().map(|v| (v / count).sqrt()),
+            "skewness" => Some(moment(3) / count / m2.powf(1.5)),
+            "kurtosis" => Some(moment(4) / count / (m2 * m2)),
+            "iqr" => Some(cut(75.0) - cut(25.0)),
+            _ => Some(cut(name[1..].parse().unwrap())),
+        }
+    }
+
+    #[test]
+    fn statistics_together_are_those_of_each_alone() {
+        const NAMES: [&str; 22] = [
+            "count", "sum", "sum_w", "mean", "max", "min", "variance", "sd", "cv", "semean",
+            "skewness", "kurtosis", "iqr", "p1", "p5", "p10", "p25", "p50", "p75", "p90", "p95",
+            "p99",
+        ];
+        let mut state = 11_u64;
+        let mut draw = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 40) as f64 / 1e5
+        };
+        for n in [0, 1, 2, 3, 7, 64, 65, 100, 1000] {
+            for kind in [
+                None,
+                Some(WeightKind::Frequency),
+                Some(WeightKind::Analytic),
+            ] {
+                for ties in [false, true] {
+                    let pair = |_| {
+                        let x = if ties {
+                            (draw() % 5.0).floor() - 2.0
+                        } else {
+                            draw() - 80.0
+                        };
+                        let x = if x == 0.0 && draw() > 80.0 { -0.0 } else { x };
+                        let w = (draw() % 4.0).floor() + 1.0;
+                        match kind {
+                            None => (x, 1.0),
+                            Some(WeightKind::Frequency) => (x, w),
+                            Some(_) => (x, w / 3.0),
+                        }
+                    };
+                    let vals: Vec<(f64, f64)> = (0..n).map(pair).collect();
+                    let bits = |x: Option<f64>| x.map(|x| if x.is_nan() { 1 } else { x.to_bits() });
+                    let together = tabstat_stats(&NAMES, &vals, kind);
+                    for (name, value) in NAMES.iter().zip(together) {
+                        let wanted = alone(name, &vals, kind);
+                        assert_eq!(bits(value), bits(wanted), "{name} of {n} {kind:?}");
+                        let single = tabstat_stats(&[name], &vals, kind)[0];
+                        assert_eq!(bits(single), bits(wanted), "{name} of {n} {kind:?}");
+                    }
+                }
+            }
+        }
     }
 }

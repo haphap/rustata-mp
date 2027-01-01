@@ -55,6 +55,15 @@ impl ColumnCell {
         (Arc::strong_count(data) == 1).then(|| Arc::make_mut(data))
     }
 
+    /// The data, if they are held and nothing else refers to them, not even a `Weak`: to change how
+    /// much memory they take, but not a cell. Never copies.
+    pub(super) fn only_reference_mut(&mut self) -> Option<&mut ColumnData> {
+        match self {
+            Self::Held(data) => Arc::get_mut(data),
+            Self::Selected(_) => None,
+        }
+    }
+
     pub(super) fn into_arc(self) -> Arc<ColumnData> {
         match self {
             Self::Held(data) => data,
@@ -190,6 +199,20 @@ mod tests {
         let data = cell.into_arc();
         assert_eq!(Arc::strong_count(&data), 1);
         assert_eq!(*data, **ints(&[11]));
+    }
+
+    #[test]
+    fn the_only_reference_neither_copies_rows_nor_loses_a_weak_one() {
+        let base = ints(&[10, 11]);
+        let mut rows = ColumnCell::rows_of(&base, &Arc::from([1]));
+        assert!(rows.only_reference_mut().is_none());
+        assert!(!rows.is_copied());
+
+        let mut cell = ints(&[1, 2]);
+        assert!(cell.only_reference_mut().is_some());
+        let weak = Arc::downgrade(&cell);
+        assert!(cell.only_reference_mut().is_none());
+        assert!(weak.upgrade().is_some());
     }
 
     #[test]

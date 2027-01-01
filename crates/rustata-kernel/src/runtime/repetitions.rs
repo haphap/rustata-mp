@@ -1,5 +1,5 @@
 //! Repetitions of a command, often a program of the user, on several threads: `simulate`,
-//! `permute`.
+//! `permute`, `bootstrap`, `jackknife`, `mi estimate`, `mi impute`.
 //!
 //! The results are those of one repetition after the other, to the last bit, or the threads are
 //! not used. That a program keeps to itself cannot be told from its text, so it is watched
@@ -26,8 +26,10 @@
 
 mod plain;
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::dataset::StataDataset;
 use crate::runtime::rng::Draws;
 use crate::runtime::split_command_word;
 use crate::session::watch::Trace;
@@ -91,26 +93,71 @@ pub(crate) struct Prepare<'a> {
     pub reads: &'a [String],
 }
 
-/// Calls `prepare` and `run` `count` times and returns the results of `run` in this order. `first`
-/// is a run of the same command before. An error ends the work; that of `run` stands for an
-/// interruption.
+/// Data of which runs on several threads take rows or copies. Both are quick, as they share the
+/// columns.
+pub(crate) struct SharedData(Mutex<StataDataset>);
+
+impl SharedData {
+    pub(crate) const fn new(data: StataDataset) -> Self {
+        Self(Mutex::new(data))
+    }
+
+    fn data(&self) -> MutexGuard<'_, StataDataset> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn copy(&self) -> StataDataset {
+        self.data().clone()
+    }
+
+    /// The columns are copied when the run reads them.
+    pub(crate) fn rows(&self, rows: Vec<usize>) -> Result<StataDataset, SessionError> {
+        self.data().select_rows_when_read(rows)
+    }
+}
+
+/// Calls `prepare` and `run` until `found` has `count` results of `run`, in this order. `run` is told
+/// how many there were before. `first` is a run of the same command before. An error ends the work;
+/// `run` gives one only if nothing is to run after it.
 pub(crate) fn repeat<T: Send + PartialEq>(
     session: &mut StataSession,
     first: Option<FirstRun>,
     count: usize,
     prepare: Option<Prepare<'_>>,
-    run: impl Fn(&mut StataSession) -> Result<T, SessionError> + Sync,
-) -> Result<Vec<T>, SessionError> {
-    let mut found = Vec::with_capacity(count);
+    run: impl Fn(&mut StataSession, usize) -> Result<T, SessionError> + Sync,
+    found: &mut Vec<T>,
+) -> Result<(), SessionError> {
     #[cfg(not(target_arch = "wasm32"))]
-    threads::run_side_by_side(session, first, count, prepare, &run, &mut found)?;
+    threads::run_side_by_side(session, first, count, prepare, &run, found)?;
     while found.len() < count {
         if let Some(prepare) = prepare {
             (prepare.change)(session)?;
         }
-        found.push(run(session)?);
+        found.push(run(session, found.len())?);
     }
-    Ok(found)
+    Ok(())
+}
+
+/// [`repeat`] without a run before. One by one if `run` shows something.
+pub(crate) fn repeat_all<T: Send + PartialEq>(
+    session: &mut StataSession,
+    count: usize,
+    shows: bool,
+    run: impl Fn(&mut StataSession, usize) -> Result<T, SessionError> + Sync,
+    found: &mut Vec<T>,
+) -> Result<(), SessionError> {
+    let mut first = None;
+    while !shows && first.is_none() && found.len() < count {
+        // Only some of the first runs move the numbers behind `sort` in their search of `ml`.
+        let searches = session.searches_left();
+        let (result, watched) = watched_run(session, |session| run(session, found.len()));
+        found.push(result?);
+        if searches == session.searches_left() {
+            first = watched;
+            break;
+        }
+    }
+    repeat(session, first, count, None, run, found)
 }
 
 /// Runs one command of a repetition that is watched.
@@ -142,6 +189,18 @@ pub(crate) fn watched_command<T>(
     result
 }
 
+/// Whether this is an estimator that finds its sample anew and does not read the one of a fit before.
+pub(crate) fn finds_its_own_sample(session: &StataSession, command: &str) -> bool {
+    let (word, rest) = split_command_word(command);
+    plain::is_estimator(word)
+        && !plain::runs_program(session, word)
+        && !rest.trim_start().is_empty()
+        && !rest.trim_start().starts_with(',')
+        && !rest
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| word == "e")
+}
+
 /// Whether a statement may run without [`watched_command`], as those of loops do whose meaning is
 /// kept.
 pub(crate) fn may_run_directly(session: &StataSession, command: &str) -> bool {
@@ -166,6 +225,7 @@ const fn allows_all_commands() -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 mod threads {
     use std::collections::VecDeque;
+    use std::ops::Range;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
@@ -444,7 +504,7 @@ mod threads {
     ) -> Result<(), SessionError>
     where
         T: Send + PartialEq,
-        F: Fn(&mut StataSession) -> Result<T, SessionError> + Sync,
+        F: Fn(&mut StataSession, usize) -> Result<T, SessionError> + Sync,
     {
         let Some(first) = first else {
             return Ok(());
@@ -455,13 +515,13 @@ mod threads {
             prepare,
             run,
         };
-        if job.workers(session, count) < 2 {
+        if job.workers(session, count - found.len()) < 2 {
             return Ok(());
         }
         // The first run can do what no other does again, such as load a program or sort the data.
         if job.first.trace.would_disturb_the_next() {
             job.prepare(session)?;
-            let (result, second) = watched_run(session, |session| run(session));
+            let (result, second) = watched_run(session, |session| run(session, found.len()));
             found.push(result?);
             match second {
                 Some(second) if !second.trace.would_disturb_the_next() => job.first = second,
@@ -477,12 +537,12 @@ mod threads {
             if job.alone < SHORT && found.len() < count {
                 job.prepare(session)?;
                 let started = Instant::now();
-                found.push(run(session)?);
+                found.push(run(session, found.len())?);
                 job.alone = job.alone.min(started.elapsed());
             }
         }
         let known = job.memory(session, &job.first.trace);
-        let most = job.workers(session, count);
+        let most = job.workers(session, count - found.len());
         let mut room = Room::new(limit(session), known, most, own_memory());
         #[cfg(test)]
         if super::tests::SLOW_START.get() {
@@ -496,7 +556,8 @@ mod threads {
             let Some(pool) = pool else {
                 return Ok(());
             };
-            let (mut good, is_slow) = job.run_on(&pool, (workers, &mut room), session, left)?;
+            let runs = found.len()..count;
+            let (mut good, is_slow) = job.run_on(&pool, (workers, &mut room), session, runs)?;
             let enough = good.len() >= 2 * workers;
             found.append(&mut good);
             if is_slow || !enough || found.len() == count {
@@ -504,7 +565,7 @@ mod threads {
             }
             // One that needs its order now and then does not matter.
             job.prepare(session)?;
-            found.push(run(session)?);
+            found.push(run(session, found.len())?);
         }
     }
 
@@ -562,19 +623,20 @@ mod threads {
             Ok((start, end))
         }
 
-        /// The results of the first repetitions, all of them if none needs its order. Also whether
-        /// the threads have ended because they were not worth it.
+        /// The results of the first of these `runs`, all of them if none needs its order. Also
+        /// whether the threads have ended because they were not worth it.
         fn run_on<T>(
             &self,
             pool: &rayon::ThreadPool,
             (workers, room): (usize, &mut Room),
             session: &mut StataSession,
-            count: usize,
+            runs: Range<usize>,
         ) -> Result<(Vec<T>, bool), SessionError>
         where
             T: Send + PartialEq,
-            F: Fn(&mut StataSession) -> Result<T, SessionError> + Sync,
+            F: Fn(&mut StataSession, usize) -> Result<T, SessionError> + Sync,
         {
+            let (done, count) = (runs.start, runs.len());
             let base = session.copy_for_runs();
             let begin = self.state(session);
             let copies = (0..workers).map(|_| Mutex::new(Some(base.clone())));
@@ -582,6 +644,7 @@ mod threads {
             let others = Arc::new(Others::default());
             let ended = Mutex::new(Vec::with_capacity(count));
             let varabbrev = session.varabbrev();
+            let term_rules = crate::estimation::factor::TermRules::of_this_thread();
             #[cfg(test)]
             let all_commands = super::allows_all_commands();
             let queue = Mutex::new(Queue {
@@ -622,6 +685,7 @@ mod threads {
                     return;
                 };
                 crate::commands::set_thread_varabbrev(varabbrev);
+                let _own = term_rules.take_over();
                 let _absent = crate::runtime::ado_loader::absent::Run::begin();
                 #[cfg(test)]
                 super::tests::ALL_COMMANDS.set(all_commands);
@@ -630,7 +694,8 @@ mod threads {
                     start.clone().put_back(&mut base);
                     start.put_back(&mut copy);
                     let run = Some((Arc::clone(&others), i));
-                    let (result, mut trace) = copy.watched(&base, run, |copy| (self.run)(copy));
+                    let (result, mut trace) =
+                        copy.watched(&base, run, |copy| (self.run)(copy, done + i));
                     if let Some(prepare) = self.prepare {
                         trace.note_columns_read(prepare.reads);
                     }
@@ -670,7 +735,10 @@ mod threads {
             let queue = into_inner(queue);
             let is_slow = queue.pace.is_slow;
             let session = queue.session;
-            session.check_cancelled()?;
+            if let Err(err) = session.check_cancelled() {
+                begin.put_back(session);
+                return Err(err);
+            }
 
             let (good, changes) = those_that_count(into_inner(ended));
             // The session runs the last ones itself, and so leaves what they leave.
@@ -680,24 +748,38 @@ mod threads {
             };
             let from = changes.first_needed(last);
             let mut before = queue.before.into_iter();
-            if let Some((_, before)) = before.find(|(i, _)| *i == from) {
-                before.put_back(session);
-            } else {
-                begin.clone().put_back(session);
-                for _ in 0..from {
-                    self.pass_one(session)?;
+            let before = before.find(|(i, _)| *i == from);
+            let run_last = |session: &mut StataSession| {
+                if let Some((_, before)) = before {
+                    before.put_back(session);
+                } else {
+                    begin.clone().put_back(session);
+                    for _ in 0..from {
+                        self.pass_one(session)?;
+                    }
                 }
-            }
-            for expected in &good[from..] {
-                self.prepare(session)?;
-                if (self.run)(session)? != *expected {
-                    // Something was missed: all of them once more, in their order.
-                    #[cfg(test)]
-                    super::tests::MISSED.set(true);
-                    session.put_back(base);
-                    begin.put_back(session);
-                    return Ok((Vec::new(), is_slow));
+                for (i, expected) in good.iter().enumerate().skip(from) {
+                    self.prepare(session)?;
+                    if (self.run)(session, done + i)? != *expected {
+                        return Ok(false);
+                    }
                 }
+                Ok(true)
+            };
+            let result: Result<bool, SessionError> = run_last(session);
+            if !matches!(result, Ok(true)) {
+                // None of them has run, as far as the session can tell.
+                session.put_back(base);
+                begin.put_back(session);
+                if let Err(err) = result
+                    && err.is_interrupted()
+                {
+                    return Err(err);
+                }
+                // Something was missed: all of them once more, in their order.
+                #[cfg(test)]
+                super::tests::MISSED.set(true);
+                return Ok((Vec::new(), is_slow));
             }
             #[cfg(test)]
             super::tests::COUNTED.set(super::tests::COUNTED.get() + good.len());
@@ -734,8 +816,9 @@ mod tests {
 
     use super::threads::Room;
     use super::{plain, watched_run};
+    use crate::estimation::fixreg_bridge::make_ctx;
     use crate::runtime::{ExecCtx, execute_source, execute_statement};
-    use crate::session::{SessionError, StataSession};
+    use crate::session::{CancelToken, SessionError, StataSession};
 
     thread_local! {
         /// The repetitions that other threads have run and that count.
@@ -814,6 +897,7 @@ mod tests {
     const SIMULATED: &str = "simulate b = r(b), reps(30): mc";
     const CAPTURED: &str = "simulate b = r(b), reps(90): capture mc";
     const PERMUTED: &str = "permute x b = r(b), reps(30): mc";
+    const DRAWN: &str = "bootstrap b = r(b), reps(30): mc";
 
     const MADE: &str =
         "drop _all\nset obs 40\ngenerate x = rnormal()\ngenerate y = x + rnormal()\n";
@@ -858,6 +942,13 @@ mod tests {
             (SIMULATED, format!("replace y = x + rnormal()\n{FITTED}")),
             (
                 SIMULATED,
+                format!(
+                    "{MADE}replace y = y + rchi2(3) + rgamma(.5, 2)\ngenerate k = rpoisson(40)\n\
+                    generate two = rbinomial(1, .5)\n{FITTED}"
+                ),
+            ),
+            (
+                SIMULATED,
                 "args a\ncapture drop new\ngenerate double new = 2 * x + z * rnormal()\n\
                     capture drop o\ngenerate o = new > 0\nlogit o z\nregress new x\n\
                     return scalar b = _b[x]"
@@ -883,6 +974,116 @@ mod tests {
             assert!(expected.starts_with("Ok"), "{expected}");
             assert_eq!(all_that_is_left("", &body, command, 4), expected, "{body}");
             assert!(COUNTED.get() >= 28, "{} of 30: {body}", COUNTED.get());
+        }
+    }
+
+    #[test]
+    fn samples_and_their_parts_run_on_all_threads() {
+        let body = "syntax [if] [in]\nmarksample touse\ntempvar e\n\
+            generate `e' = y - x if `touse'\nsummarize `e'\nscalar m = r(mean)\n\
+            return scalar N = r(N)\nregress y x if `touse'\nreturn scalar b = _b[x]";
+        // Each of its runs leaves another sample, which the next one could read.
+        let own = "jackknife b = r(b): mc";
+        let expected = all_that_is_left("", body, own, 1);
+        assert_eq!(all_that_is_left("", body, own, 4), expected);
+        for (command, least) in [
+            ("bootstrap, reps(40): regress y x", 38),
+            (
+                "bootstrap r = (_b[x] / _b[z]) _se, reps(40): regress y x z",
+                38,
+            ),
+            ("bootstrap m = r(mean), reps(40) strata(g): summarize y", 38),
+            (
+                "bootstrap m = r(p50), reps(40) size(30) double: summarize y, detail",
+                38,
+            ),
+            // Here the first fits need their order.
+            ("bootstrap, reps(40) cluster(id): logit d x", 36),
+            (
+                "bootstrap, reps(40) cluster(id) idcluster(new): regress y x i.g",
+                38,
+            ),
+            ("bootstrap, reps(40): qreg y x", 38),
+            ("bootstrap b = r(b), reps(40): mc", 38),
+            ("bootstrap b = r(b), reps(40) strata(g) nodrop: mc", 38),
+            ("bootstrap, reps(4) bca: regress y x", 58),
+            ("regress y x, vce(bootstrap, reps(40))", 38),
+            ("xtset id t\nxtreg y x, fe vce(bootstrap, reps(40))", 38),
+            ("jackknife: regress y x if g < 3", 38),
+            ("jackknife m = r(mean) s = r(sd), double: summarize y", 58),
+            ("jackknife, cluster(id): regress y x z", 8),
+            ("jackknife: logit d x i.g, vce(robust)", 58),
+            // The condition is read once, before the runs.
+            (
+                "regress y x in 5/50\njackknife: regress y x if e(sample)",
+                44,
+            ),
+            // The threads treat the terms as the session does.
+            (
+                "fvset base 3 g\nstepwise, pr(.99): regress y (2.g) x z, vce(bootstrap, reps(40))",
+                38,
+            ),
+            (
+                "version 14\nregress y 2.g i.g#c.x, vce(bootstrap, reps(40))",
+                38,
+            ),
+        ] {
+            let command = &format!("set seed 8\n{command}\nmatrix list e(V), format(%21x)");
+            let expected = all_that_is_left("", body, command, 1);
+            assert_eq!(COUNTED.get(), 0);
+            assert!(expected.starts_with("Ok"), "{command}: {expected}");
+            assert_eq!(all_that_is_left("", body, command, 4), expected);
+            assert!(COUNTED.get() >= least, "{} {command}", COUNTED.get());
+        }
+        // They show something, or put the weights back.
+        for command in [
+            "bootstrap, reps(9) noisily: regress y x",
+            "jackknife, noisily cluster(id): regress y x",
+            "jackknife: regress y x [fw = g]",
+            "bootstrap, reps(9): regress y x, beta",
+        ] {
+            let expected = all_that_is_left("", body, command, 1);
+            assert_eq!(all_that_is_left("", body, command, 4), expected);
+            assert_eq!(COUNTED.get(), 0, "{command}");
+        }
+    }
+
+    #[test]
+    fn fits_to_imputed_data_run_on_all_threads() {
+        let impute = "generate gone = mod(_n, 7) == 0\nreplace x = . if gone\nreplace z = . if mod(_n, 17) == 0\n\
+            mi set mlong\nmi register imputed x z\nmi impute regress x y if z < ., \
+            add(24) rseed(3) force";
+        let show = "matrix list e(V_mi), format(%21x)\nmatrix list e(B_mi), format(%21x)";
+        for (change, command, least) in [
+            ("", "regress y x z", 44),
+            (
+                "mi convert wide, clear",
+                "logit d x i.g, vce(cluster id)",
+                42,
+            ),
+            ("mi convert flong, clear", "mixed y x || id:", 42),
+            ("mi xtset id t", "xtreg y x, fe", 44),
+            ("", "quietly mean x, over(g)", 44),
+            // Chains of draws, some of which take more uniforms than others.
+            (
+                "mi impute chained (regress) x (pmm, knn(3)) z = y, replace rseed(7)",
+                "regress y x z",
+                64,
+            ),
+            // One of the fits has other rows, or another term is left out.
+            ("replace x = .a if _mi_m == 9 & _n > 90", "regress y x", 0),
+            (
+                "mi convert flong, clear\nreplace x = 1 if _mi_m == 9",
+                "regress y x if gone",
+                0,
+            ),
+        ] {
+            let command = &format!("{impute}\n{change}\nmi estimate: {command}\n{show}");
+            let expected = all_that_is_left("", FITTED, command, 1);
+            assert_eq!(COUNTED.get(), 0);
+            assert_eq!(least > 0, expected.starts_with("Ok"), "{expected}");
+            assert_eq!(all_that_is_left("", FITTED, command, 4), expected);
+            assert!(COUNTED.get() >= least, "{} {command}", COUNTED.get());
         }
     }
 
@@ -925,7 +1126,7 @@ mod tests {
             } else {
                 format!("{body}\n{FITTED}")
             };
-            for command in [SIMULATED, CAPTURED, PERMUTED] {
+            for command in [SIMULATED, CAPTURED, PERMUTED, DRAWN] {
                 ALL_COMMANDS.set(false);
                 let expected = all_that_is_left(before, &body, command, 1);
                 for all_commands in [false, true] {
@@ -1160,6 +1361,100 @@ mod tests {
     }
 
     #[test]
+    fn a_break_in_jackknife_keeps_the_fit_of_all_rows() {
+        let fit = "reghdfe y x if id > 2, absorb(id)";
+        let left = "count if e(sample)\ndisplay e(N) \" \" e(cmd) \" \" _b[x]";
+        for threads in [1, 4] {
+            let folder = tempfile::tempdir().unwrap();
+            let mut session = session(&folder, threads);
+            let mut after = |command: &str, token: &CancelToken| {
+                session.set_cancel_token(token.clone());
+                session.take_output();
+                let result = run(&mut session, &format!("quietly {command}"));
+                token.reset();
+                session.take_output();
+                run(&mut session, left).unwrap();
+                (result, session.take_output())
+            };
+            let token = CancelToken::new();
+            let (result, expected) = after(fit, &token);
+            result.unwrap();
+            assert!(expected.contains("48"), "{expected}");
+            // Far behind the fit of all rows, and far before the last of the 48 others.
+            let token = CancelToken::cancelling_after_solver_polls(20 * token.solver_polls());
+            let (result, found) = after(&format!("jackknife _b, nodots: {fit}"), &token);
+            assert!(result.is_err_and(|error| error.is_interrupted()));
+            assert_eq!(found, expected, "{threads}");
+        }
+    }
+
+    #[test]
+    fn a_break_leaves_what_runs_in_their_order_can_leave() {
+        let look = "return list\ncapture noisily count if e(sample)\ndisplay e(N) \" \" e(cmd)\n\
+            capture noisily display %21x _b[x]";
+        let next = "display c(rngstate) \" \" c(sortseed)";
+        let program = "program mc, eclass\nsort z\nreghdfe y x, absorb(id)\nend\n";
+        for command in ["reghdfe y x, absorb(id)", "mc"] {
+            // What a break at one of the solver's polls leaves, the random numbers that come next,
+            // and how many polls there are.
+            let broken = |threads: usize, repetitions: usize, poll: u64| {
+                let folder = tempfile::tempdir().unwrap();
+                let mut session = session(&folder, threads);
+                run(&mut session, program).unwrap();
+                COUNTED.set(0);
+                let token = CancelToken::cancelling_after_solver_polls(poll);
+                session.set_cancel_token(token.clone());
+                let bootstrap = format!("bootstrap _b, reps({repetitions}) seed(3) nodots");
+                let result = run(&mut session, &format!("quietly {bootstrap}: {command}"));
+                assert_eq!(result.is_err(), poll > 0, "{command}: {poll}");
+                assert!(result.is_ok() || token.is_cancelled());
+                let polls = token.solver_polls();
+                token.reset();
+                session.take_output();
+                run(&mut session, look).unwrap();
+                let left = session.take_output();
+                run(&mut session, next).unwrap();
+                (left, session.take_output(), polls)
+            };
+            let (complete, end, polls) = broken(1, 12, 0);
+            let (mut possible, mut numbers) = (Vec::new(), Vec::new());
+            for poll in 1..=polls {
+                let (left, next, _) = broken(1, 12, poll);
+                possible.push(left);
+                numbers.push(next);
+            }
+            // Several threads go back to the beginning of a repetition. The second one begins after
+            // these steps, the others where a `bootstrap` with fewer ends.
+            let folder = tempfile::tempdir().unwrap();
+            let mut session = session(&folder, 1);
+            run(&mut session, program).unwrap();
+            let one = format!("set seed 3\n{command}\nbsample\n{command}");
+            run(&mut session, &one).unwrap();
+            session.take_output();
+            run(&mut session, next).unwrap();
+            numbers.push(session.take_output());
+            numbers.extend((2..12).map(|repetitions| broken(1, repetitions, 0).1));
+            let (found, found_end, all_polls) = broken(4, 12, 0);
+            assert_eq!((found, found_end), (complete, end));
+            assert!(COUNTED.get() > 0 && all_polls > polls, "{command}");
+            // The last of them belong to the run that the session does once more.
+            for poll in (1..=all_polls).rev().step_by(3).chain([all_polls - 1]) {
+                let (left, next, _) = broken(4, 12, poll);
+                assert!(possible.contains(&left), "{command}, {poll}:\n{left}");
+                assert!(numbers.contains(&next), "{command}, {poll}: {next}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_solver_on_a_thread_of_the_pool_starts_no_others() {
+        let token = CancelToken::new();
+        let threads = || make_ctx(&token, 8).threads;
+        assert_eq!(threads(), 8);
+        assert_eq!(crate::parallel::try_run_in_pool(2, threads), Some(1));
+    }
+
+    #[test]
     fn large_copies_run_on_fewer_threads() {
         let folder = tempfile::tempdir().unwrap();
         let mut session = session(&folder, 2);
@@ -1211,6 +1506,7 @@ mod tests {
         if 1 scalar q = 1\nelse scalar q = 2@foreach v in y x {\nsummarize `v'\n}@\
         forvalues i = 1/2 {\nif `i' == 1 continue\n}@while _N > 99 {\n}@exit@error 9@\
         version 17@args a b@syntax [anything] [, Level(real 5)]@tempvar v\ngenerate `v' = 1@\
+        syntax [anything] [if]\nmarksample k\nmarkout `k' y@count if y == 1@\
         tempname s\nscalar `s' = 1@local k = 3@global K = 3@scalar q = y[1]@matrix M = (1, 2)@\
         return scalar q = 1@matrix b = J(1, 1, 2)\nmatrix V = b\nereturn post b V@\
         ereturn clear@clear@drop x@keep y@set obs 99@generate k = 1@replace y = 1@sort y@\
@@ -1218,6 +1514,10 @@ mod tests {
         bsample@summarize y, detail@by id: summarize y@regress y x@regress y x, vce(cluster g)@\
         areg y x, absorb(g)@reghdfe y x, absorb(g)@xtset id t\nxtreg y x, fe@\
         xtset id t\nxtreg y x, re@ivregress 2sls y (x = z)@logit d x@probit d x@poisson c x@\
+        logistic d x@cloglog d x@ologit g x@oprobit g x@nbreg c x@mlogit g x@\
+        glm d x, family(binomial) link(logit)@qreg y x@mean y, over(g)@\
+        tobit y x, ll(0)@clogit d x, group(g)@stcox x@ppmlhdfe c x, absorb(g)@mixed y x || id:@\
+        correlate y x@\
         ttest y == 0@ttest y, by(d)@regress y x\ntest x@regress y x\nlincom x@\
         capture drop k\nregress y x\npredict k, residuals@capture drop k\nlogit d x\npredict k@tempname M\nmatrix `M' = I(3)";
 
@@ -1234,6 +1534,9 @@ mod tests {
         };
         for example in EXAMPLES.split('@') {
             let mut session = fresh.clone();
+            if example.starts_with("stcox") {
+                run(&mut session, "stset w, failure(d)").unwrap();
+            }
             let program = format!("program mc, rclass\n{example}\nend\nquietly mc 1");
             run(&mut session, &program).ok();
             let (_, first) = watched_run(&mut session, |session| {

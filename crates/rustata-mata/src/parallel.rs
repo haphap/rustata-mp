@@ -165,6 +165,18 @@ const PILOT_STOP_FIRST_NS: u128 = 200_000;
 const PILOT_STOP_WARM_NS: u128 = 50_000;
 #[cfg(not(target_arch = "wasm32"))]
 const MIN_PARALLEL_ITER_DISJOINT_NS: u128 = 1_500;
+/// The pilot goes on this long if translated loops ([`crate::number_loops`]) run in it, for up to an
+/// eighth of the trips: their first passes take much longer than the later ones, and the loops of
+/// the first trips may be short.
+#[cfg(not(target_arch = "wasm32"))]
+const PILOT_STOP_TRANSLATED_NS: u128 = 1_000_000;
+/// What a worker needs for a pass of a loop that writes to an output, in addition to the time in the
+/// translation: it runs such a loop as bytecode and collects what it writes.
+#[cfg(not(target_arch = "wasm32"))]
+const COLLECTED_PASS_NS: f64 = 300.0;
+/// And what it takes, on one thread, to put what such a pass has written to its place.
+#[cfg(not(target_arch = "wasm32"))]
+const MERGED_PASS_NS: f64 = 100.0;
 #[cfg(not(target_arch = "wasm32"))]
 const MIN_PARALLEL_ITER_RNG_NS: u128 = 2_000;
 #[cfg(not(target_arch = "wasm32"))]
@@ -2371,6 +2383,7 @@ fn classify_summary_op(bf: &BytecodeFunc, op: &BcOp, direct_mutated_params: &mut
         | BcOp::LoadString { .. }
         | BcOp::LoadNull { .. }
         | BcOp::LoadVoid { .. }
+        | BcOp::Display { .. }
         | BcOp::LoadLocal { .. }
         | BcOp::TransposeLocal { .. }
         | BcOp::Binary { .. }
@@ -2462,6 +2475,7 @@ fn classify_summary_op(bf: &BytecodeFunc, op: &BcOp, direct_mutated_params: &mut
         | BcOp::PlacePushDeref { .. }
         | BcOp::PlacePushArrow { .. }
         | BcOp::NotAssignable
+        | BcOp::CopyClass { .. }
         | BcOp::CallMethodBegin { .. }
         | BcOp::CallIndirectBegin { .. }
         | BcOp::UnresolvedGoto { .. }
@@ -2571,6 +2585,7 @@ fn diagnose_for_loop_with_prescan(
             | BcOp::LoadString { .. }
             | BcOp::LoadNull { .. }
             | BcOp::LoadVoid { .. }
+            | BcOp::Display { .. }
             | BcOp::LoadLocal { .. }
             | BcOp::StoreLocal { .. }
             | BcOp::TransposeLocal { .. }
@@ -2647,6 +2662,7 @@ fn diagnose_for_loop_with_prescan(
             | BcOp::EolStepField { arrow: true, .. }
             | BcOp::PlacePushDeref { .. }
             | BcOp::PlacePushArrow { .. }
+            | BcOp::CopyClass { .. }
             | BcOp::NotAssignable => {
                 return Err(ParallelRejectReason::PointerOrDerefOp);
             }
@@ -6532,6 +6548,11 @@ impl MataHost for ParallelWorkerHost<'_> {
         ))
     }
     fn write_output(&mut self, _: &str) {}
+    /// A loop that prints a value goes on serially.
+    fn display_line_size(&mut self) -> MataResult<Option<usize>> {
+        self.speculative_abort.set(true);
+        Err(MataError::Interrupted)
+    }
     fn record_mata_fn_trace(&mut self, _: &str, _: &str) {}
     fn is_interrupted(&self) -> bool {
         if self.poll_user_cancelled() {
@@ -7265,6 +7286,9 @@ fn growing_loop_workers(
 ///   pre-draw 1 iter -> restored BEFORE any worker code executes).
 /// - Strict 2 ms wall-clock cap so unreachable infinite loops never stall.
 /// - Fallible allocation throughout (never panics/aborts under `ulimit -v`).
+///
+/// If one thread makes the early trips faster than so many workers (`translated`), the time is that
+/// of the later trip on one thread, or 0 if workers would not gain from it either.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 fn probe_mid_iter_cost(
@@ -7279,6 +7303,7 @@ fn probe_mid_iter_cost(
     schedule: &FixedRngSchedule,
     snaps: &ParallelExecSnapshots,
     min_iter_ns: u128,
+    translated: Option<(TranslatedIter, usize)>,
 ) -> MataResult<MidProbeOutcome> {
     let probe_local_0 = (remaining * 3) / 4;
     if probe_local_0 >= remaining {
@@ -7330,7 +7355,7 @@ fn probe_mid_iter_cost(
         None => (&[][..], &[][..]),
     };
 
-    let mut run_one = |local_i: usize| -> MataResult<Option<(u128, bool)>> {
+    let mut run_one = |local_i: usize| -> MataResult<Option<ProbedIter>> {
         for (l, snap) in &snaps.ro_snapshots {
             w_sc.regs[*l as usize] = match snap {
                 RoSnapshot::Real(r) => BcReg::Real(*r),
@@ -7377,21 +7402,46 @@ fn probe_mid_iter_cost(
                 if !w_host.consumed_exact() {
                     Ok(None)
                 } else {
-                    Ok(Some((elapsed_ns, false)))
+                    Ok(Some(ProbedIter {
+                        ns: elapsed_ns,
+                        hit_cap: false,
+                        writes: cap.disjoint_writes.len(),
+                    }))
                 }
             }
             Err(_) if !cap.budget_exceeded && w_host.speculative_abort.get() => {
                 // Hit the 2 ms heavy-iteration probe ceiling cleanly.
-                Ok(Some((
-                    elapsed_ns.max(DRY_RUN_PROBE_TIMEOUT.as_nanos()),
-                    true,
-                )))
+                Ok(Some(ProbedIter {
+                    ns: elapsed_ns.max(DRY_RUN_PROBE_TIMEOUT.as_nanos()),
+                    hit_cap: true,
+                    writes: cap.disjoint_writes.len(),
+                }))
             }
             Err(_) => Ok(None),
         }
     };
 
-    let Some((t1, hit_cap)) = run_one(probe_local_0)? else {
+    if let Some((best, workers)) = translated {
+        // The first run of a worker takes longer.
+        let (Some(first), Some(early), Some(later)) =
+            (run_one(0)?, run_one(0)?, run_one(probe_local_0)?)
+        else {
+            return Ok(MidProbeOutcome::StaySerial);
+        };
+        let early = if first.ns < early.ns { first } else { early };
+        let later = best.later(early, later);
+        let is_worth_it = later.gains_from(workers);
+        return Ok(MidProbeOutcome::Measured(if is_worth_it {
+            later.ns
+        } else {
+            0
+        }));
+    }
+
+    let Some(ProbedIter {
+        ns: t1, hit_cap, ..
+    }) = run_one(probe_local_0)?
+    else {
         return Ok(MidProbeOutcome::StaySerial);
     };
     if hit_cap || t1 < min_iter_ns {
@@ -7403,10 +7453,54 @@ fn probe_mid_iter_cost(
     } else {
         probe_local_0.saturating_sub(1)
     };
-    let Some((t2, _)) = run_one(probe_local_1)? else {
+    let Some(ProbedIter { ns: t2, .. }) = run_one(probe_local_1)? else {
         return Ok(MidProbeOutcome::StaySerial);
     };
     Ok(MidProbeOutcome::Measured(t1.min(t2)))
+}
+
+/// A trip that a probe has made as a worker does.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy)]
+struct ProbedIter {
+    ns: u128,
+    /// It takes longer than a probe may.
+    hit_cap: bool,
+    /// How often it wrote to an output.
+    writes: usize,
+}
+
+/// The iteration of the pilot in which translated loops took the least time per pass.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy)]
+struct TranslatedIter {
+    ns: u128,
+    passes: u128,
+    /// The passes of loops that write to an output.
+    collected: u128,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TranslatedIter {
+    /// Whether so many workers are faster although they collect what the loops write. A fifth of
+    /// them is lost to other work.
+    fn gains_from(self, workers: usize) -> bool {
+        let (ns, collected) = (self.ns as f64, self.collected as f64);
+        let shared = (ns + collected * COLLECTED_PASS_NS) / (0.8 * workers as f64);
+        self.collected == 0 || ns > 1.1 * (shared + collected * MERGED_PASS_NS)
+    }
+
+    /// A later trip on one thread. Workers run loops that write as bytecode, and only `early`, a trip
+    /// like this one, tells how much longer that takes for each time that they write.
+    fn later(self, early: ProbedIter, later: ProbedIter) -> Self {
+        let more_per_write = early.ns.saturating_sub(self.ns) as f64 / early.writes.max(1) as f64;
+        let ns = later.ns as f64 - 1.25 * more_per_write * later.writes as f64;
+        Self {
+            ns: ns.max(0.0) as u128,
+            passes: later.writes as u128,
+            collected: later.writes as u128,
+        }
+    }
 }
 
 /// Attempt deterministic multi-core auto-parallel execution of the `for` loop identified by
@@ -7533,8 +7627,13 @@ pub(crate) fn try_exec_parallel_for(
         };
         let body_pc = plan.body_pc as usize;
         let latch_pc = plan.latch_pc as usize;
+        let is_output = |local| plan.disjoint_outputs.iter().any(|to| to.local == local);
+        let made = || (bf.number_loops).made_between(body_pc..latch_pc, is_output);
         let pilot_start = Instant::now();
-        for p in 0..pilot_max {
+        let mut elapsed_ns = 0;
+        let mut translated: Option<TranslatedIter> = None;
+        for p in 0..pilot_max.max(total_trips / 8) {
+            let made_before = made();
             if p == 0 {
                 replay_dim_builtin_traces(vm, host, bf, &plan.induction.header_dim_builtins);
                 traced_header_dims = true;
@@ -7549,15 +7648,31 @@ pub(crate) fn try_exec_parallel_for(
             done += 1;
             let next_iv = i128::from(entry.start_i64) + (done as i128) * i128::from(entry.step_i64);
             write_iv_register(vm, sc, next_birth, plan.induction.iv_local, next_iv)?;
-            let elapsed_ns = pilot_start.elapsed().as_nanos();
-            if (done == 1 && elapsed_ns >= PILOT_STOP_FIRST_NS)
-                || (done >= 2 && elapsed_ns >= PILOT_STOP_WARM_NS)
+            let before_ns = std::mem::replace(&mut elapsed_ns, pilot_start.elapsed().as_nanos());
+            let made = made();
+            let iter = TranslatedIter {
+                ns: elapsed_ns - before_ns,
+                passes: made.all.wrapping_sub(made_before.all).into(),
+                collected: made.writing.wrapping_sub(made_before.writing).into(),
+            };
+            if iter.passes > 0
+                && translated.is_none_or(|best| iter.ns * best.passes < best.ns * iter.passes)
             {
+                translated = Some(iter);
+            }
+            let is_enough = if translated.is_some() {
+                elapsed_ns >= PILOT_STOP_TRANSLATED_NS
+            } else {
+                done >= pilot_max
+                    || (done == 1 && elapsed_ns >= PILOT_STOP_FIRST_NS)
+                    || (done >= 2 && elapsed_ns >= PILOT_STOP_WARM_NS)
+            };
+            if is_enough {
                 break;
             }
         }
-        let pilot_elapsed_ns = pilot_start.elapsed().as_nanos();
-        let pilot_ns_per_iter = pilot_elapsed_ns / (done as u128);
+        let pilot_ns_per_iter =
+            translated.map_or_else(|| elapsed_ns / (done as u128), |best| best.ns);
         let remaining = total_trips - done;
         let est_rem_ns = pilot_ns_per_iter.saturating_mul(remaining as u128);
         let min_iter_ns = if !plan.reductions.is_empty() {
@@ -7567,10 +7682,14 @@ pub(crate) fn try_exec_parallel_for(
         } else {
             MIN_PARALLEL_ITER_DISJOINT_NS
         };
+        let n_workers_est = threads.min(remaining).max(1);
         let min_total_ns = loop_min_total_ns(threads, remaining);
         if remaining < 2 {
             return Ok(None);
         }
+
+        // One thread is faster, unless later trips take longer.
+        let stays = translated.filter(|best| !best.gains_from(n_workers_est));
 
         let (pilot_accepted, allow_mid_probe, is_active_slow_skip) = match backoff {
             Some(crate::vm::ParallelSiteBackoff::BatchSlow {
@@ -7600,7 +7719,7 @@ pub(crate) fn try_exec_parallel_for(
             }
         };
 
-        if !pilot_accepted {
+        if !pilot_accepted || stays.is_some() {
             let mut probe_passed = false;
             let mut probe_errored = false;
             let mut probed_trips: usize = 0;
@@ -7625,6 +7744,7 @@ pub(crate) fn try_exec_parallel_for(
                         &schedule,
                         &snaps,
                         probe_floor,
+                        stays.map(|best| (best, n_workers_est)),
                     )? {
                         MidProbeOutcome::Measured(probe_ns) => {
                             probed_trips = total_trips;
@@ -7653,7 +7773,7 @@ pub(crate) fn try_exec_parallel_for(
             if !probe_passed {
                 if is_active_slow_skip {
                     vm.parallel_site_consume_slow_skip(fn_id, plan_idx);
-                } else if !probe_errored {
+                } else if !probe_errored || stays.is_some() {
                     vm.parallel_site_mark_pilot_cheap(fn_id, plan_idx, probed_trips);
                 }
                 return Ok(None);
@@ -10342,7 +10462,8 @@ OUT = r3_sim(32, 2)
         );
 
         // (5) Wide dense element-by-element fill sizes batches proactively against
-        //     the 16 MiB capture budget and completes cleanly in parallel!
+        //     the 16 MiB capture budget and completes cleanly in parallel! (By itself such a loop
+        //     stays serial, where its translation is faster than workers that collect each cell.)
         let dense_src = r#"
 real matrix r3_dense_elem(real scalar n) {
     real matrix D
@@ -10356,7 +10477,17 @@ real matrix r3_dense_elem(real scalar n) {
 OUT = sum(r3_dense_elem(160))
 "#;
         let (d_1t, _) = eval_prod(dense_src, 1);
-        let (d_4t, d_cnt) = eval_prod(dense_src, 4);
+        let (d_4t, d_cnt) = {
+            let mut vm = MataVm::new();
+            vm.set_collect_counters(true);
+            vm.set_parallel_force_dispatch(true);
+            let mut host = ParallelMockHost::new(42, 4);
+            vm.run(&mut host, dense_src, &RunOptions::abort()).unwrap();
+            (
+                vm.global("OUT").unwrap().clone(),
+                vm.exec_counters().clone(),
+            )
+        };
         assert_values_bit_identical(&d_1t, &d_4t, "r3 dense_elem 1T vs 4T");
         assert!(
             d_cnt.parallel_loop_iters >= 140,
@@ -10590,6 +10721,8 @@ OUT = (sum(r4_q_colon(24, 2500)), sum(r4_q_cond(24, 2500)), sum(r4_q_cmul(24, 25
 
         // (3) Syntax-agnostic 75% dry-run probe catches ALL growing-cost shapes:
         //     `for` countdown, helper call, shifted start, and growing matrix slice!
+        //     The loops are long enough that a pass at 75% costs several times the limit for
+        //     using threads. The first passes stay cheap, so only the dry run can find them.
         let q2_src = r#"
 real scalar r4_g_down(real scalar n) {
     real scalar i, j, s, tot
@@ -10631,8 +10764,8 @@ real colvector r4_g_slice(real colvector x) {
     return(out)
 }
 rseed(5)
-X = rnormal(1200, 1, 0, 1)
-OUT = (r4_g_down(260), r4_g_call(260), r4_g_shift(260), sum(r4_g_slice(X)))
+X = rnormal(4000, 1, 0, 1)
+OUT = (r4_g_down(2600), r4_g_call(2600), r4_g_shift(2600), sum(r4_g_slice(X)))
 "#;
         let (q2_1t, _) = eval_prod(q2_src, 1);
         let (q2_4t, q2_cnt) = eval_prod(q2_src, 4);
@@ -10716,5 +10849,292 @@ OUT = r5_driver(X)
         assert_eq!(exact_i64_from_real(MataReal::new(1.5)), None);
         assert_eq!(exact_i64_from_real(MataReal::MISSING), None);
         assert_eq!(exact_i64_from_real(MataReal::new(0.0)), Some(0));
+    }
+
+    #[test]
+    fn loops_that_write_outputs_need_a_clear_gain() {
+        let iter = |ns, collected| TranslatedIter {
+            ns,
+            passes: 1_000,
+            collected,
+        };
+        // Per pass: a sum, a normal distribution, two of `t`, and an inverse distribution
+        assert!(!iter(5_000, 1_000).gains_from(32));
+        assert!(!iter(40_000, 1_000).gains_from(32));
+        assert!(!iter(300_000, 1_000).gains_from(4));
+        assert!(iter(300_000, 1_000).gains_from(8));
+        assert!(iter(1_500_000, 1_000).gains_from(2));
+        // A short loop next to other work, and a loop that writes to no output
+        assert!(iter(100_000, 5).gains_from(4));
+        assert!(iter(5_000, 0).gains_from(2));
+
+        // 1,000 cheap passes, which a worker needs 100 times longer for: the later trip is as cheap,
+        // has 5 times as many passes, or calls a slow function.
+        let probe = |ns, writes| ProbedIter {
+            ns,
+            hit_cap: false,
+            writes,
+        };
+        let (pilot, early) = (iter(4_000, 1_000), probe(400_000, 1_000));
+        assert!(!pilot.later(early, probe(390_000, 1_000)).gains_from(32));
+        assert!(!pilot.later(early, probe(480_000, 1_000)).gains_from(32));
+        assert!(!pilot.later(early, probe(2_000_000, 5_000)).gains_from(32));
+        let slow = pilot.later(early, probe(1_500_000, 1_000));
+        assert_eq!((slow.ns, slow.collected), (1_005_000, 1_000));
+        assert!(slow.gains_from(4));
+    }
+
+    const NESTED: &str = r#"
+void cells(real matrix X, real matrix Y) {
+    real scalar i, j
+    for (i = 1; i <= rows(X); i++) {
+        for (j = 1; j <= cols(X); j++) Y[i, j] = X[i, j] + 1
+    }
+}
+real colvector below(real colvector x) {
+    real scalar i, j, s
+    real colvector y
+    y = J(rows(x), 1, 0)
+    for (i = 1; i <= rows(x); i++) {
+        s = 0
+        for (j = 1; j <= i; j++) s = s + x[j] * i
+        y[i] = s
+    }
+    return(y)
+}
+real scalar close(real colvector x) {
+    real scalar i, j, s, t
+    t = 0
+    for (i = 1; i <= rows(x); i++) {
+        s = 0
+        for (j = 1; j <= rows(x); j++) {
+            if (!missing(x[j]) & abs(x[i] - x[j]) < .25) s = s + exp(x[j])
+        }
+        t = t + s
+    }
+    return(t)
+}
+real matrix held(real colvector x) {
+    real scalar i, j
+    real rowvector r
+    real matrix M
+    M = J(rows(x), 5, 0)
+    for (i = 1; i <= rows(x); i++) {
+        r = J(1, 5, i)
+        for (j = 2; j <= 5; j++) r[j] = r[j - 1] * .5 + x[i]
+        M[i, .] = r
+    }
+    return(M)
+}
+X = J(400, 400, 1)
+Y = J(400, 400, 0)
+x = sin(1::700)
+x[33] = .
+"#;
+
+    #[test]
+    fn workers_run_translated_loops_with_the_same_numbers() {
+        let of = |workers: Option<usize>| {
+            let mut vm = MataVm::new();
+            vm.set_collect_counters(true);
+            vm.set_parallel_force_dispatch(workers.is_some());
+            let mut host = ParallelMockHost::new(1, workers.unwrap_or(1));
+            vm.run(&mut host, NESTED, &RunOptions::abort()).unwrap();
+            let calls = "O = below(x); P = close(x); Q = held(x); cells(X, Y)";
+            for _ in 0..2 {
+                vm.run(&mut host, calls, &RunOptions::abort()).unwrap();
+            }
+            let values = ["O", "P", "Q", "Y"].map(|name| vm.global(name).unwrap().clone());
+            (values, vm.exec_counters().parallel_loops)
+        };
+        let (alone, none) = of(None);
+        assert_eq!(none, 0);
+        for workers in [2, 5] {
+            let (values, loops) = of(Some(workers));
+            assert_eq!(loops, 8, "each loop, both times");
+            for (value, alone) in values.iter().zip(&alone) {
+                assert_values_bit_identical(alone, value, "one thread and more");
+            }
+        }
+    }
+
+    /// Loops whose first trips are cheap: threads take them if later trips are slow, and only then.
+    #[test]
+    fn threads_take_a_loop_whose_later_trips_are_slow() {
+        const LATE: &str = r#"
+real matrix late(real scalar n, real scalar from) {
+    real matrix Y
+    real scalar i, j
+    Y = J(n, 60, 0)
+    for (i = 1; i <= n; i++) {
+        for (j = 1; j <= 60; j++) {
+            if (i > from) Y[i, j] = invchi2(3, mod(i + j, 99) / 100 + .005) + invchi2(4, mod(i, 99) / 100 + .005)
+            else Y[i, j] = i + j
+        }
+    }
+    return(Y)
+}
+"#;
+        crate::number_loops::tests::RUNS_TWICE.set(false);
+        let of = |threads, call: &str| {
+            let mut vm = MataVm::new();
+            vm.set_collect_counters(true);
+            let mut host = ParallelMockHost::new(1, threads);
+            vm.run(&mut host, LATE, &RunOptions::abort()).unwrap();
+            vm.run(&mut host, call, &RunOptions::abort()).unwrap();
+            let loops = vm.exec_counters().parallel_loops;
+            (vm.global("Y").unwrap().clone(), loops)
+        };
+        for (call, is_shared) in [
+            ("Y = late(400, 90)", true),
+            ("Y = late(400, 400)", false),
+            // The same loop again: the first call had no later trips.
+            ("Y = late(150, 150); Y = late(400, 90)", true),
+        ] {
+            let ((alone, _), (values, loops)) = (of(1, call), of(4, call));
+            assert_values_bit_identical(&alone, &values, call);
+            assert_eq!(loops > 0, is_shared, "{call}");
+        }
+    }
+
+    /// The same number gives the same loop on every machine.
+    struct Nested(u64);
+
+    impl Nested {
+        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+            self.0 = (self.0)
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            from[(self.0 >> 33) as usize % from.len()]
+        }
+
+        fn value(&mut self) -> String {
+            let one = &[
+                "x[j]",
+                "x[i]",
+                "s",
+                "t",
+                "j",
+                "i",
+                "X[i, 2]",
+                "X[j, 3]",
+                "x[i] - x[j]",
+                "r[2]",
+                "n",
+                "x[mod(j, 7) + 1]",
+                "exp(-abs(x[j]))",
+                "missing(x[j])",
+                "max((x[j], .2))",
+                ".5",
+            ];
+            let (a, b) = (self.pick(one), self.pick(one));
+            let how = self.pick(&["+", "-", "*", "/", "+", "*"]);
+            format!("({a}) {how} ({b})")
+        }
+
+        /// A statement of the inner loop.
+        fn step(&mut self) -> String {
+            let value = self.value();
+            match self.pick(&[
+                "sum", "sum", "sum", "if", "if", "set", "cell", "out", "far", "end",
+            ]) {
+                "sum" => format!("s = s + {value}"),
+                "if" => format!(
+                    "if (x[j] {} .3) s = s + {value}",
+                    self.pick(&["<", ">", "!="])
+                ),
+                "set" => format!("t = {value}"),
+                "cell" => format!("r[mod(j, 5) + 1] = {value}"),
+                "out" => format!("M[i, mod(j, 4) + 1] = {value}"),
+                "far" if self.pick(&["0", "0", "0", "1"]) == "1" => "t = x[i + j]".into(),
+                "end" => "if (s > 40) break".into(),
+                _ => "s = s * .75".into(),
+            }
+        }
+
+        fn function(&mut self) -> String {
+            let limit = self.pick(&["i", "n", "n", "12", "3", "cols(X)", "n - i"]);
+            let steps: Vec<_> = (0..1 + self.0 % 3).map(|_| self.step()).collect();
+            let more = self.value().replace("[j", "[i");
+            let again = self.pick(&["", "", "for (j = 1; j <= 4; j++) t = t + r[j] / j\n"]);
+            format!(
+                "void f(x, X, y, M, z) {{
+real scalar i, j, n, s, t
+real rowvector r
+n = rows(x)
+for (i = 1; i <= n; i++) {{
+s = 1
+t = 0
+j = 1
+r = J(1, 5, i)
+for (j = 1; j <= {limit}; j++) {{
+{}
+}}
+{again}y[i] = s + t + r[3]
+z = z + {}
+}}
+}}
+",
+                steps.join("\n"),
+                more.replace("[j", "[i")
+            )
+        }
+    }
+
+    #[test]
+    fn random_nested_loops_give_the_same_numbers_in_workers() {
+        let setting = |name, or: u64| std::env::var(name).map_or(or, |n| n.parse().unwrap());
+        let (first, count) = (setting("FIRST_LOOP", 0), setting("LOOPS", 200));
+        let (mut dispatched, mut failed) = (0, 0);
+        for number in first..first + count {
+            let function = Nested(number.wrapping_mul(0x9E37_79B9_7F4A_7C15)).function();
+            let of = |workers: Option<usize>| {
+                let mut vm = MataVm::new();
+                vm.set_collect_counters(true);
+                vm.set_parallel_force_dispatch(workers.is_some());
+                let mut host = ParallelMockHost::new(1, workers.unwrap_or(1));
+                let data = "x = sin(1::40)\nx[17] = .b\nX = cos((1::40) * (1..5))\n\
+                            y = J(40, 1, 0)\nM = J(40, 4, 0)\nz = 0\n";
+                let setup = format!("{function}{data}");
+                vm.run(&mut host, &setup, &RunOptions::abort()).unwrap();
+                // Twice: the second call finds the translation.
+                let ends = [0, 1].map(|_| {
+                    vm.run(&mut host, "f(x, X, y, M, z)", &RunOptions::abort())
+                        .map_err(|e| e.stata_rc())
+                        .err()
+                });
+                let values = ["y", "M", "z"].map(|name| vm.global(name).unwrap().clone());
+                (ends, values, vm.exec_counters().parallel_loops)
+            };
+            let (ends, values, _) = of(None);
+            let (worker_ends, worker_values, loops) = of(Some(3));
+            assert_eq!(ends, worker_ends, "{function}");
+            for (alone, value) in values.iter().zip(&worker_values) {
+                assert_values_bit_identical(alone, value, &function);
+            }
+            dispatched += loops;
+            failed += u64::from(ends[0].is_some());
+        }
+        println!("ran in workers, ended with an error: [{dispatched}, {failed}]");
+        assert!(dispatched > count, "only {dispatched} loops ran in workers");
+    }
+
+    #[test]
+    fn loops_that_write_cells_stay_on_one_thread() {
+        crate::number_loops::tests::RUNS_TWICE.set(false);
+        // The pilot measures time, so on a busy host a loop can look slower than it is.
+        let attempt = || {
+            let mut vm = MataVm::new();
+            vm.set_collect_counters(true);
+            let mut host = ParallelMockHost::new(1, 4);
+            let mut run = |src: &str| {
+                vm.run(&mut host, src, &RunOptions::abort()).unwrap();
+                vm.exec_counters().parallel_loops
+            };
+            run(NESTED);
+            // Again, because a loop remembers what was found out
+            run("cells(X, Y); cells(X, Y)") == 0
+        };
+        assert!((0..20).any(|_| attempt()), "loops stay on one thread");
     }
 }

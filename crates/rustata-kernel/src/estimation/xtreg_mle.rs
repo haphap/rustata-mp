@@ -5,8 +5,9 @@
 //! by Newton–Raphson in `(beta, sigma_u, sigma_e)` with closed-form analytical scores and
 //! information matrix (`OIM`), plus the panel/cluster-robust sandwich VCE.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
+use std::ops::Range;
 
 use crate::dataset::{StataNum, StataValue};
 use crate::estimation::factor::{FittedComponent, expand_design_matrix};
@@ -14,16 +15,18 @@ use crate::estimation::fixreg_bridge::extract_numeric_cow;
 use crate::estimation::gram::{
     screen_collinear_sequential, stream_centered_gram, stream_uncentered_gram,
 };
+use crate::estimation::group_numbers::number_groups;
 use crate::estimation::heavy_math::DesignScale;
 use crate::estimation::ml_common::{
-    chi2_tail, embed, gather_x, put, put_macros, put_weight_macros, screen_collinear,
+    chi2_tail, cross, embed, gather_x, put, put_macros, put_weight_macros, screen_collinear,
     sym_invsym_pivoted, wald_invsym,
 };
+use crate::estimation::ordered_products::{Cells, FEW_COLS, Products, Table};
 use crate::estimation::result::{DisplayOptions, EstimationResult, PredictionLink};
 use crate::estimation::sample::{SampleRoleSpec, WeightSpec};
 use crate::estimation::xtreg::{
-    COLLINEAR_TOL, XtVarlist, XtVce, float_matrix, largest_norm_basis, panel_effects, panel_sample,
-    parse_xt_varlist,
+    COLLINEAR_TOL, XtVarlist, XtVce, float_matrix, largest_norm_basis, number_clusters,
+    panel_effects, panel_sample, parse_xt_varlist,
 };
 use crate::session::{SessionError, StataSession};
 
@@ -44,7 +47,10 @@ struct MleFit {
     sigma_e: f64,
     ll: f64,
     bread: Vec<f64>,
-    panel_scores: Vec<Vec<f64>>,
+    /// The sums of the panel scores.
+    score: Vec<f64>,
+    /// See [`PanelDesign::scores_by_panel`].
+    panel_scores: Vec<f64>,
 }
 
 /// Solve symmetric linear system `A x = b` (`p x p`) via pivoted Gaussian elimination.
@@ -113,15 +119,11 @@ struct PooledOls {
 }
 
 fn pooled_ols(x: &[f64], y: &[f64], w: &[f64], px: usize) -> Option<PooledOls> {
-    let mut xtx = vec![0.0; px * px];
+    let xtx = cross(x, x, w, y.len(), px, px);
     let mut xty = vec![0.0; px];
-    for (i, xr) in x.chunks_exact(px).enumerate() {
-        for j in 0..px {
-            let wxj = w[i] * xr[j];
-            xty[j] += wxj * y[i];
-            for k in 0..px {
-                xtx[j * px + k] += wxj * xr[k];
-            }
+    for ((xr, wi), yi) in x.chunks_exact(px).zip(w).zip(y) {
+        for (sum, x) in xty.iter_mut().zip(xr) {
+            *sum += wi * x * yi;
         }
     }
     let b = solve_sym_small(&xtx, &xty, px)?;
@@ -134,10 +136,8 @@ fn pooled_ols(x: &[f64], y: &[f64], w: &[f64], px: usize) -> Option<PooledOls> {
             s2: 0.0,
         });
     }
-    let resid: Vec<f64> = x
-        .chunks_exact(px)
-        .zip(y)
-        .map(|(xr, yi)| yi - xr.iter().zip(&b).map(|(v, bj)| v * bj).sum::<f64>())
+    let resid: Vec<f64> = (y.iter().zip(fitted(x, &b)))
+        .map(|(yi, xb)| yi - xb)
         .collect();
     let rss: f64 = resid.iter().zip(w).map(|(r, wi)| wi * r * r).sum();
     let total = total_weight(w);
@@ -147,6 +147,21 @@ fn pooled_ols(x: &[f64], y: &[f64], w: &[f64], px: usize) -> Option<PooledOls> {
         0.0
     };
     Some(PooledOls { b, resid, rss, s2 })
+}
+
+/// `x_i'b` for each row of `x`, with the products added in the order of the columns. Several rows go
+/// side by side, so that none waits for its own last sum.
+fn fitted(x: &[f64], b: &[f64]) -> Vec<f64> {
+    const ROWS: usize = 8;
+    let mut fit = vec![-0.0; x.len() / b.len()];
+    for (fit, x) in fit.chunks_mut(ROWS).zip(x.chunks(ROWS * b.len())) {
+        for (j, bj) in b.iter().enumerate() {
+            for (sum, x) in fit.iter_mut().zip(x[j..].iter().step_by(b.len())) {
+                *sum += x * bj;
+            }
+        }
+    }
+    fit
 }
 
 /// The weight total without accumulated rounding: iweights that add up to the number of
@@ -178,12 +193,12 @@ fn total_weight(w: &[f64]) -> f64 {
 /// fit converges once every step is below `1e-4 (|theta| + 1e-3)`: the estimates still take that
 /// last step, but `e(ll)` and `e(V)` follow it only when it gains more than `5e-6`.
 fn fit_re_newton(
-    x: &[f64],
-    y: &[f64],
-    panels: &[PanelGroup],
+    design: &PanelDesign,
     ols: PooledOls,
     iterate: usize,
+    threads: usize,
 ) -> Result<MleFit, SessionError> {
+    let panels = design.panels;
     let PooledOls { b, resid, s2, .. } = ols;
     let px = b.len();
     let between: f64 = panels
@@ -200,14 +215,15 @@ fn fit_re_newton(
     let mut theta = b;
     theta.extend([v_u.sqrt(), (s2 - v_u).max(0.0).sqrt()]);
     let eval = |t: &[f64]| -> MleFit {
-        let (ll, neg_h, panel_scores) = eval_re_mle_info(x, y, panels, &t[..px], t[px], t[px + 1]);
+        let at = design.evaluate(&t[..px], t[px], t[px + 1], threads);
         MleFit {
             b: t[..px].to_vec(),
             sigma_u: t[px],
             sigma_e: t[px + 1],
-            ll,
-            bread: sym_invsym_pivoted(&neg_h, px + 2).0,
-            panel_scores,
+            ll: at.ll,
+            bread: sym_invsym_pivoted(&at.neg_h, px + 2).0,
+            score: at.score,
+            panel_scores: at.panel_scores,
         }
     };
 
@@ -224,13 +240,11 @@ fn fit_re_newton(
         ));
     }
     for _ in 0..iterate {
-        let score: Vec<f64> = (0..px + 2)
-            .map(|j| cur.panel_scores.iter().map(|s| s[j]).sum())
-            .collect();
+        let score = &cur.score;
         let mut step: Vec<f64> = cur
             .bread
             .chunks_exact(px + 2)
-            .map(|row| row.iter().zip(&score).map(|(v, g)| v * g).sum())
+            .map(|row| row.iter().zip(score).map(|(v, g)| v * g).sum())
             .collect();
         let mut halvings = 0;
         let (trial, mut next) = loop {
@@ -250,7 +264,7 @@ fn fit_re_newton(
         }
         // The absolute part of the step test is met at once by outcomes scaled below 1e-5. Stata goes
         // on there while the likelihood still has something to gain.
-        let gain: f64 = step.iter().zip(&score).map(|(d, g)| d * g).sum();
+        let gain: f64 = step.iter().zip(score).map(|(d, g)| d * g).sum();
         let mut moves = step.iter().zip(&theta);
         if gain < 0.0125 && moves.all(|(d, t)| d.abs() < 1e-4 * (t.abs() + 1e-3)) {
             if next.ll - cur.ll <= 5e-6 {
@@ -265,133 +279,328 @@ fn fit_re_newton(
     Ok(cur)
 }
 
-/// Evaluate the exact log likelihood, negative observed Hessian (`(px + 2) x (px + 2)`) and panel
-/// scores (`n_g x (px + 2)`) in `(b, sigma_u, sigma_e)`.
-fn eval_re_mle_info(
-    x: &[f64],
-    y: &[f64],
-    panels: &[PanelGroup],
-    b: &[f64],
-    sigma_u: f64,
-    sigma_e: f64,
-) -> (f64, Vec<f64>, Vec<Vec<f64>>) {
-    let px = b.len();
-    let p_tot = px + 2;
-    let idx_u = px;
-    let idx_e = px + 1;
-    let v_u = sigma_u * sigma_u;
-    let v_e = sigma_e * sigma_e;
+/// The regressors, by panels. A regressor that is zero in every row of a panel, as most of many
+/// dummies are, is left out there: it would only add zeros to sums that start at `0.0`, which changes
+/// none of their bits as long as all numbers are finite.
+struct PanelDesign<'a> {
+    x: &'a [f64],
+    y: &'a [f64],
+    px: usize,
+    panels: &'a [PanelGroup],
+    blocks: Vec<Block>,
+}
 
-    let mut ll = 0.0;
-    let mut neg_h = vec![0.0; p_tot * p_tot];
-    let mut panel_scores = Vec::with_capacity(panels.len());
-    let mut xbar = vec![0.0; px];
-    let mut xw_rw = vec![0.0; px];
+/// Panels, one after the other, in which the same regressors are not left out.
+struct Block {
+    panels: Range<usize>,
+    /// These regressors, ascending.
+    columns: Vec<usize>,
+    /// For each panel its rows without the panel means, and then the means.
+    deviations: Vec<f64>,
+}
 
-    for g in panels {
-        let t = g.t_f;
-        let inv_t = 1.0 / t;
-        let d_i = v_e + t * v_u;
-        let wg = g.weight;
+/// The log likelihood, the negative observed Hessian (`(px + 2) x (px + 2)`) and the scores in
+/// `(b, sigma_u, sigma_e)`.
+struct Likelihood {
+    ll: f64,
+    neg_h: Vec<f64>,
+    /// The sums of the panel scores.
+    score: Vec<f64>,
+    /// See [`PanelDesign::scores_by_panel`].
+    panel_scores: Vec<f64>,
+}
 
-        xbar.fill(0.0);
-        let mut rbar = 0.0_f64;
-        for &row in &g.rows {
-            let xrow = &x[row * px..(row + 1) * px];
-            let mut xb = 0.0;
-            for j in 0..px {
-                xb += xrow[j] * b[j];
-                xbar[j] += xrow[j];
-            }
-            rbar += y[row] - xb;
+impl<'a> PanelDesign<'a> {
+    fn new(x: &'a [f64], y: &'a [f64], panels: &'a [PanelGroup]) -> Self {
+        // Few regressors are not worth the search.
+        Self::with_columns(x, y, panels, x.len() / y.len() < FEW_COLS)
+    }
+
+    /// `all`: leave no regressor out.
+    fn with_columns(x: &'a [f64], y: &'a [f64], panels: &'a [PanelGroup], all: bool) -> Self {
+        let px = x.len() / y.len();
+        let mut blocks: Vec<Block> = Vec::new();
+        if all {
+            blocks.push(Block {
+                panels: 0..panels.len(),
+                columns: (0..px).collect(),
+                deviations: Vec::new(),
+            });
         }
-        rbar *= inv_t;
-        for v in &mut xbar {
-            *v *= inv_t;
-        }
-
-        xw_rw.fill(0.0);
-        let mut ssw = 0.0_f64;
-        let inv_ve = 1.0 / v_e;
-        for &row in &g.rows {
-            let xrow = &x[row * px..(row + 1) * px];
-            let mut xb = 0.0;
-            for j in 0..px {
-                xb += xrow[j] * b[j];
-            }
-            let rw = (y[row] - xb) - rbar;
-            ssw += rw * rw;
-            for j in 0..px {
-                let xwj = xrow[j] - xbar[j];
-                xw_rw[j] += xwj * rw;
-                let w_inv_ve_xj = wg * inv_ve * xwj;
-                for k in 0..=j {
-                    neg_h[j * p_tot + k] += w_inv_ve_xj * (xrow[k] - xbar[k]);
+        let mut used = vec![false; px];
+        for (i, g) in panels.iter().enumerate().filter(|_| !all) {
+            used.fill(false);
+            for &row in &g.rows {
+                for (used, x) in used.iter_mut().zip(&x[row * px..]) {
+                    *used |= *x != 0.0;
                 }
             }
-        }
-
-        // Between contribution to `-d^2 ell / d beta d beta'`.
-        let coeff_b = wg * t / d_i;
-        for j in 0..px {
-            let cxj = coeff_b * xbar[j];
-            for k in 0..=j {
-                neg_h[j * p_tot + k] += cxj * xbar[k];
+            let columns = (0..px).filter(|&j| used[j]);
+            match blocks.last_mut() {
+                Some(last) if columns.clone().eq(last.columns.iter().copied()) => {
+                    last.panels.end = i + 1;
+                }
+                _ => blocks.push(Block {
+                    panels: i..i + 1,
+                    columns: columns.collect(),
+                    deviations: Vec::new(),
+                }),
             }
         }
-
-        // Exact panel scores in `(beta, sigma_u, sigma_e)` (unweighted by `wg`; `wg` applied below).
-        let mut sc = vec![0.0; p_tot];
-        for j in 0..px {
-            sc[j] = xw_rw[j] * inv_ve + (t * rbar / d_i) * xbar[j];
+        for block in &mut blocks {
+            let columns = &block.columns;
+            let panels = &panels[block.panels.clone()];
+            let rows: usize = panels.iter().map(|g| g.rows.len() + 1).sum();
+            block.deviations.reserve_exact(rows * columns.len());
+            let mut means = vec![0.0; columns.len()];
+            for g in panels {
+                let row_of = |row: usize| {
+                    let x = &x[row * px..(row + 1) * px];
+                    columns.iter().map(|&j| x[j])
+                };
+                means.fill(0.0);
+                for &row in &g.rows {
+                    for (sum, x) in means.iter_mut().zip(row_of(row)) {
+                        *sum += x;
+                    }
+                }
+                let inv_t = 1.0 / g.t_f;
+                means.iter_mut().for_each(|mean| *mean *= inv_t);
+                for &row in &g.rows {
+                    let deviations = row_of(row).zip(&means).map(|(x, mean)| x - mean);
+                    block.deviations.extend(deviations);
+                }
+                block.deviations.extend_from_slice(&means);
+            }
         }
-        let t_rbar2 = t * rbar * rbar;
-        ll -= 0.5
-            * wg
-            * (ssw * inv_ve
-                + t_rbar2 / d_i
-                + d_i.ln()
-                + (t - 1.0) * v_e.ln()
-                + t * (2.0 * PI).ln());
-        let g_u = 0.5 * (t / d_i) * (t_rbar2 / d_i - 1.0);
-        let g_e = 0.5 * ((ssw * inv_ve - (t - 1.0)) * inv_ve + (t_rbar2 / d_i - 1.0) / d_i);
-        sc[idx_u] = 2.0 * sigma_u * g_u;
-        sc[idx_e] = 2.0 * sigma_e * g_e;
-
-        // Cross-terms `-d^2 ell / d beta d sigma_u` and `-d^2 ell / d beta d sigma_e`.
-        let c_bu = wg * 2.0 * sigma_u * t * t * rbar / (d_i * d_i);
-        let c_be_w = wg * 2.0 * sigma_e * inv_ve * inv_ve;
-        let c_be_b = wg * 2.0 * sigma_e * t * rbar / (d_i * d_i);
-        for j in 0..px {
-            let h_bu = c_bu * xbar[j];
-            let h_be = c_be_w * xw_rw[j] + c_be_b * xbar[j];
-            neg_h[idx_u * p_tot + j] += h_bu;
-            neg_h[idx_e * p_tot + j] += h_be;
-        }
-
-        // Variance-component block `-(d^2 ell / d (s_u, s_e)^2)`.
-        let h_uu_v = 0.5 * (t * t / (d_i * d_i)) * (1.0 - 2.0 * t_rbar2 / d_i);
-        let h_ee_v = 0.5
-            * (((t - 1.0) - 2.0 * ssw * inv_ve) * inv_ve * inv_ve
-                + (1.0 - 2.0 * t_rbar2 / d_i) / (d_i * d_i));
-        let h_ue_v = 0.5 * (t / (d_i * d_i)) * (1.0 - 2.0 * t_rbar2 / d_i);
-
-        neg_h[idx_u * p_tot + idx_u] += -wg * (2.0 * g_u + 4.0 * v_u * h_uu_v);
-        neg_h[idx_e * p_tot + idx_e] += -wg * (2.0 * g_e + 4.0 * v_e * h_ee_v);
-        neg_h[idx_e * p_tot + idx_u] += -wg * (4.0 * sigma_u * sigma_e * h_ue_v);
-
-        for s in &mut sc {
-            *s *= wg;
-        }
-        panel_scores.push(sc);
-    }
-
-    for j in 0..p_tot {
-        for k in 0..j {
-            neg_h[k * p_tot + j] = neg_h[j * p_tot + k];
+        Self {
+            x,
+            y,
+            px,
+            panels,
+            blocks,
         }
     }
-    (ll, neg_h, panel_scores)
+
+    fn evaluate(&self, b: &[f64], sigma_u: f64, sigma_e: f64, threads: usize) -> Likelihood {
+        let (new, finite) = self.sums(b, sigma_u, sigma_e, threads);
+        let nothing_left_out = || {
+            self.blocks
+                .iter()
+                .all(|block| block.columns.len() == self.px)
+        };
+        if finite || nothing_left_out() {
+            return new;
+        }
+        // Zero times an infinite number is missing, so the zeros count.
+        let all = Self::with_columns(self.x, self.y, self.panels, true);
+        all.sums(b, sigma_u, sigma_e, threads).0
+    }
+
+    /// The log likelihood and its derivatives, and whether every number was finite.
+    fn sums(&self, b: &[f64], sigma_u: f64, sigma_e: f64, threads: usize) -> (Likelihood, bool) {
+        let px = self.px;
+        let p_tot = px + 2;
+        let idx_u = px;
+        let idx_e = px + 1;
+        let v_u = sigma_u * sigma_u;
+        let v_e = sigma_e * sigma_e;
+        let inv_ve = 1.0 / v_e;
+        let (ln_ve, ln_2pi) = (v_e.ln(), (2.0 * PI).ln());
+        // The last `d_i` and its logarithm: panels of the same length share them.
+        let (mut last_d, mut ln_d) = (f64::NAN, 0.0);
+
+        let mut ll = 0.0;
+        let mut neg_h = vec![0.0; p_tot * p_tot];
+        let mut score = vec![0.0; p_tot];
+        let scores = |block: &Block| block.panels.len() * (block.columns.len() + 2);
+        let mut panel_scores = vec![0.0; self.blocks.iter().map(scores).sum()];
+        let mut scores_left = panel_scores.as_mut_slice();
+        let mut finite = b.iter().all(|v| v.is_finite());
+        // Then no regressor is left out, and the products are added row by row.
+        let few = px < FEW_COLS;
+        // The residuals of a panel, the factors of the rows of a block and some of its cells.
+        let (mut resid, mut cells) = (Vec::new(), Vec::new());
+        let factor_count = self.y.len() + self.panels.len();
+        let mut factors = Vec::with_capacity(if few { 0 } else { factor_count });
+
+        for block in &self.blocks {
+            let (columns, m) = (&block.columns, block.columns.len());
+            let mut deviations = block.deviations.as_slice();
+            factors.clear();
+            for g in &self.panels[block.panels.clone()] {
+                let t = g.t_f;
+                let inv_t = 1.0 / t;
+                let d_i = v_e + t * v_u;
+                let wg = g.weight;
+                if d_i != last_d {
+                    (last_d, ln_d) = (d_i, d_i.ln());
+                }
+
+                let (within, rest) = deviations.split_at(g.rows.len() * m);
+                let (means, rest) = rest.split_at(m);
+                deviations = rest;
+
+                // `x'b` in the order of the columns, for all rows side by side.
+                resid.clear();
+                if few {
+                    let x_row = |row: usize| &self.x[row * px..(row + 1) * px];
+                    let xb = |row| (x_row(row).iter().zip(b)).fold(0.0, |sum, (x, b)| sum + x * b);
+                    resid.extend(g.rows.iter().map(|&row| self.y[row] - xb(row)));
+                } else {
+                    resid.resize(g.rows.len(), 0.0);
+                    for &j in columns {
+                        for (xb, &row) in resid.iter_mut().zip(&g.rows) {
+                            *xb += self.x[row * px + j] * b[j];
+                        }
+                    }
+                    for (r, &row) in resid.iter_mut().zip(&g.rows) {
+                        *r = self.y[row] - *r;
+                    }
+                }
+                let mut rbar = 0.0_f64;
+                resid.iter().for_each(|r| rbar += r);
+                rbar *= inv_t;
+
+                // The products of the regressors and the residuals within the panel, and then the
+                // exact panel scores (unweighted by `wg`; `wg` applied below).
+                let (sc, rest) = scores_left.split_at_mut(m + 2);
+                scores_left = rest;
+                let mut ssw = 0.0_f64;
+                // `-d^2 ell / d beta d beta'` within the panel and between the panels: the factors of
+                // the products of its rows.
+                let (coeff_w, coeff_b) = (wg * inv_ve, wg * t / d_i);
+                for (i, r) in resid.iter().enumerate() {
+                    let rw = r - rbar;
+                    ssw += rw * rw;
+                    let within = &within[i * m..(i + 1) * m];
+                    if few {
+                        for (j, xw) in within.iter().enumerate() {
+                            sc[j] += xw * rw;
+                            add_products(&mut neg_h[j * p_tot..], coeff_w * xw, within, j);
+                        }
+                    } else {
+                        for (sum, xw) in sc.iter_mut().zip(within) {
+                            *sum += xw * rw;
+                        }
+                    }
+                }
+                if few {
+                    for (j, mean) in means.iter().enumerate() {
+                        add_products(&mut neg_h[j * p_tot..], coeff_b * mean, means, j);
+                    }
+                } else {
+                    factors.resize(factors.len() + g.rows.len(), coeff_w);
+                    factors.push(coeff_b);
+                }
+
+                let t_rbar2 = t * rbar * rbar;
+                ll -= 0.5
+                    * wg
+                    * (ssw * inv_ve + t_rbar2 / d_i + ln_d + (t - 1.0) * ln_ve + t * ln_2pi);
+                let g_u = 0.5 * (t / d_i) * (t_rbar2 / d_i - 1.0);
+                let g_e = 0.5 * ((ssw * inv_ve - (t - 1.0)) * inv_ve + (t_rbar2 / d_i - 1.0) / d_i);
+
+                // Cross-terms `-d^2 ell / d beta d sigma_u` and `-d^2 ell / d beta d sigma_e`.
+                let c_bu = wg * 2.0 * sigma_u * t * t * rbar / (d_i * d_i);
+                let c_be_w = wg * 2.0 * sigma_e * inv_ve * inv_ve;
+                let c_be_b = wg * 2.0 * sigma_e * t * rbar / (d_i * d_i);
+                let c_b = t * rbar / d_i;
+                for ((&j, mean), sc) in columns.iter().zip(means).zip(&mut *sc) {
+                    let xw_rw = *sc;
+                    neg_h[idx_u * p_tot + j] += c_bu * mean;
+                    neg_h[idx_e * p_tot + j] += c_be_w * xw_rw + c_be_b * mean;
+                    *sc = xw_rw * inv_ve + c_b * mean;
+                }
+                sc[m] = 2.0 * sigma_u * g_u;
+                sc[m + 1] = 2.0 * sigma_e * g_e;
+
+                // Variance-component block `-(d^2 ell / d (s_u, s_e)^2)`.
+                let h_uu_v = 0.5 * (t * t / (d_i * d_i)) * (1.0 - 2.0 * t_rbar2 / d_i);
+                let h_ee_v = 0.5
+                    * (((t - 1.0) - 2.0 * ssw * inv_ve) * inv_ve * inv_ve
+                        + (1.0 - 2.0 * t_rbar2 / d_i) / (d_i * d_i));
+                let h_ue_v = 0.5 * (t / (d_i * d_i)) * (1.0 - 2.0 * t_rbar2 / d_i);
+
+                neg_h[idx_u * p_tot + idx_u] += -wg * (2.0 * g_u + 4.0 * v_u * h_uu_v);
+                neg_h[idx_e * p_tot + idx_e] += -wg * (2.0 * g_e + 4.0 * v_e * h_ee_v);
+                neg_h[idx_e * p_tot + idx_u] += -wg * (4.0 * sigma_u * sigma_e * h_ue_v);
+
+                sc.iter_mut().for_each(|sc| *sc *= wg);
+                for (&j, sc) in columns.iter().zip(&*sc) {
+                    score[j] += sc;
+                }
+                score[idx_u] += sc[m];
+                score[idx_e] += sc[m + 1];
+                // At worst this is infinite for large numbers without need.
+                let factors = coeff_w + coeff_b + inv_ve + c_b + c_bu + c_be_w + c_be_b;
+                finite &= factors.is_finite();
+            }
+            if few {
+                continue;
+            }
+
+            let factors = &factors;
+            let products = Products {
+                rows: factors.len(),
+                x: Table::rows(&block.deviations, m),
+                f: |row: usize| factors[row],
+                y: Table::rows(&block.deviations, m),
+                cells: Cells::Lower,
+            };
+            if m == px {
+                products.add_to(&mut neg_h, p_tot, threads);
+                continue;
+            }
+            cells.clear();
+            cells.resize(m * m, 0.0);
+            let pairs = || {
+                (0..m).flat_map(move |a| {
+                    (0..=a).map(move |c| (a * m + c, columns[a] * p_tot + columns[c]))
+                })
+            };
+            pairs().for_each(|(cell, from)| cells[cell] = neg_h[from]);
+            products.add_to(&mut cells, m, threads);
+            pairs().for_each(|(cell, to)| neg_h[to] = cells[cell]);
+        }
+
+        for j in 0..p_tot {
+            for k in 0..j {
+                neg_h[k * p_tot + j] = neg_h[j * p_tot + k];
+            }
+        }
+        finite &= ll.is_finite() && neg_h.iter().chain(&score).all(|v| v.is_finite());
+        let new = Likelihood {
+            ll,
+            neg_h,
+            score,
+            panel_scores,
+        };
+        (new, finite)
+    }
+
+    /// Hands out the scores of each panel: its number, the regressors that are not left out in it, and
+    /// their scores with those of `sigma_u` and `sigma_e` behind them.
+    fn scores_by_panel<'s>(
+        &'s self,
+        mut scores: &'s [f64],
+    ) -> impl Iterator<Item = (usize, &'s [usize], &'s [f64])> {
+        let blocks = self.blocks.iter();
+        let panels = blocks.flat_map(|block| (block.panels.clone()).map(move |g| (g, block)));
+        panels.map(move |(g, block)| {
+            let (own, rest) = scores.split_at(block.columns.len() + 2);
+            scores = rest;
+            (g, block.columns.as_slice(), own)
+        })
+    }
+}
+
+/// `cells[k] += f x[k]` for each `k` up to `last`: a plain loop, since there are few of them.
+#[inline]
+fn add_products(cells: &mut [f64], f: f64, x: &[f64], last: usize) {
+    for k in 0..=last {
+        cells[k] += f * x[k];
+    }
 }
 
 /// Execute random-effects Gaussian panel ML (`xtreg depvar [indepvars] [if] [in] [iw], mle [...]`).
@@ -447,31 +656,17 @@ pub(crate) fn exec_xtreg_mle(
     }
 
     // Group observations by panel and enforce constant `[iweight]` within panel (Stata 19.5 r(199)).
-    let mut group_map: HashMap<u64, usize> = HashMap::new();
-    let mut panels: Vec<PanelGroup> = Vec::new();
-    let mut panel_of_obs = vec![0usize; n];
-    for i in 0..n {
-        let pv = panel_vals[i];
-        let bits = if pv == 0.0 {
-            0.0_f64.to_bits()
-        } else {
-            pv.to_bits()
-        };
-        let gi = match group_map.get(&bits) {
-            Some(&idx) => idx,
-            None => {
-                let idx = panels.len();
-                group_map.insert(bits, idx);
-                panels.push(PanelGroup {
-                    key_val: pv,
-                    rows: Vec::new(),
-                    weight: obs_w[i],
-                    t_f: 0.0,
-                    counted: true,
-                });
-                idx
-            }
-        };
+    let (panel_of_obs, first_row) = number_groups(&panel_vals);
+    let mut panels: Vec<PanelGroup> = (first_row.iter())
+        .map(|&i| PanelGroup {
+            key_val: panel_vals[i],
+            rows: Vec::new(),
+            weight: obs_w[i],
+            t_f: 0.0,
+            counted: true,
+        })
+        .collect();
+    for (i, &gi) in panel_of_obs.iter().enumerate() {
         if weight.is_some() {
             let pw = panels[gi].weight;
             if (obs_w[i] - pw).abs() > 1e-9 * pw.abs().max(1.0) {
@@ -482,7 +677,6 @@ pub(crate) fn exec_xtreg_mle(
             }
         }
         panels[gi].rows.push(i);
-        panel_of_obs[i] = gi;
     }
     for g in &mut panels {
         g.t_f = g.rows.len() as f64;
@@ -569,7 +763,7 @@ pub(crate) fn exec_xtreg_mle(
     } else {
         stream_uncentered_gram(&cols, None, w_opt, threads, &cancel)?.gram
     };
-    let basis = largest_norm_basis(gram, cols.len());
+    let basis = largest_norm_basis(&gram, cols.len());
     for (slot, &c) in typed.iter().enumerate() {
         if !basis.contains(&slot) {
             x_exp.spec.mark_collinear_omitted(c);
@@ -596,9 +790,11 @@ pub(crate) fn exec_xtreg_mle(
     let (x_scale, x_std) = DesignScale::fit(&x_orig, &obs_w, n, px, has_const);
     let no_baseline = || SessionError::runtime(430, "xtreg, mle: failed to evaluate OLS baseline");
     let mut ols = pooled_ols(&x_std, &y, &obs_w, px).ok_or_else(no_baseline)?;
+    drop(x_std);
     ols.b = x_scale.beta_to_orig(&ols.b);
     let rss = ols.rss;
-    let fit = fit_re_newton(&x_orig, &y, &panels, ols, iterate)?;
+    let panel_design = PanelDesign::new(&x_orig, &y, &panels);
+    let fit = fit_re_newton(&panel_design, ols, iterate, threads)?;
 
     // Its log likelihood (`e(ll_c)` under `vce(oim)`) truncates a fractional total of iweights.
     let n_ols = total_weight(&obs_w).floor();
@@ -608,7 +804,8 @@ pub(crate) fn exec_xtreg_mle(
     let ll_0_opt = if has_const && !const_only {
         let ones = vec![1.0; n];
         let ols = pooled_ols(&ones, &y, &obs_w, 1).ok_or_else(no_baseline)?;
-        Some(fit_re_newton(&ones, &y, &panels, ols, iterate)?.ll)
+        let design = PanelDesign::new(&ones, &y, &panels);
+        Some(fit_re_newton(&design, ols, iterate, threads)?.ll)
     } else {
         None
     };
@@ -636,53 +833,31 @@ pub(crate) fn exec_xtreg_mle(
                 let cvar = ds.variable(var).ok_or_else(|| {
                     SessionError::runtime(111, format!("variable {var} not found"))
                 })?;
-                let mut cl_map: HashMap<String, usize> = HashMap::new();
-                let mut panel_cl_seen: Vec<Option<usize>> = vec![None; n_g];
-                for (obs_i, &raw_row) in kept_rows.iter().enumerate() {
-                    let key = match cvar.data().get(raw_row) {
-                        Some(StataValue::Numeric(StataNum::Finite(v))) => {
-                            let bits = if v == 0.0 {
-                                0.0_f64.to_bits()
-                            } else {
-                                v.to_bits()
-                            };
-                            format!("n:{bits}")
-                        }
-                        Some(StataValue::Str(s)) => format!("s:{s}"),
-                        _ => "s:".to_string(),
-                    };
-                    let next_id = cl_map.len();
-                    let cid = if key == "s:" {
-                        usize::MAX
-                    } else {
-                        *cl_map.entry(key).or_insert(next_id)
-                    };
-                    let gi = panel_of_obs[obs_i];
-                    if let Some(prev) = panel_cl_seen[gi] {
-                        if prev != cid {
-                            return Err(SessionError::runtime(
-                                498,
-                                format!("panels are not nested within clusters ({var})"),
-                            ));
-                        }
-                    } else {
-                        panel_cl_seen[gi] = Some(cid);
-                        panel_cluster[gi] = cid;
+                let (cluster_of, count) = number_clusters(cvar.data(), kept_rows);
+                for (cluster, &gi) in cluster_of.iter().zip(&panel_of_obs) {
+                    if *cluster != cluster_of[first_row[gi]] {
+                        return Err(SessionError::runtime(
+                            498,
+                            format!("panels are not nested within clusters ({var})"),
+                        ));
                     }
                 }
-                if cl_map.is_empty() {
+                if count == 0 {
                     return Err(SessionError::runtime(2000, "no observations"));
                 }
-                cl_map.len()
+                for (slot, &row) in panel_cluster.iter_mut().zip(&first_row) {
+                    *slot = cluster_of[row].unwrap_or(usize::MAX);
+                }
+                count
             };
             if !fit.ll.is_finite() {
                 return Err(SessionError::runtime(504, "matrix has missing values"));
             }
             let mut cl_scores = vec![vec![0.0; p_tot]; n_clust];
-            for (gi, sc) in fit.panel_scores.iter().enumerate() {
+            for (gi, columns, scores) in panel_design.scores_by_panel(&fit.panel_scores) {
                 if let Some(dst) = cl_scores.get_mut(panel_cluster[gi]) {
-                    for j in 0..p_tot {
-                        dst[j] += sc[j];
+                    for (&j, score) in columns.iter().chain(&[px, px + 1]).zip(scores) {
+                        dst[j] += score;
                     }
                 }
             }
@@ -829,11 +1004,9 @@ pub(crate) fn exec_xtreg_mle(
 
     // `predict` takes the panel mean residual for the effect, without shrinkage.
     let (mut panel_ids, mut u_effects) = (Vec::new(), Vec::new());
+    let xb = fitted(&x_orig, &fit.b);
     for g in &panels {
-        let resid = |&row: &usize| {
-            let xr = &x_orig[row * px..(row + 1) * px];
-            y[row] - xr.iter().zip(&fit.b).map(|(x, b)| x * b).sum::<f64>()
-        };
+        let resid = |&row: &usize| y[row] - xb[row];
         panel_ids.push(g.key_val);
         u_effects.push(g.rows.iter().map(resid).sum::<f64>() / g.t_f);
     }
@@ -946,4 +1119,216 @@ pub(crate) fn exec_xtreg_mle(
         anova_state: None,
     };
     result.publish_owned_with_display(session, level, display)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The likelihood with a loop over the rows, over all regressors and over all pairs of them.
+    fn plain(
+        x: &[f64],
+        y: &[f64],
+        panels: &[PanelGroup],
+        b: &[f64],
+        (sigma_u, sigma_e): (f64, f64),
+    ) -> (f64, Vec<f64>, Vec<Vec<f64>>) {
+        let (px, p_tot) = (b.len(), b.len() + 2);
+        let (v_u, v_e) = (sigma_u * sigma_u, sigma_e * sigma_e);
+        let inv_ve = 1.0 / v_e;
+        let (mut ll, mut neg_h, mut scores) = (0.0, vec![0.0; p_tot * p_tot], Vec::new());
+        for g in panels {
+            let (t, wg) = (g.t_f, g.weight);
+            let d_i = v_e + t * v_u;
+            let mut mean = vec![0.0; px];
+            let mut resid = Vec::new();
+            for &row in &g.rows {
+                let mut xb = 0.0;
+                for j in 0..px {
+                    xb += x[row * px + j] * b[j];
+                    mean[j] += x[row * px + j];
+                }
+                resid.push(y[row] - xb);
+            }
+            mean.iter_mut().for_each(|mean| *mean *= 1.0 / t);
+            let mut rbar = 0.0;
+            resid.iter().for_each(|r| rbar += r);
+            rbar *= 1.0 / t;
+
+            let mut sc = vec![0.0; p_tot];
+            let mut ssw = 0.0;
+            for (r, &row) in resid.iter().zip(&g.rows) {
+                let rw = r - rbar;
+                ssw += rw * rw;
+                for j in 0..px {
+                    let xw = x[row * px + j] - mean[j];
+                    sc[j] += xw * rw;
+                    for k in 0..=j {
+                        neg_h[j * p_tot + k] += wg * inv_ve * xw * (x[row * px + k] - mean[k]);
+                    }
+                }
+            }
+            for j in 0..px {
+                for k in 0..=j {
+                    neg_h[j * p_tot + k] += wg * t / d_i * mean[j] * mean[k];
+                }
+                neg_h[px * p_tot + j] += wg * 2.0 * sigma_u * t * t * rbar / (d_i * d_i) * mean[j];
+                neg_h[(px + 1) * p_tot + j] += wg * 2.0 * sigma_e * inv_ve * inv_ve * sc[j]
+                    + wg * 2.0 * sigma_e * t * rbar / (d_i * d_i) * mean[j];
+                sc[j] = sc[j] * inv_ve + t * rbar / d_i * mean[j];
+            }
+            let between = t * rbar * rbar / d_i;
+            let constants = d_i.ln() + (t - 1.0) * v_e.ln() + t * (2.0 * PI).ln();
+            // Only the sums over regressors are of interest here; the rest is compared to 1e-12.
+            ll -= 0.5 * wg * (ssw * inv_ve + between + constants);
+            sc[px] = sigma_u * (t / d_i) * (between - 1.0);
+            sc[px + 1] = sigma_e * ((ssw * inv_ve - (t - 1.0)) * inv_ve + (between - 1.0) / d_i);
+            sc.iter_mut().for_each(|sc| *sc *= wg);
+            scores.push(sc);
+        }
+        (ll, neg_h, scores)
+    }
+
+    /// Dummies that most panels do not have, sorted and unsorted rows, panels of one row, a regressor
+    /// of zeros and one that is constant within the panels.
+    fn design(n: usize, px: usize, panel: impl Fn(usize) -> usize) -> (Vec<f64>, Vec<PanelGroup>) {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut draw = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        };
+        let mut x = Vec::new();
+        for i in 0..n {
+            for j in 0..px {
+                x.push(match j {
+                    0 => 1e3 * draw(),
+                    1 => 0.0,
+                    2 => panel(i) as f64 * 0.1,
+                    3 => -0.0 * draw().abs(),
+                    _ if j == px - 1 => 1.0,
+                    _ => f64::from(u8::from(i * 7 % (px - 4) == j - 4)),
+                });
+            }
+        }
+        let mut panels: Vec<PanelGroup> = Vec::new();
+        for i in 0..n {
+            let key_val = panel(i) as f64;
+            let at = panels.iter().position(|g| g.key_val == key_val);
+            let at = at.unwrap_or_else(|| {
+                panels.push(PanelGroup {
+                    key_val,
+                    rows: Vec::new(),
+                    weight: 1.0 + draw(),
+                    t_f: 0.0,
+                    counted: true,
+                });
+                panels.len() - 1
+            });
+            panels[at].rows.push(i);
+            panels[at].t_f += 1.0;
+        }
+        (x, panels)
+    }
+
+    #[test]
+    fn likelihood_has_the_bits_of_a_loop_over_all_pairs_of_regressors() {
+        let close =
+            |a: f64, b: f64| a == b || (a - b).abs() <= 1e-12 * b.abs() || a.is_nan() && b.is_nan();
+        let (small, large) = ((60, 7), (600, 61));
+        for ((n, px), panel) in [
+            (small, (|i| i / 3) as fn(usize) -> usize),
+            (small, |i| i % 9),
+            (small, |i| if i < 20 { i } else { 20 + i / 11 }),
+            (large, |i| i / 5),
+            (large, |i| i * i % 97),
+            (large, |_| 0),
+        ] {
+            let (x, panels) = design(n, px, panel);
+            let y: Vec<f64> = (0..n).map(|i| x[i * px] * 0.3 + (i % 13) as f64).collect();
+            let design = PanelDesign::new(&x, &y, &panels);
+            let beta = |j: usize| (j as f64 * 0.7).sin();
+            let b: Vec<f64> = (0..px).map(beta).collect();
+            let mut missing = b.clone();
+            missing[1] = f64::INFINITY;
+            let mut large = b.clone();
+            large[4] = 1e200;
+            for (b, sigmas) in [
+                (&b, (0.7, 1.3)),
+                (&b, (0.0, 1.0)),
+                (&b, (0.5, 0.0)),
+                (&b, (f64::NAN, 1.0)),
+                (&b, (1e-170, 1e-170)),
+                (&large, (0.7, 1.3)),
+                (&missing, (0.7, 1.3)),
+            ] {
+                let (ll, neg_h, scores) = plain(&x, &y, &panels, b, sigmas);
+                for threads in [1, 4] {
+                    let found = design.evaluate(b, sigmas.0, sigmas.1, threads);
+                    let case = format!("{n} rows, {px} regressors, {sigmas:?}, {}", b[1]);
+                    assert!(close(found.ll, ll), "{case}");
+                    let p_tot = px + 2;
+                    for j in 0..p_tot {
+                        for k in 0..=j.min(px - 1) {
+                            let (cell, wanted) = (found.neg_h[j * p_tot + k], neg_h[j * p_tot + k]);
+                            let same = cell.to_bits() == wanted.to_bits();
+                            assert!(same || cell.is_nan() && wanted.is_nan(), "{case}: {j}, {k}");
+                            assert_eq!(cell.to_bits(), found.neg_h[k * p_tot + j].to_bits());
+                        }
+                    }
+                    if !scores.iter().flatten().all(|v| v.is_finite()) {
+                        continue;
+                    }
+                    let mut sums = vec![0.0; p_tot];
+                    for (g, columns, own) in design.scores_by_panel(&found.panel_scores) {
+                        let mut all = vec![0.0; p_tot];
+                        for (&j, score) in columns.iter().chain(&[px, px + 1]).zip(own) {
+                            all[j] = *score;
+                            sums[j] += score;
+                        }
+                        assert_eq!(all[..px], scores[g][..px], "{case}: panel {g}");
+                        assert!(
+                            close(all[px], scores[g][px]) && close(all[px + 1], scores[g][px + 1])
+                        );
+                    }
+                    assert_eq!(sums, found.score, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn regressors_are_left_out_only_where_they_are_zero() {
+        let (x, panels) = design(600, 61, |i| i / 5);
+        let y = vec![1.0; 600];
+        let design = PanelDesign::new(&x, &y, &panels);
+        let blocks = &design.blocks;
+        assert!(blocks.iter().all(|block| block.columns.len() <= 8));
+        let last = blocks.iter().map(|block| block.panels.end).max();
+        assert_eq!((blocks[0].panels.start, last), (0, Some(panels.len())));
+        for block in blocks {
+            for g in &panels[block.panels.clone()] {
+                for (at, x) in g
+                    .rows
+                    .iter()
+                    .flat_map(|&row| (row * 61..).zip(&x[row * 61..][..61]))
+                {
+                    assert!(*x == 0.0 || block.columns.contains(&(at % 61)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fitted_adds_the_products_in_the_order_of_the_columns() {
+        let (x, _) = design(37, 9, |i| i);
+        let b: Vec<f64> = (0..9).map(|j| (j as f64).cos() * 1e3).collect();
+        let wanted: Vec<f64> = x
+            .chunks_exact(9)
+            .map(|x| x.iter().zip(&b).map(|(x, b)| x * b).sum())
+            .collect();
+        let bits = |v: &[f64]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&fitted(&x, &b)), bits(&wanted));
+    }
 }

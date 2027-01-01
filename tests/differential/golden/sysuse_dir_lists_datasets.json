@@ -1,0 +1,170 @@
+{
+  "schema_version": 1,
+  "case_id": "sysuse_dir_lists_datasets",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {
+      "scalar(every)": {
+        "kind": "string",
+        "value": "1plus.dta ZZboth.dta Zmango.dta _und.dta bwrong.dta clet.dta zbfirst.dta zfirst.dta zmy_data.dta \"zz with space.dta\" zzdup.dta"
+      },
+      "scalar(every_quotes)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(every_starts)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(left0)": {
+        "kind": "string",
+        "value": "0"
+      },
+      "scalar(left1)": {
+        "kind": "string",
+        "value": "0"
+      },
+      "scalar(left2)": {
+        "kind": "string",
+        "value": "0"
+      },
+      "scalar(left3)": {
+        "kind": "string",
+        "value": "0"
+      },
+      "scalar(left4)": {
+        "kind": "string",
+        "value": "0"
+      },
+      "scalar(left5)": {
+        "kind": "string",
+        "value": "0"
+      },
+      "scalar(left6)": {
+        "kind": "string",
+        "value": "0"
+      },
+      "scalar(left7)": {
+        "kind": "string",
+        "value": "0"
+      },
+      "scalar(left8)": {
+        "kind": "string",
+        "value": "8"
+      },
+      "scalar(left9)": {
+        "kind": "string",
+        "value": "8"
+      },
+      "scalar(more)": {
+        "kind": "string",
+        "value": "\"1plus.dta\" \"ZZboth.dta\" \"Zmango.dta\" \"bwrong.dta\" \"clet.dta\" \"slet.dta\" \"swin.dta\" \"zbfirst.dta\" \"zfirst.dta\" \"zz with space.dta\" \"zzdup.dta\""
+      },
+      "scalar(plain)": {
+        "kind": "string",
+        "value": "\"1plus.dta\" \"ZZboth.dta\" \"Zmango.dta\" \"bwrong.dta\" \"clet.dta\" \"zbfirst.dta\" \"zfirst.dta\" \"zz with space.dta\" \"zzdup.dta\""
+      },
+      "scalar(plain_macros)": {
+        "kind": "string",
+        "value": "files"
+      },
+      "scalar(plain_quotes)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(plain_starts)": {
+        "kind": "float",
+        "value": 1.0
+      },
+      "scalar(rc0)": {
+        "kind": "float",
+        "value": 198.0
+      },
+      "scalar(rc1)": {
+        "kind": "float",
+        "value": 198.0
+      },
+      "scalar(rc2)": {
+        "kind": "float",
+        "value": 198.0
+      },
+      "scalar(rc3)": {
+        "kind": "float",
+        "value": 101.0
+      },
+      "scalar(rc4)": {
+        "kind": "float",
+        "value": 601.0
+      },
+      "scalar(rc5)": {
+        "kind": "float",
+        "value": 601.0
+      },
+      "scalar(rc6)": {
+        "kind": "float",
+        "value": 601.0
+      },
+      "scalar(rc7)": {
+        "kind": "float",
+        "value": 601.0
+      },
+      "scalar(rc8)": {
+        "kind": "float",
+        "value": 198.0
+      },
+      "scalar(rc9)": {
+        "kind": "float",
+        "value": 198.0
+      },
+      "scalar(same_changed)": {
+        "kind": "float",
+        "value": 0.0
+      },
+      "scalar(same_n)": {
+        "kind": "float",
+        "value": 2.0
+      }
+    },
+    "matrices": {},
+    "sample": null,
+    "dataset": {
+      "dataset_label": null,
+      "n_obs": 2,
+      "variables": [
+        {
+          "name": "x",
+          "storage_type": {
+            "kind": "float"
+          },
+          "label": null,
+          "display_format": "%9.0g",
+          "value_label_name": null,
+          "values": [
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "finite",
+                "value": 1.0
+              }
+            },
+            {
+              "kind": "numeric",
+              "value": {
+                "kind": "missing",
+                "value": "."
+              }
+            }
+          ]
+        }
+      ],
+      "value_labels": {},
+      "characteristics": [],
+      "sort_keys": [],
+      "unordered_tie_keys": null
+    },
+    "stdout": "Number of observations (_N) was 0, now 1.\n  [1]  (BASE)      \"/usr/local/stata19/ado/base/\"\n  [2]  (SITE)      \"/usr/local/ado/\"\n  [3]              \".\"\n  [4]  (PERSONAL)  \"~/ado/personal/\"\n  [5]  (PLUS)      \"~/ado/plus/\"\n  [6]  (OLDPLACE)  \"~/ado/\"\n  [7]              \"adoplus\"\n  [1]  (BASE)      \"/usr/local/stata19/ado/base/\"\n  [2]  (SITE)      \"/usr/local/ado/\"\n  [3]              \".\"\n  [4]  (PERSONAL)  \"~/ado/personal/\"\n  [5]  (PLUS)      \"~/ado/plus/\"\n  [6]  (OLDPLACE)  \"~/ado/\"\n  [7]              \"adoplus\"\n  [8]              \"extra\"\n",
+    "output_files": {},
+    "completed": true
+  }
+}

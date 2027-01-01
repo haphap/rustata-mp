@@ -11,7 +11,8 @@ use crate::dataset::{
     StataStorageType, StataVariable,
 };
 use crate::runtime::expr::{
-    BoundEvalCtx, BoundNumExpr, ByGroupContext, ColumnView, FLAT_BLOCK_LEN, PreparedCols, RowBlock,
+    BoundEvalCtx, BoundNumExpr, ByGroupContext, ColumnView, FLAT_BLOCK_LEN, FlatChunk,
+    PreparedCols, RowBlock,
 };
 
 /// From this number of rows on, several threads write a constant faster than one.
@@ -64,7 +65,7 @@ impl Changes {
     fn write<P: PackedNum>(&mut self, cell: &mut P, new: P) {
         let changed = new != *cell;
         self.all += usize::from(changed);
-        self.to_missing += usize::from(changed && new.is_missing());
+        self.to_missing += usize::from(changed & new.is_missing());
         *cell = new;
     }
 
@@ -125,14 +126,18 @@ macro_rules! cell {
     };
 }
 cell!(PackedDouble, Double, true, PackedDouble::from_raw);
-cell!(PackedFloat, Float, true, |value| unpacked(value)
-    .to_packed_float());
-cell!(PackedLong, Long, false, |value| unpacked(value)
-    .to_packed_long());
-cell!(PackedInt, Int, false, |value| unpacked(value)
-    .to_packed_int());
-cell!(PackedByte, Byte, false, |value| unpacked(value)
-    .to_packed_byte());
+cell!(PackedFloat, Float, true, |value| {
+    PackedDouble::from_raw(value).to_packed_float()
+});
+cell!(PackedLong, Long, false, |value| {
+    PackedDouble::from_raw(value).to_packed_long()
+});
+cell!(PackedInt, Int, false, |value| {
+    PackedDouble::from_raw(value).to_packed_int()
+});
+cell!(PackedByte, Byte, false, |value| {
+    PackedDouble::from_raw(value).to_packed_byte()
+});
 
 /// `replace` of one column.
 pub(super) struct Replacement<'a> {
@@ -159,12 +164,12 @@ impl Replacement<'_> {
             && self.expr.packed_is_exact()
             && self.beside.n_obs < FILL_IN_PARALLEL
         {
-            for_each_selection_chunk(selection, |rows| {
+            for_each_selection_chunk(selection, self.expr.whole_from(), |rows| {
                 self.fill_block(target, number, &rows, &mut changes);
             });
         } else if !self.run_in_parallel(target, selection, &mut changes) {
             if self.expr.references_col(self.beside.target_idx) {
-                for_each_selection_chunk(selection, |rows| {
+                for_each_selection_chunk(selection, self.expr.whole_from(), |rows| {
                     self.replace_block(target, None, &rows, &mut changes);
                 });
             } else {
@@ -174,12 +179,53 @@ impl Replacement<'_> {
                     ctx: &ctx,
                     prep: &prep,
                 };
-                for_each_selection_chunk(selection, |rows| {
+                for_each_selection_chunk(selection, self.expr.whole_from(), |rows| {
                     self.replace_block(target, Some(&source), &rows, &mut changes);
                 });
             }
         }
         (changes.all, changes.to_missing)
+    }
+
+    /// [`Self::run`] for those rows of `selection` where `condition` holds. It reads the old value
+    /// of its own row. Also returns whether there is such a row.
+    pub(super) fn run_where(
+        &self,
+        target: &mut ColumnData,
+        selection: &RowSelection,
+        condition: &BoundNumExpr,
+    ) -> (usize, usize, bool) {
+        let mut changes = Changes::default();
+        let mut any = false;
+        let whole_from = self.expr.whole_from();
+        let mut values = [0.0; FLAT_BLOCK_LEN];
+        let mut flags = [false; FLAT_BLOCK_LEN];
+        let mut places = [0; FLAT_BLOCK_LEN];
+        for_each_selection_chunk(selection, usize::MAX, |rows| {
+            let ctx = self.beside.ctx(Some(target));
+            let prep = condition.prepare_cols(&ctx);
+            let values = condition.eval_row_block(&prep, &ctx, None, &rows, &mut values);
+            for (flag, &value) in flags.iter_mut().zip(values) {
+                *flag = value != 0.0;
+            }
+            let flags = &flags[..values.len()];
+            let rows = match rows.places() {
+                FlatChunk::Contig(first) => RowBlock::of(first, flags, whole_from, &mut places),
+                FlatChunk::Rows(rows) => {
+                    let mut taken = 0;
+                    for (&row, &on) in rows.iter().zip(flags) {
+                        places[taken] = row;
+                        taken += usize::from(on);
+                    }
+                    RowBlock::Rows(&places[..taken])
+                }
+            };
+            if rows.len() > 0 {
+                any = true;
+                self.replace_block(target, None, &rows, &mut changes);
+            }
+        });
+        (changes.all, changes.to_missing, any)
     }
 
     /// The same number for all of the `rows`.
@@ -196,17 +242,14 @@ impl Replacement<'_> {
             ColumnData::Long(_) => PackedLong::holds(number),
             _ => true,
         };
-        let first = match *rows {
-            RowBlock::Contig(start, len) => (len > 0).then_some(start),
-            RowBlock::Rows(rows) => rows.first().copied(),
-        };
-        if self.promote
-            && !holds
-            && let Some(first) = first
-        {
-            // The column gets another type.
-            let Changes { all, to_missing } = changes;
-            replace_numeric_cell_in_place(target, first, number, all, to_missing);
+        if self.promote && !holds {
+            let mut first = None;
+            rows.for_each_row(|row| first = first.or(Some(row)));
+            if let Some(first) = first {
+                // The column gets another type.
+                let Changes { all, to_missing } = changes;
+                replace_numeric_cell_in_place(target, first, number, all, to_missing);
+            }
         }
         let number = number.to_packed_double().raw();
         match target {
@@ -240,15 +283,11 @@ impl Replacement<'_> {
             return;
         }
         // One of the values does not fit, so that the column gets another type at that row.
-        let mut one_row = |row: usize| {
+        rows.for_each_row(|row| {
             let value = self.expr.eval_pure(&self.beside.ctx(Some(target)), row);
             let Changes { all, to_missing } = changes;
             replace_numeric_cell_in_place(target, row, value, all, to_missing);
-        };
-        match *rows {
-            RowBlock::Contig(start, len) => (start..start + len).for_each(&mut one_row),
-            RowBlock::Rows(rows) => rows.iter().copied().for_each(&mut one_row),
-        }
+        });
     }
 
     /// Writes nothing and returns `false` if one of the values does not fit.
@@ -291,15 +330,11 @@ impl Replacement<'_> {
         let any_fits = P::FLOATING || !self.promote;
         if any_fits || self.expr.packed_is_exact() {
             let values = (self.expr).eval_row_block(source.prep, source.ctx, None, rows, values);
-            let fits = any_fits || values.iter().all(|&value| P::holds(unpacked(value)));
+            let fits = any_fits || rows.count(values, |value| !P::holds(unpacked(value))) == 0;
             return fits.then_some(values);
         }
         for (place, value) in values.iter_mut().enumerate().take(rows.len()) {
-            let row = match *rows {
-                RowBlock::Contig(start, _) => start + place,
-                RowBlock::Rows(rows) => rows[place],
-            };
-            let number = self.expr.eval_pure(source.ctx, row);
+            let number = (self.expr).eval_pure(source.ctx, rows.places().row_at(place));
             if !P::holds(number) {
                 return None;
             }
@@ -319,20 +354,10 @@ fn write_values<P: Cell>(
     changes: &mut Changes,
 ) {
     let mut counted = Changes::default();
-    match *rows {
-        // An empty block may stand behind the last cell.
-        _ if values.is_empty() => {}
-        RowBlock::Contig(start, len) => {
-            for (cell, &value) in cells[start - base..][..len].iter_mut().zip(values) {
-                counted.write(cell, P::from_packed(value));
-            }
-        }
-        RowBlock::Rows(rows) => {
-            for (&row, &value) in rows.iter().zip(values) {
-                counted.write(&mut cells[row - base], P::from_packed(value));
-            }
-        }
-    }
+    rows.zip_cells(cells, base, values, |cell, value, on| {
+        let new = P::from_packed(value);
+        counted.write(cell, if on { new } else { *cell });
+    });
     changes.all += counted.all;
     changes.to_missing += counted.to_missing;
 }
@@ -347,19 +372,10 @@ fn fill_cells<P: Cell>(
 ) {
     let (cells, new) = (P::cells(target), P::from_packed(number));
     let mut counted = Changes::default();
-    match *rows {
-        RowBlock::Contig(_, 0) => {}
-        RowBlock::Contig(start, len) => {
-            for cell in &mut cells[start..start + len] {
-                counted.write(cell, new);
-            }
-        }
-        RowBlock::Rows(rows) => {
-            for &row in rows {
-                counted.write(&mut cells[row], new);
-            }
-        }
-    }
+    let values = [0.0; FLAT_BLOCK_LEN];
+    rows.zip_cells(cells, 0, &values[..rows.len()], |cell, _, on| {
+        counted.write(cell, if on { new } else { *cell });
+    });
     changes.all += counted.all;
     changes.to_missing += counted.to_missing;
 }
@@ -406,11 +422,13 @@ mod parallel {
             selection: &RowSelection,
             changes: &mut Changes,
         ) -> bool {
-            let Some(mut rows) = selection.dense() else {
+            let Some(mut rows) = selection.dense(self.expr.whole_from()) else {
                 return false;
             };
             let end = rows.end;
-            if self.threads <= 1 || rows.span() < PARALLEL_EXPR_THRESHOLD {
+            if self.threads <= 1
+                || !crate::parallel::is_worth_threads(rows.span(), PARALLEL_EXPR_THRESHOLD)
+            {
                 return false;
             }
             let mut places = [0; FLAT_BLOCK_LEN];
@@ -527,9 +545,7 @@ mod parallel {
                         let pairs = cells.iter_mut().zip(new);
                         if let Some(mask) = rows.mask {
                             for ((cell, &new), &on) in pairs.zip(&mask[base..]) {
-                                if on {
-                                    changes.write(cell, new);
-                                }
+                                changes.write(cell, if on { new } else { *cell });
                             }
                         } else {
                             pairs.for_each(|(cell, &new)| changes.write(cell, new));

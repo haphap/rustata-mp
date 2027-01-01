@@ -8,17 +8,21 @@
 
 pub(crate) mod stata_vce;
 
+use std::ops::Range;
+use std::sync::Arc;
+
 use rayon::prelude::*;
 
-use crate::absorber::SolveOpts;
+use crate::absorber::{FeCoefs, SolveOpts};
 use crate::api::{Ctx, EstResult, Layout, NamedMat, Spec, Vce, WeightKind};
-use crate::dof::{self, Dof};
+use crate::columns::Columns;
+use crate::dof::Dof;
 use crate::error::RfError;
 use crate::fe_recovery;
 use crate::par::{self, CHUNK, Pool};
 use crate::session::Session;
 use crate::stats::{self, ColStats};
-use crate::vcov::{self, ClusterCodes, INVSYM_TOL};
+use crate::vcov::{self, ClusterCodes, INVSYM_TOL, Rows};
 
 /// Regressor status codes of [`EstResult::status`].
 pub(crate) const STATUS_OK: u8 = 0;
@@ -178,6 +182,57 @@ pub(crate) fn shift_constant(m: &[f64], msize: usize, xbar: &[f64]) -> Vec<f64> 
     out
 }
 
+/// What an OLS needs besides its columns ([`Session::start_ols`]).
+pub(crate) struct Start {
+    pub w: Arc<Weights>,
+    vce: Vce,
+    kplan: Option<stata_vce::KernelPlan>,
+    dof: Dof,
+}
+
+/// The residualized columns of an OLS, the outcome first, and the statistics of the raw ones.
+pub(crate) struct Solved<'a> {
+    pub columns: Columns<'a>,
+    pub stats: ColStats,
+    /// Their products and their sums of squares, as [`stats::gram`] gives them.
+    pub gram: (Vec<f64>, Vec<f64>),
+    pub iterations: usize,
+    pub coefs: Option<FeCoefs>,
+}
+
+/// The design rows of the variance: the columns `xs` plus `shift`, then 1 if there is a constant.
+/// `score(i)` is the multiplier of row `i`.
+struct Design<'a, S> {
+    xs: &'a Columns<'a>,
+    shift: &'a [f64],
+    constant: bool,
+    score: S,
+}
+
+impl<S: Fn(usize) -> f64 + Sync> Rows for Design<'_, S> {
+    fn row(&self, i: usize, a: &mut [f64]) -> f64 {
+        self.xs.pieces(i, |first, x| {
+            for ((a, x), m) in a[first..].iter_mut().zip(x).zip(&self.shift[first..]) {
+                *a = x + m;
+            }
+        });
+        if self.constant {
+            a[self.xs.len()] = 1.0;
+        }
+        (self.score)(i)
+    }
+
+    fn rows(&self, range: Range<usize>, a: &mut [f64], s: &mut [f64]) {
+        let k = self.xs.len();
+        let m = k + usize::from(self.constant);
+        self.xs.shifted(range.clone(), self.shift, a, m);
+        if self.constant {
+            a.iter_mut().skip(k).step_by(m).for_each(|a| *a = 1.0);
+        }
+        s.iter_mut().zip(range).for_each(|(s, i)| *s = (self.score)(i));
+    }
+}
+
 impl Session {
     /// OLS on `rows` (N x R row-major in [`Session::row_order`], layout `[y, x...]`).
     pub fn ols(&mut self, rows: Vec<f64>, lay: &Layout, s: &Spec, ctx: &Ctx) -> Result<EstResult, RfError> {
@@ -190,49 +245,66 @@ impl Session {
         par::with_pool(par::threads_for(ctx.threads, self.n()), |pool| self.ols_in_pool(rows, lay.nx, s, ctx, pool))?
     }
 
-    fn ols_in_pool(
-        &mut self,
-        mut rows: Vec<f64>,
-        nx: usize,
-        s: &Spec,
-        ctx: &Ctx,
-        pool: &Pool,
-    ) -> Result<EstResult, RfError> {
-        let n = self.n();
-        let mut t = crate::timing::Instant::now();
+    pub(crate) fn ols_in_pool(&mut self, mut rows: Vec<f64>, nx: usize, s: &Spec, ctx: &Ctx, pool: &Pool) -> Result<EstResult, RfError> {
         let r = 1 + nx;
-        let has_intercept = self.has_intercept();
-        let report_constant = has_intercept && !s.noconstant;
-        let w = Weights::new(self.weight_kind, self.weights.as_deref(), self.absorber.row_order(), pool)?;
-        let big_n = w.n;
+        let start = self.start_ols(s, false, ctx, pool)?;
+        let mut t = crate::timing::Instant::now();
+        // Pass A: raw column statistics.
+        let stats = stats::col_stats(&rows, r, start.w.raw.as_deref(), pool);
+        ctx.check()?;
+        crate::solve::log_phase(ctx, &mut t, "ols: pass A");
+        // Residualize every column against the fixed effects.
+        let info = self.absorber.residualize(&mut rows, r, &self.solve_opts(s), None, pool, ctx)?;
+        ctx.check()?;
+        // Pass B: weighted Gram of the residualized columns.
+        let mut t = crate::timing::Instant::now();
+        let gram = stats::gram(&rows, r, start.w.wv.as_deref(), pool);
+        crate::solve::log_phase(ctx, &mut t, "ols: pass B");
+        let solved = Solved { columns: Columns::of_block(&rows, r), stats, gram, iterations: info.iterations, coefs: info.coefs };
+        self.finish_ols(start, solved, s, ctx, pool)
+    }
+
+    /// The options of the solve that an OLS with `s` needs.
+    pub(crate) fn solve_opts(&self, s: &Spec) -> SolveOpts {
+        let want_coefs = s.want_d || (s.want_fe && self.terms.iter().any(|t| t.save));
+        SolveOpts { tol: s.tol, maxiter: s.maxiter, want_coefs }
+    }
+
+    /// The part of an OLS that depends on none of its columns. With `keep_weights` the weights stay
+    /// in the session for the next one.
+    pub(crate) fn start_ols(&mut self, s: &Spec, keep_weights: bool, ctx: &Ctx, pool: &Pool) -> Result<Start, RfError> {
+        let mut t = crate::timing::Instant::now();
+        let w = match &self.known_weights {
+            Some(w) => Arc::clone(w),
+            None => Arc::new(Weights::new(self.weight_kind, self.weights.as_deref(), self.absorber.row_order(), pool)?),
+        };
+        self.known_weights = keep_weights.then(|| Arc::clone(&w));
         let vce = effective_vce(&self.vce, w.kind);
         // Kernel VCEs are validated against the sample before any heavy work.
-        let mut kplan = match &vce {
+        let kplan = match &vce {
             Vce::Kernel(kv) => Some(stata_vce::KernelPlan::new(kv, &self.vdata, w.kind, self.absorber.row_order(), pool)?),
             _ => None,
         };
         // Degrees of freedom do not depend on the data columns.
-        let dof: Dof = dof::estimate_dof(&self.terms, &self.clusters, n, &s.dof, s.want_groupvar, false, pool);
+        let dof = self.dof(&s.dof, s.want_groupvar, pool);
         ctx.check()?;
         crate::solve::log_phase(ctx, &mut t, "ols: weights+dof");
+        Ok(Start { w, vce, kplan, dof })
+    }
 
-        // Pass A: raw column statistics.
-        let cs = stats::col_stats(&rows, r, w.raw.as_deref(), pool);
+    /// The OLS of the first of the solved columns on the others.
+    pub(crate) fn finish_ols(&self, start: Start, solved: Solved, s: &Spec, ctx: &Ctx, pool: &Pool) -> Result<EstResult, RfError> {
+        let Start { w, vce, mut kplan, dof } = start;
+        let Solved { columns, stats: cs, gram: (mut g, ss_res), iterations, coefs } = solved;
+        let n = self.n();
+        let r = columns.len();
+        let nx = r - 1;
+        let has_intercept = self.has_intercept();
+        let report_constant = has_intercept && !s.noconstant;
+        let big_n = w.n;
         let tss_all = tss_of(&cs, &w, has_intercept);
         let sd = &cs.sd;
-        ctx.check()?;
-        crate::solve::log_phase(ctx, &mut t, "ols: pass A");
-
-        // Residualize every column against the fixed effects.
-        let want_coefs = s.want_d || (s.want_fe && self.terms.iter().any(|t| t.save));
-        let opts = SolveOpts { tol: s.tol, maxiter: s.maxiter, want_coefs };
-        let info = self.absorber.residualize(&mut rows, r, &opts, None, pool, ctx)?;
-        ctx.check()?;
         let mut t = crate::timing::Instant::now();
-
-        // Pass B: weighted Gram of the residualized columns.
-        let (mut g, ss_res) = stats::gram(&rows, r, w.wv.as_deref(), pool);
-        crate::solve::log_phase(ctx, &mut t, "ols: pass B");
 
         // Collinearity, stage 1 (with the fixed effects).
         let ctol = collinear_tol(s.tol);
@@ -241,7 +313,6 @@ impl Session {
         let y_absorbed = nx >= 1 && absorbed[0];
         if y_absorbed {
             // reghdfe zeroes the partialled-out depvar so tss_within, ll and ll_0 are exact.
-            pool.install(|| rows.par_chunks_mut(r).for_each(|row| row[0] = 0.0));
             for j in 0..r {
                 g[j] = 0.0;
                 g[j * r] = 0.0;
@@ -274,32 +345,25 @@ impl Session {
 
         // Pass C: residuals e = y~ - X~beta (materialized only when needed) and rss = sum w_v e^2.
         let need_e = s.want_resid || !matches!(vce, Vce::Unadjusted);
-        let resid_of = |i: usize| -> f64 {
-            let row = &rows[i * r..(i + 1) * r];
-            let mut e = row[0];
-            for (a, &j) in kept.iter().enumerate() {
-                e -= beta[a] * row[j];
+        let xs = columns.select(&kept);
+        let residuals = |range: std::ops::Range<usize>, e: &mut [f64]| {
+            if y_absorbed {
+                e.fill(0.0);
+            } else {
+                e.iter_mut().zip(columns.column(0, range.clone())).for_each(|(e, y)| *e = y);
             }
-            e
+            xs.subtract_fit(range, &beta, e);
         };
         let e: Option<Vec<f64>> = if need_e {
-            let mut e = par::alloc_uninit::<f64>(n)?;
+            let mut e = par::alloc_par(n, 0.0, pool)?;
             if n <= CHUNK || pool.threads() <= 1 {
-                for (i, v) in e.iter_mut().enumerate() {
-                    v.write(resid_of(i));
-                }
+                residuals(0..n, &mut e);
             } else {
                 pool.install(|| {
-                    e.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, ec)| {
-                        let base = ci * CHUNK;
-                        for (j, v) in ec.iter_mut().enumerate() {
-                            v.write(resid_of(base + j));
-                        }
-                    })
+                    e.par_chunks_mut(CHUNK).enumerate().for_each(|(c, ec)| residuals(c * CHUNK..c * CHUNK + ec.len(), ec));
                 });
             }
-            // SAFETY: every slot of `0..n` was written above.
-            Some(unsafe { par::assume_init(e) })
+            Some(e)
         } else {
             None
         };
@@ -313,8 +377,17 @@ impl Session {
         let rss = match e.is_none().then(rss_gram) {
             Some(v) if v.is_finite() && v > 1e-6 * g[0] => v,
             _ => par::sum_chunks(pool, n, CHUNK, 1, |range, acc| {
-                for i in range {
-                    let ei = e.as_ref().map_or_else(|| resid_of(i), |e| e[i]);
+                let own;
+                let e = match &e {
+                    Some(e) => &e[range.clone()],
+                    None => {
+                        let mut e = vec![0.0; range.len()];
+                        residuals(range.clone(), &mut e);
+                        own = e;
+                        &own
+                    }
+                };
+                for (i, ei) in range.zip(e) {
                     acc[0] += w.wv(i) * ei * ei;
                 }
             })[0],
@@ -344,15 +417,7 @@ impl Session {
         // Raw-scale design row a_i = (x~_i + xbar if constant, 1 if constant); `scale` converts a raw
         // meat to the standardized one: M_s(a,b) = M(a,b) / (sc_a*sc_b*sd_y^2).
         let xbar: Vec<f64> = kept.iter().map(|&j| cs.wmean[j]).collect();
-        let fill_row = |i: usize, a: &mut [f64]| {
-            let row = &rows[i * r..(i + 1) * r];
-            for (p, &j) in kept.iter().enumerate() {
-                a[p] = row[j] + if report_constant { xbar[p] } else { 0.0 };
-            }
-            if report_constant {
-                a[k] = 1.0;
-            }
-        };
+        let shift: Vec<f64> = xbar.iter().map(|&m| if report_constant { m } else { 0.0 }).collect();
         let sc: Vec<f64> = kept.iter().map(|&j| sd[j]).chain(report_constant.then_some(1.0)).collect();
         let standardize_meat = |m: &mut [f64]| {
             for a in 0..msize {
@@ -374,25 +439,21 @@ impl Session {
         if msize > 0 {
             let e = e.as_deref();
             let res_e = |i: usize| e.map_or(0.0, |e| e[i]);
+            let rows = Design { xs: &xs, shift: &shift, constant: report_constant, score: |i| res_e(i) * w.wv(i) };
             match &vce {
                 Vce::Unadjusted => {
                     let adj = big_n / df_r;
                     v_s = bread.iter().map(|x| (rss_s / big_n) * adj * x).collect();
                 }
                 Vce::Robust => {
-                    let mut meat = vcov::robust_meat(n, msize, pool, |i, a| {
-                        fill_row(i, a);
-                        w.robust_mult(i, res_e(i))
-                    });
+                    let rows = Design { xs: &xs, shift: &shift, constant: report_constant, score: |i| w.robust_mult(i, res_e(i)) };
+                    let mut meat = vcov::robust_meat_of(n, msize, pool, &rows);
                     standardize_meat(&mut meat);
                     v_s = vcov::sandwich(&bread, &meat, msize, big_n / (big_n - df_a - df_m));
                 }
                 Vce::Cluster(_) => {
                     let dims: Vec<ClusterCodes> = self.clusters.iter().map(|c| ClusterCodes { codes: &c.codes, g: c.g }).collect();
-                    let mut meat = vcov::multiway_meat(&dims, row_order, msize, pool, |i, a| {
-                        fill_row(i, a);
-                        res_e(i) * w.wv(i)
-                    })?;
+                    let mut meat = vcov::multiway_meat_of(&dims, row_order, msize, pool, &rows)?;
                     standardize_meat(&mut meat);
                     v_s = vcov::sandwich(&bread, &meat, msize, q_cluster);
                     if self.clusters.len() > 1 && vcov::fix_psd(&mut v_s, msize, report_constant) {
@@ -400,10 +461,7 @@ impl Session {
                     }
                 }
                 Vce::Dkraay { bw, .. } => {
-                    let (mut meat, bw_used, dk_notes) = stata_vce::dkraay_reghdfe(&self.clusters[0], *bw, row_order, msize, pool, |i, a| {
-                        fill_row(i, a);
-                        res_e(i) * w.wv(i)
-                    })?;
+                    let (mut meat, bw_used, dk_notes) = stata_vce::dkraay_reghdfe(&self.clusters[0], *bw, row_order, msize, pool, |i, a| rows.row(i, a))?;
                     notes.extend(dk_notes);
                     standardize_meat(&mut meat);
                     // reghdfe: no nested adjustment.
@@ -417,15 +475,12 @@ impl Session {
                     // ivreghdfe on OLS: Z = X~ (no constant). The meat is taken on b_i = (x~_i, 1),
                     // psd0/psda act on the x~ block (ivreghdfe's S), then a_i = T b_i.
                     if plan.auto_pending {
-                        let f: Vec<f64> = (0..n).map(|i| res_e(i) * kept.iter().map(|&j| rows[i * r + j]).sum::<f64>()).collect();
+                        let f: Vec<f64> = (0..n).map(|i| res_e(i) * xs.row(i).sum::<f64>()).collect();
                         plan.resolve_auto(&f, big_n, pool);
                     }
                     let mut meat = plan.meat(1, msize, big_n, false, pool, |i, b| {
-                        let row = &rows[i * r..(i + 1) * r];
                         b[0] = res_e(i);
-                        for (p, &j) in kept.iter().enumerate() {
-                            b[1 + p] = row[j];
-                        }
+                        xs.pieces(i, |first, x| b[1 + first..][..x.len()].copy_from_slice(x));
                         if report_constant {
                             b[1 + k] = 1.0;
                         }
@@ -472,6 +527,7 @@ impl Session {
             }
             _ => {}
         }
+        crate::solve::log_phase(ctx, &mut t, "ols: standard errors");
         // Stata posts V only when it is exactly symmetric; some of the products above round
         // differently in the two triangles.
         vcov::make_symmetric(&mut v_s, msize);
@@ -540,7 +596,7 @@ impl Session {
         scal(&mut res, "r2_a", fit.r2_a);
         scal(&mut res, "r2_a_within", fit.r2_a_within);
         scal(&mut res, "sumweights", w.sumw);
-        scal(&mut res, "ic", info.iterations as f64);
+        scal(&mut res, "ic", iterations as f64);
         scal(&mut res, "converged", 1.0);
         scal(&mut res, "report_constant", f64::from(u8::from(report_constant)));
         if let Some((g_min, list)) = &n_clust {
@@ -573,8 +629,8 @@ impl Session {
             let e = e.as_deref().expect("residuals materialized when requested");
             res.resid = Some(fe_recovery::to_kept_order(e, row_order, pool)?);
         }
-        if want_coefs {
-            let coefs = info.coefs.as_ref().ok_or_else(|| RfError::Internal("absorber returned no FE coefficients".into()))?;
+        if self.solve_opts(s).want_coefs {
+            let coefs = coefs.as_ref().ok_or_else(|| RfError::Internal("absorber returned no FE coefficients".into()))?;
             let mut c = vec![0.0; r];
             c[0] = 1.0;
             for (a, &j) in kept.iter().enumerate() {

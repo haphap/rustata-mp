@@ -8,14 +8,21 @@
 //! regressors), its estimates are the starting values, and its errors are those of `cloglog`. Then
 //! `ml` runs as for `zinb`.
 
+use std::ops::Range;
+
+use rustata_mata::vmath;
+
 use crate::dataset::ts_ops::with_ts_columns;
-use crate::estimation::design_rows::DesignRows;
+use crate::estimation::count_rows::Column;
+use crate::estimation::design_rows::{DesignRows, no_products};
 use crate::estimation::ml_common::{
     MlDerivs, MlProblem, VceSpec, cross, cross_vec, effective_n, gather_x, kept_values, mat_vec,
     sym_invsym_pivoted,
 };
 use crate::estimation::ordered_products::Cells;
 use crate::estimation::probit::exec_logit_mle;
+use crate::estimation::product_factor::all_cells;
+use crate::estimation::row_blocks::{Block, ROWS, in_row_order, needs_scores};
 use crate::estimation::sample::WeightKind;
 use crate::estimation::zero_inflated::{
     Command, Fitted, clustered_rows, maximize, refuse_other_forms, screen_by_size, with_condition,
@@ -28,7 +35,7 @@ struct CloglogMl<'a> {
     y: &'a [f64],
     w: &'a [f64],
     off: &'a [f64],
-    /// The rows that the likelihood covers.
+    /// The rows that the likelihood covers, in their order.
     fitted: &'a [usize],
 }
 
@@ -50,20 +57,78 @@ pub(crate) fn likelihood(success: bool, eta: f64) -> (f64, f64, f64) {
     (ll, slope, slope * (1.0 - hazard - slope))
 }
 
+/// [`likelihood`] of up to [`ROWS`] outcomes: the log likelihoods, and the derivatives if there is space
+/// for them.
+fn likelihoods(success: &[bool], eta: &[f64], out: &mut [Column]) {
+    let n = success.len();
+    let mut hazard = [0.0; ROWS];
+    hazard[..n].copy_from_slice(&eta[..n]);
+    vmath::exp(&mut hazard[..n]);
+    // The successes, which need more than the hazard.
+    let (mut rows, mut found) = ([0; ROWS], 0);
+    let mut parts = [[0.0; ROWS]; 2];
+    for k in 0..n {
+        out.iter_mut().for_each(|out| out[k] = -hazard[k]);
+        rows[found] = k;
+        parts[0][found] = -hazard[k];
+        parts[1][found] = hazard[k];
+        found += usize::from(success[k]);
+    }
+    let [lost, growth] = parts.each_mut().map(|v| &mut v[..found]);
+    vmath::exp_m1(lost);
+    lost.iter_mut().for_each(|v| *v = -*v);
+    vmath::ln(lost);
+    for (ll, &k) in lost.iter().zip(&rows) {
+        out[0][k] = *ll;
+    }
+    if let [_, slopes, curvatures] = &mut *out {
+        vmath::exp_m1(growth);
+        for (growth, &k) in growth.iter().zip(&rows) {
+            let slope = hazard[k] / growth;
+            slopes[k] = slope;
+            curvatures[k] = slope * (1.0 - hazard[k] - slope);
+        }
+    }
+    for k in 0..n {
+        if eta[k].abs() > 709.0 || eta[k].is_nan() {
+            let (ll, slope, curvature) = likelihood(success[k], eta[k]);
+            let row = [ll, slope, curvature];
+            out.iter_mut().zip(row).for_each(|(out, v)| out[k] = v);
+        }
+    }
+}
+
 impl CloglogMl<'_> {
-    /// [`likelihood`] of row `i`, whose regressors give `index`.
-    #[inline(always)]
-    fn at(&self, i: usize, index: f64) -> (f64, f64, f64) {
-        likelihood(self.y[i] != 0.0, index + self.off[i])
+    /// [`likelihood`] of the fitted rows, in blocks and in their order.
+    fn each_block<const K: usize>(&self, b: &[f64], take: impl FnMut(Range<usize>, &Block<K>)) {
+        let index = self.x.dots(b);
+        let compute = |own: Range<usize>, terms: &mut Block<K>| {
+            let rows = &self.fitted[own];
+            let n = rows.len();
+            let (mut eta, mut success) = ([no_products(); ROWS], [false; ROWS]);
+            // They are in order: without gaps if the last one is as far as there are rows.
+            if rows[n - 1] - rows[0] == n - 1 {
+                self.x.add_dots(rows[0]..rows[0] + n, b, &mut eta[..n]);
+            } else {
+                eta.iter_mut().zip(rows).for_each(|(v, &i)| *v = index(i));
+            }
+            for (k, &i) in rows.iter().enumerate() {
+                eta[k] += self.off[i];
+                success[k] = self.y[i] != 0.0;
+            }
+            likelihoods(&success[..n], &eta, terms);
+            n
+        };
+        in_row_order(self.fitted.len(), self.x.threads(), compute, take);
     }
 
     fn scores(&self, b: &[f64]) -> Vec<f64> {
-        let index = self.x.dots(b);
         let mut out = Vec::with_capacity(self.fitted.len() * self.p);
-        for &i in self.fitted {
-            let (_, slope, _) = self.at(i, index(i));
-            out.extend(self.x.row(i).iter().map(|x| slope * x));
-        }
+        self.each_block(b, |own, [_, slopes, _]: &Block<3>| {
+            for (&i, slope) in self.fitted[own].iter().zip(slopes) {
+                out.extend(self.x.row(i).iter().map(|x| slope * x));
+            }
+        });
         out
     }
 }
@@ -74,26 +139,29 @@ impl MlProblem for CloglogMl<'_> {
     }
 
     fn loglik(&self, b: &[f64]) -> f64 {
-        let index = self.x.dots(b);
-        let ll = self
-            .fitted
-            .iter()
-            .map(|&i| self.w[i] * self.at(i, index(i)).0);
-        Some(ll.sum())
-            .filter(|ll: &f64| ll.is_finite())
+        let mut ll = no_products();
+        self.each_block(b, |own, [lls]: &Block<1>| {
+            for (&i, l) in self.fitted[own].iter().zip(lls) {
+                ll += self.w[i] * l;
+            }
+        });
+        Some(ll)
+            .filter(|ll| ll.is_finite())
             .unwrap_or(f64::NEG_INFINITY)
     }
 
     fn derivs(&self, b: &[f64]) -> MlDerivs {
-        let (p, index) = (self.p, self.x.dots(b));
+        let p = self.p;
         let (mut ll, mut grad, mut neg_h) = (0.0, vec![0.0; p], vec![0.0; p * p]);
         let mut products = self.x.products(&self.x, Cells::All);
-        for &i in self.fitted {
-            let ((l, slope, curvature), w) = (self.at(i, index(i)), self.w[i]);
-            ll += w * l;
-            self.x.add_row(i, w * slope, 1.0, &mut grad);
-            products.add(i, -(w * curvature));
-        }
+        self.each_block(b, |own, terms: &Block<3>| {
+            for (k, &i) in self.fitted[own].iter().enumerate() {
+                let ([l, slope, curvature], w) = (terms.each_ref().map(|v| v[k]), self.w[i]);
+                ll += w * l;
+                self.x.add_row(i, w * slope, 1.0, &mut grad);
+                products.add(i, -(w * curvature));
+            }
+        });
         products.finish(&mut neg_h, p);
         MlDerivs { ll, grad, neg_h }
     }
@@ -137,7 +205,11 @@ fn fit(session: &mut StataSession, command: &Command<'_>) -> Result<(), SessionE
     session.set_output_enabled(false);
     // Random numbers in `if` are drawn once: the start values come from the same rows.
     session.set_rng_state(start);
-    let logit = exec_logit_mle(session, &format!("{main}, {options}"));
+    let logit = {
+        // The steps from this start are not looked at for a close decision.
+        let _cells = all_cells();
+        exec_logit_mle(session, &format!("{main}, {options}"))
+    };
     session.set_output_enabled(shown);
     if logit.is_err() {
         session.restore_estimation_snapshot(before);
@@ -215,7 +287,11 @@ fn fit(session: &mut StataSession, command: &Command<'_>) -> Result<(), SessionE
         (vec![(-(1.0 - share).ln()).ln()], Some(ll))
     } else {
         let (fit, _) = maximize(
-            &model(DesignRows::all(&ones, n_rows, 1), 1, &fitted),
+            &model(
+                DesignRows::all(&ones, n_rows, 1).with_threads(threads),
+                1,
+                &fitted,
+            ),
             vec![0.0],
             command.stop,
             &cancel,
@@ -261,7 +337,10 @@ fn fit(session: &mut StataSession, command: &Command<'_>) -> Result<(), SessionE
         macros.push(("offset", offset.clone()));
         scalars.extend(constant.then_some(("rank0", 1.0)));
     }
-    let scores = problem.scores(&fit.b);
+    let scores = match needs_scores(&vce) {
+        true => problem.scores(&fit.b),
+        false => Vec::new(),
+    };
     let fitted = Fitted {
         command,
         data: &data,
@@ -277,4 +356,53 @@ fn fit(session: &mut StataSession, command: &Command<'_>) -> Result<(), SessionE
         macros,
     };
     fitted.post(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_have_the_bits_of_single_rows() {
+        let odd = [
+            0.0,
+            -0.0,
+            1e-300,
+            -1e-17,
+            36.0,
+            -36.7,
+            708.9,
+            709.0,
+            709.1,
+            -708.9,
+            -709.0,
+            -709.1,
+            746.0,
+            -746.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let usual = (0..2000).map(|i| f64::from(i) * 0.02 - 32.0);
+        let etas: Vec<f64> = odd.into_iter().chain(usual).collect();
+        let bits = |v: f64| if v.is_nan() { u64::MAX } else { v.to_bits() };
+        for (at, etas) in etas.chunks(ROWS - 3).enumerate() {
+            for success in [
+                |_: usize| false,
+                |_: usize| true,
+                |k: usize| k.is_multiple_of(3),
+            ] {
+                let success: Vec<bool> = (0..etas.len()).map(|k| success(k + at)).collect();
+                let mut all = [[0.5; ROWS]; 3];
+                let mut lls = [[0.5; ROWS]; 1];
+                likelihoods(&success, etas, &mut all);
+                likelihoods(&success, etas, &mut lls);
+                for (k, &eta) in etas.iter().enumerate() {
+                    let (ll, slope, curvature) = likelihood(success[k], eta);
+                    let found = [all[0][k], all[1][k], all[2][k], lls[0][k]].map(bits);
+                    assert_eq!(found, [ll, slope, curvature, ll].map(bits), "{eta}");
+                }
+            }
+        }
+    }
 }

@@ -17,11 +17,13 @@
 //! Which of the regressors that depend on each other is omitted does not depend on the order here: see
 //! [`omitted_in_order`] for how they are found, and [`Solver::is_certain`] for the proof.
 
-use faer::Mat;
+use faer::linalg::matmul::matmul;
 use faer::traits::pulp::Arch;
+use faer::{Accum, Mat, MatMut, MatRef, Par};
+use rustata_mata::dense;
 
-use super::{Double, Normalize, Scale, Subtract, Sums};
-use crate::estimation::gram::{add_cross_products, clear_upper_avx_state};
+use super::{Double, Normalize, Scale, Subtract, Sums, add, add_products_of_rows};
+use crate::estimation::gram::clear_upper_avx_state;
 
 /// With fewer listed columns than this the other way takes a few milliseconds at most.
 pub(in crate::estimation) const MIN_LISTED: usize = 256;
@@ -49,33 +51,154 @@ pub(super) struct BlockFactor {
 impl BlockFactor {
     pub(super) fn inverse_products(&self) -> Mat<f64> {
         let k = self.kept.len();
-        let mut upper = Mat::zeros(k, k);
+        let mut products = Mat::zeros(k, k);
+        self.add_inverse_to(products.as_mut());
+        products
+    }
+
+    /// Writes the inverse to a matrix of zeros.
+    pub(super) fn add_inverse_to(&self, mut upper: MatMut<'_, f64>) {
         if self.across.nrows() > 0 {
-            add_cross_products(&mut upper, self.across.as_ref());
-            clear_upper_avx_state();
+            add_products_of_rows(upper.as_mut(), self.across.as_ref());
         }
         for &(i, j, value) in &self.within {
             upper[(i, j)] += value;
         }
-        // In tiles, which saves waiting for memory.
-        const TILE: usize = 32;
-        for to in (0..k).step_by(TILE) {
-            for from in (0..=to).step_by(TILE) {
-                for j in to..k.min(to + TILE) {
-                    for i in from..j.min(from + TILE) {
-                        upper[(j, i)] = upper[(i, j)];
+        copy_upper_to_lower(upper);
+    }
+
+    /// Writes `factor A^-1 M A^-1` to a matrix of zeros, for a symmetric `M`.
+    ///
+    /// The inverse is `D + W'W` for the blocks `D` and a few rows `W`. So the result is `D M D`, which is as
+    /// empty as `M`, and `Z'W + W'Z` for `Z = W M D + W M W'W / 2`.
+    pub(super) fn add_sandwich_to(
+        &self,
+        meat: MatRef<'_, f64>,
+        factor: f64,
+        mut upper: MatMut<'_, f64>,
+    ) {
+        let (q, k) = (self.across.nrows(), self.across.ncols());
+        let w = self.across.as_ref();
+        let mut with_meat = Mat::<f64>::zeros(q, k);
+        matmul(with_meat.as_mut(), Accum::Add, w, meat, 1.0, Par::Seq);
+        let mut inner = Mat::<f64>::zeros(q, q);
+        let half = 0.5 * factor;
+        let transposed = w.transpose();
+        matmul(
+            inner.as_mut(),
+            Accum::Add,
+            with_meat.as_ref(),
+            transposed,
+            half,
+            Par::Seq,
+        );
+        let mut z = Mat::<f64>::zeros(q, k);
+        matmul(z.as_mut(), Accum::Add, inner.as_ref(), w, 1.0, Par::Seq);
+        let mut blocks: Vec<Vec<(usize, f64)>> = vec![Vec::new(); k];
+        for (i, j, value) in self.within_both_ways() {
+            blocks[i].push((j, value));
+            for (z, v) in z
+                .col_as_slice_mut(i)
+                .iter_mut()
+                .zip(with_meat.col_as_slice(j))
+            {
+                *z += factor * value * v;
+            }
+        }
+        if q > 0 {
+            for (left, right) in [(z.as_ref(), w), (w, z.as_ref())] {
+                dense::add_upper_products(upper.as_mut(), left, right);
+            }
+        }
+        clear_upper_avx_state();
+        for (j, of_j) in blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| !block.is_empty())
+        {
+            for (i, of_i) in blocks.iter().enumerate() {
+                let cell = meat[(i, j)];
+                if cell == 0.0 {
+                    continue;
+                }
+                for &(b, right) in of_j {
+                    for &(a, left) in of_i.iter().filter(|&&(a, _)| a <= b) {
+                        upper[(a, b)] += factor * left * cell * right;
                     }
                 }
             }
         }
-        upper
+        copy_upper_to_lower(upper);
+    }
+
+    /// The elements `(i, j, value)` of the blocks above and below the diagonal.
+    fn within_both_ways(&self) -> impl Iterator<Item = (usize, usize, f64)> {
+        let below = |&&(i, j, _): &&(usize, usize, f64)| i != j;
+        let below = (self.within.iter().filter(below)).map(|&(i, j, value)| (j, i, value));
+        self.within.iter().copied().chain(below)
+    }
+
+    /// `A^-1 v`. The sums over all columns are in double-double.
+    pub(super) fn inverse_times(&self, v: &[f64]) -> Vec<f64> {
+        let q = self.across.nrows();
+        let (mut hi, mut lo) = (vec![0.0; q], vec![0.0; q]);
+        for (j, v) in v.iter().enumerate() {
+            let sums = hi.iter_mut().zip(&mut lo);
+            for ((hi, lo), &across) in sums.zip(self.across.col_as_slice(j)) {
+                add(hi, lo, across * v);
+            }
+        }
+        let sums: Vec<f64> = hi.iter().zip(&lo).map(|(hi, lo)| hi + lo).collect();
+        let across = |j: usize| self.across.col_as_slice(j).iter().zip(&sums);
+        let mut out: Vec<f64> = (0..v.len())
+            .map(|j| across(j).map(|(a, b)| a * b).sum())
+            .collect();
+        for (i, j, value) in self.within_both_ways() {
+            out[i] += value * v[j];
+        }
+        out
+    }
+}
+
+/// In tiles, which saves waiting for memory.
+fn copy_upper_to_lower(mut matrix: MatMut<'_, f64>) {
+    const TILE: usize = 32;
+    let k = matrix.ncols();
+    for to in (0..k).step_by(TILE) {
+        for from in (0..=to).step_by(TILE) {
+            for j in to..k.min(to + TILE) {
+                for i in from..j.min(from + TILE) {
+                    matrix[(j, i)] = matrix[(i, j)];
+                }
+            }
+        }
+    }
+}
+
+/// The products of columns with each other.
+pub(super) trait Products {
+    /// The product of the columns `i <= j`.
+    fn at(&self, i: usize, j: usize) -> Double;
+
+    fn is_zero(&self, i: usize, j: usize) -> bool;
+}
+
+impl Products for Sums {
+    fn at(&self, i: usize, j: usize) -> Double {
+        self.at(i, j)
+    }
+
+    #[inline(always)]
+    fn is_zero(&self, i: usize, j: usize) -> bool {
+        let at = i * self.p + j;
+        self.hi[at] == 0.0 && self.lo[at] == 0.0
     }
 }
 
 /// The products and what the caller knows about them. The constant, if there is one, is the column
 /// after all others.
-pub(super) struct Solver<'s> {
-    pub(super) sums: &'s Sums,
+pub(super) struct Solver<'s, P> {
+    pub(super) products: &'s P,
     /// The columns with few values, ascending, and the others with the constant.
     pub(super) listed: Vec<usize>,
     pub(super) full: Vec<usize>,
@@ -93,11 +216,11 @@ pub(super) struct Solver<'s> {
 }
 
 /// What is eliminated when.
-struct Order {
+pub(super) struct Order {
     /// Ascending columns; no product between two blocks.
-    blocks: Vec<Vec<usize>>,
+    pub(super) blocks: Vec<Vec<usize>>,
     /// The constant first, then ascending.
-    border: Vec<usize>,
+    pub(super) border: Vec<usize>,
     /// Columns that are only explained: omitted ones and the outcome.
     explained: Vec<usize>,
 }
@@ -155,10 +278,14 @@ impl Rows {
     }
 }
 
-impl Solver<'_> {
+impl<P: Products> Solver<'_, P> {
     /// `None` if the other way takes about as long or has to decide.
     pub(super) fn solve(&self) -> Option<BlockFactor> {
-        let order = self.order()?;
+        self.solve_in(self.order()?)
+    }
+
+    /// [`Self::solve`] in the order that [`Self::order`] found.
+    pub(super) fn solve_in(&self, order: Order) -> Option<BlockFactor> {
         let (blocks, border) = self.eliminate(&order);
         let omits = |rows: &Rows, end: usize| rows.kept[..end].contains(&false);
         let of_border = omits(&border, order.border.len());
@@ -194,16 +321,16 @@ impl Solver<'_> {
     }
 
     fn length(&self, column: usize) -> f64 {
-        self.sums.at(column, column).0.sqrt()
+        self.products.at(column, column).0.sqrt()
     }
 
     fn product(&self, i: usize, j: usize) -> Double {
-        self.sums.at(i.min(j), i.max(j))
+        self.products.at(i.min(j), i.max(j))
     }
 
     /// Blocks of the listed columns that have products with few others. How few is what takes least
     /// time by a rough count of operations.
-    fn order(&self) -> Option<Order> {
+    pub(super) fn order(&self) -> Option<Order> {
         // A column without variation is neither solved for nor explained.
         let solved = |j: &usize| *j < self.regressors && self.squares[*j] > 0.0;
         let listed: Vec<usize> = self.listed.iter().copied().filter(solved).collect();
@@ -214,10 +341,8 @@ impl Solver<'_> {
 
         let mut neighbors: Vec<Vec<u32>> = vec![Vec::new(); listed.len()];
         for (a, &i) in listed.iter().enumerate() {
-            let row = i * self.sums.p;
-            let (hi, lo) = (&self.sums.hi[row..], &self.sums.lo[row..]);
             for (b, &j) in listed.iter().enumerate().skip(a + 1) {
-                if hi[j] != 0.0 || lo[j] != 0.0 {
+                if !self.products.is_zero(i, j) {
                     neighbors[a].push(b as u32);
                     neighbors[b].push(a as u32);
                 }

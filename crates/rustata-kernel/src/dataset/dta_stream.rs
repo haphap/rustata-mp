@@ -36,6 +36,9 @@ use crate::dataset::{FxBuildHasher, StataDataset, StataVariable};
 use crate::session::kept_files::KeptRead;
 use crate::session::{SessionError, StataMissing};
 
+pub(super) mod records;
+use records::{Description, FileText, Records};
+
 /// Target sliding chunk buffer size (4 MiB) for streaming `<data>` reads: fits comfortably in
 /// L3 cache across worker threads while preventing full-file double-buffering on large `.dta` files.
 const READ_CHUNK_TARGET_BYTES: usize = 4 * 1024 * 1024;
@@ -432,7 +435,8 @@ enum StreamColBuffer {
         bytes: Vec<u8>,
         lens: Vec<u8>,
     },
-    /// V118/V119 wide fixed-width string (`width > 32`): streaming arena storage.
+    /// Wide fixed-width string (`width > 32`): streaming arena storage. In V117 only as long as
+    /// every string is valid UTF-8.
     StrArena { col: FixedStrColumn },
     /// V117 fixed-width string (Windows-1252 -> UTF-8 transcoding with auto-widening).
     StrV117 {
@@ -448,7 +452,7 @@ enum StreamColBuffer {
 impl StreamColBuffer {
     /// Reserve exact final capacity without eagerly faulting/zero-filling pages on one thread;
     /// pages are touched once in parallel as `<data>` chunks decode.
-    fn preallocate(kind: DtaVarKind, n_obs: usize, release: XmlRelease) -> Self {
+    fn preallocate(kind: DtaVarKind, n_obs: usize) -> Self {
         match kind {
             DtaVarKind::Byte => Self::Byte {
                 data: Vec::with_capacity(n_obs),
@@ -471,14 +475,7 @@ impl StreamColBuffer {
                 has_missing: false,
             },
             DtaVarKind::FixedStr(width) => {
-                if release == XmlRelease::V117 && width > FIXED_STR_INLINE_MAX_WIDTH {
-                    Self::StrV117 {
-                        width,
-                        bytes: Vec::with_capacity(n_obs.saturating_mul(32)),
-                        lens: Vec::with_capacity(n_obs),
-                        max_len: 0,
-                    }
-                } else if width <= FIXED_STR_INLINE_MAX_WIDTH {
+                if width <= FIXED_STR_INLINE_MAX_WIDTH {
                     let w = width.max(1);
                     Self::StrInline {
                         width: w,
@@ -492,6 +489,21 @@ impl StreamColBuffer {
                 }
             }
             DtaVarKind::StrL => Self::StrL(Vec::with_capacity(n_obs)),
+        }
+    }
+
+    fn texts_that_may_widen(width: u16, texts: &FixedStrColumn) -> Self {
+        let mut bytes = Vec::new();
+        let mut lens = Vec::with_capacity(texts.len());
+        for text in texts.iter() {
+            bytes.extend_from_slice(text);
+            lens.push(text.len());
+        }
+        Self::StrV117 {
+            width,
+            bytes,
+            max_len: lens.iter().copied().max().unwrap_or(0),
+            lens,
         }
     }
 
@@ -913,10 +925,23 @@ impl StreamColBuffer {
                     unreachable!()
                 };
                 let w = usize::from(w_u16);
-                for _ in 0..take {
-                    let src = &chunk[cursor..cursor + w];
+                for row in 0..take {
+                    let raw = nul_clipped(&chunk[cursor..cursor + w]);
+                    if release == XmlRelease::V117
+                        && !raw.is_ascii()
+                        && std::str::from_utf8(raw).is_err()
+                    {
+                        // Windows-1252 text, which may need more bytes than the column has.
+                        let texts = Self::texts_that_may_widen(w_u16, col);
+                        *self = texts;
+                        let rest = &chunk[row * row_width..];
+                        let left = take - row;
+                        return self.decode_chunk(
+                            rest, n_obs, left, row_width, col_off, kind, release, bo,
+                        );
+                    }
                     cursor += row_width;
-                    col.push_clipped_bytes(nul_clipped(src));
+                    col.push_clipped_bytes(raw);
                 }
             }
             Self::StrV117 {
@@ -1047,7 +1072,7 @@ impl StreamColBuffer {
 
 /// The values of the `strL` variables of a file by their references.
 #[derive(Default)]
-struct LongTexts {
+pub(super) struct LongTexts {
     index: HashMap<(u32, u64), usize, FxBuildHasher>,
     /// Each value and how many observations have yet to get it.
     values: Vec<(StrLValue, usize)>,
@@ -1088,7 +1113,7 @@ impl LongTexts {
 }
 
 /// How an observation lies in the file.
-struct RowLayout {
+pub(super) struct RowLayout {
     release: XmlRelease,
     bo: ByteOrder,
     row_width: usize,
@@ -1097,6 +1122,47 @@ struct RowLayout {
 }
 
 impl RowLayout {
+    /// `None`: an observation has more bytes than can be counted.
+    fn new(release: XmlRelease, bo: ByteOrder, kinds: Vec<DtaVarKind>) -> Option<Self> {
+        let mut row_width = 0usize;
+        let mut offsets = Vec::with_capacity(kinds.len());
+        for kind in &kinds {
+            offsets.push(row_width);
+            row_width = row_width.checked_add(kind.byte_width())?;
+        }
+        Some(Self {
+            release,
+            bo,
+            row_width,
+            kinds,
+            offsets,
+        })
+    }
+
+    /// The same for a file of the release 113, 114 or 115, whose numbers are those of the newer
+    /// ones. Texts that are not UTF-8 stay as they are up to release 114; after that they are read
+    /// as in release 117.
+    pub(super) fn of_binary_file(
+        release: u8,
+        bo: ByteOrder,
+        kinds: Vec<DtaVarKind>,
+    ) -> Option<Self> {
+        let texts_as_in = if release == 115 {
+            XmlRelease::V117
+        } else {
+            XmlRelease::V118
+        };
+        Self::new(texts_as_in, bo, kinds)
+    }
+
+    pub(super) const fn row_width(&self) -> usize {
+        self.row_width
+    }
+
+    pub(super) fn kinds(&self) -> &[DtaVarKind] {
+        &self.kinds
+    }
+
     /// Append the observations of `chunk` to `cols`, the columns of the variables `vars`; `n_obs`
     /// is what to reserve for a column that needs a wider type. The error is that of the first
     /// column that has one, with its position in `vars`.
@@ -1171,42 +1237,6 @@ impl RowLayout {
             self.bo,
         )
     }
-}
-
-/// Decode the observations of a binary `.dta` file of release 113, 114 or 115: `kinds` are the
-/// types of its variables. Their cells are those of release 118.
-pub(super) fn decode_binary_rows(
-    kinds: Vec<DtaVarKind>,
-    rows: &[u8],
-    n_obs: usize,
-    bo: ByteOrder,
-    path: &Path,
-) -> Result<Vec<ColumnData>, SessionError> {
-    let mut row_width = 0;
-    let mut offsets = Vec::with_capacity(kinds.len());
-    for kind in &kinds {
-        offsets.push(row_width);
-        row_width += kind.byte_width();
-    }
-    let layout = RowLayout {
-        release: XmlRelease::V118,
-        bo,
-        row_width,
-        kinds,
-        offsets,
-    };
-    let mut cols: Vec<_> = (layout.kinds.iter())
-        .map(|&kind| StreamColBuffer::preallocate(kind, n_obs, layout.release))
-        .collect();
-    if row_width > 0 {
-        let vars: Vec<usize> = (0..cols.len()).collect();
-        layout
-            .decode(&mut cols, &vars, rows, n_obs)
-            .map_err(|(_, e)| dta_read_err(path, e))?;
-    }
-    cols.into_iter()
-        .map(|col| col.into_column_data("", &mut LongTexts::default(), path))
-        .collect()
 }
 
 /// Stream-decode a V117/V118/V119 XML `.dta` file from any `Read + Seek` source, or only the part
@@ -1487,33 +1517,20 @@ pub(crate) fn read_dta_v117_plus<R: Read + Seek>(
     // 1. `<variable_types>`
     let vtypes_body = meta_slice(2, b"<variable_types>", b"</variable_types>")?;
     let mut kinds = Vec::with_capacity(n_vars);
-    let mut col_offsets = Vec::with_capacity(n_vars);
-    let mut row_width: usize = 0;
     for j in 0..n_vars {
         let code = read_u16_bo(&vtypes_body[j * 2..j * 2 + 2], bo);
         let kind = DtaVarKind::from_code(code)
             .ok_or_else(|| dta_read_err(path, format!("unknown DTA variable type code {code}")))?;
-        col_offsets.push(row_width);
-        row_width = row_width
-            .checked_add(kind.byte_width())
-            .ok_or_else(|| dta_read_err(path, "row width overflow"))?;
         kinds.push(kind);
     }
-
-    let layout = RowLayout {
-        release,
-        bo,
-        row_width,
-        kinds,
-        offsets: col_offsets,
-    };
-    let kinds = &layout.kinds;
+    let layout = RowLayout::new(release, bo, kinds)
+        .ok_or_else(|| dta_read_err(path, "row width overflow"))?;
 
     // SPOOFED-HEADER OOM SAFETY: prove `n_obs * row_width` fits inside `<data>...</data>` on disk!
     let n_obs = usize::try_from(n_obs_u64)
         .map_err(|_| dta_read_err(path, "observation count overflows usize"))?;
     let expected_data_bytes = (n_obs as u64)
-        .checked_mul(row_width as u64)
+        .checked_mul(layout.row_width as u64)
         .ok_or_else(|| dta_read_err(path, "data section byte size overflow"))?;
     let data_section_len = slots[10] - slots[9];
     let required_data_section = expected_data_bytes
@@ -1634,7 +1651,7 @@ pub(crate) fn read_dta_v117_plus<R: Read + Seek>(
     if n_vars.checked_mul(vlab_slot) != Some(vlabs_body.len()) {
         return Err(dta_read_err(path, "<variable_labels> length mismatch"));
     }
-    let mut var_labels: Vec<(Option<String>, Option<Vec<u8>>)> = Vec::with_capacity(n_vars);
+    let mut var_labels = Vec::with_capacity(n_vars);
     for j in 0..n_vars {
         let raw = nul_clipped(&vlabs_body[j * vlab_slot..(j + 1) * vlab_slot]);
         if raw.is_empty() {
@@ -1650,11 +1667,7 @@ pub(crate) fn read_dta_v117_plus<R: Read + Seek>(
 
     // 7. `<characteristics>` (preserving raw non-UTF-8 bytes natively)
     let chars_body = meta_slice(8, b"<characteristics>", b"</characteristics>")?;
-    enum ParsedCharVal {
-        Utf8(String),
-        Raw(Vec<u8>),
-    }
-    let mut parsed_chars: Vec<(String, String, ParsedCharVal)> = Vec::new();
+    let mut parsed_chars = Vec::new();
     {
         let mut cur = 0usize;
         while cur < chars_body.len() {
@@ -1700,64 +1713,30 @@ pub(crate) fn read_dta_v117_plus<R: Read + Seek>(
                 )
             };
             if let Ok(s) = std::str::from_utf8(val_raw) {
-                parsed_chars.push((target, cname, ParsedCharVal::Utf8(s.to_string())));
+                parsed_chars.push((target, cname, FileText::Utf8(s.to_string())));
             } else {
-                parsed_chars.push((target, cname, ParsedCharVal::Raw(val_raw.to_vec())));
+                parsed_chars.push((target, cname, FileText::Raw(val_raw.to_vec())));
             }
         }
     }
     drop(meta_buf);
 
-    let mut subset = DtaSubset {
-        rows: 0..n_obs,
-        ..DtaSubset::default()
+    let records = Records {
+        names: &var_names,
+        layout: &layout,
+        n_obs,
+        start: slots[9] + b"<data>".len() as u64,
+        path,
+        threads,
     };
-    if let Some(select) = select.as_deref_mut() {
-        let mut file = StataDataset::new();
-        for (name, kind) in var_names.iter().zip(kinds) {
-            file.add_variable_unchecked_valid(StataVariable::new(
-                name.clone(),
-                ColumnData::empty_of_type(kind.storage_type(), 0),
-            ))?;
-        }
-        subset = select.choose(&file, n_obs);
-    }
-    let is_read = |j: usize| {
-        let vars = subset.vars.as_ref();
-        vars.is_none_or(|vars| vars.contains(&var_names[j]))
-    };
-    let read_vars: Vec<usize> = (0..n_vars).filter(|&j| is_read(j)).collect();
-    let test_vars: Option<Vec<usize>> = subset.test_vars.as_ref().map(|vars| {
-        (0..n_vars)
-            .filter(|&j| vars.contains(&var_names[j]))
-            .collect()
-    });
-    let rows = subset.rows.clone();
-    let reads_all_rows = test_vars.is_none() && rows == (0..n_obs);
-
-    // The columns that are in memory, by their place in the file; of a part of the observations
-    // all columns or none.
-    let mut in_memory: Vec<Option<Arc<ColumnData>>> = Vec::new();
-    if let Some(kept) = kept.as_deref_mut() {
-        let types: Vec<_> = kinds.iter().map(|kind| kind.storage_type()).collect();
-        let tested = test_vars.iter().flatten().copied();
-        let wanted: Vec<usize> = read_vars.iter().copied().chain(tested).collect();
-        in_memory = kept.take(&types, n_obs, &wanted, !reads_all_rows);
-    }
-    let mut n_selected = rows.len();
-    if !in_memory.is_empty() && !reads_all_rows {
-        let test = test_vars.as_deref().zip(select.as_deref_mut());
-        let names = &var_names;
-        n_selected = select_in_memory(&mut in_memory, names, &read_vars, test, &rows, threads)?;
-    }
-    let is_in_memory = |j: usize| in_memory.get(j).is_some_and(Option::is_some);
-    let decoded_vars: Vec<usize> = (read_vars.iter().copied())
-        .filter(|&j| !is_in_memory(j))
-        .collect();
-    let decodes = in_memory.is_empty() || !decoded_vars.is_empty();
+    let mut taken = records.choose(select.as_deref_mut(), kept.as_deref_mut())?;
 
     // 8. Stream `<data>` in fixed L3-resident chunks directly into pre-allocated column buffers.
-    let buffer_bytes = if decodes { 1024 * 1024 } else { 8 * 1024 };
+    let buffer_bytes = if taken.decodes() {
+        1024 * 1024
+    } else {
+        8 * 1024
+    };
     let mut buf_reader = BufReader::with_capacity(buffer_bytes, reader);
     let mut tag_open = [0u8; 6];
     buf_reader
@@ -1767,111 +1746,7 @@ pub(crate) fn read_dta_v117_plus<R: Read + Seek>(
         return Err(dta_read_err(path, "<map> slot 9 does not point to <data>"));
     }
 
-    // How many observations pass a test is unknown: their columns grow as they fill.
-    let capacity = if test_vars.is_some() { 0 } else { rows.len() };
-    let mut cols: Vec<StreamColBuffer> = decoded_vars
-        .iter()
-        .map(|&j| StreamColBuffer::preallocate(kinds[j], capacity, release))
-        .collect();
-    let decode_err = |vars: &[usize], (at, e): (usize, String)| {
-        dta_read_err(path, format!("variable {:?}: {e}", var_names[vars[at]]))
-    };
-    let mut n_read = if row_width == 0 || !decodes {
-        n_selected
-    } else {
-        0
-    };
-    let row_pos = |row: usize| slots[9] + tag_open.len() as u64 + row as u64 * row_width as u64;
-    let mut row_base = rows.start;
-    if row_base > 0 {
-        buf_reader
-            .seek(SeekFrom::Start(row_pos(row_base)))
-            .map_err(|e| dta_read_err(path, format!("seek in <data> failed: {e}")))?;
-    }
-
-    if !rows.is_empty() && row_width > 0 && decodes {
-        let chunk_rows = (READ_CHUNK_TARGET_BYTES / row_width)
-            .clamp(1, 131_072)
-            .min(rows.len());
-        let mut chunk_buf = vec![0u8; chunk_rows * row_width];
-
-        while row_base < rows.end {
-            let mut take = (rows.end - row_base).min(chunk_rows);
-            let byte_len = take * row_width;
-            let chunk_slice = &mut chunk_buf[..byte_len];
-            buf_reader
-                .read_exact(chunk_slice)
-                .map_err(|e| dta_read_err(path, format!("truncated <data> records: {e}")))?;
-            row_base += take;
-
-            if let (Some(test_vars), Some(select)) = (&test_vars, select.as_deref_mut()) {
-                let mut chunk = StataDataset::with_obs(take);
-                let mut cols: Vec<_> = (test_vars.iter())
-                    .map(|&j| StreamColBuffer::preallocate(kinds[j], take, release))
-                    .collect();
-                layout
-                    .decode(&mut cols, test_vars, chunk_slice, take)
-                    .map_err(|e| decode_err(test_vars, e))?;
-                for (col, &j) in cols.into_iter().zip(test_vars) {
-                    let data =
-                        col.into_column_data(&var_names[j], &mut LongTexts::default(), path)?;
-                    chunk.add_variable_unchecked_valid(StataVariable::new(
-                        var_names[j].clone(),
-                        data,
-                    ))?;
-                }
-                let Some(keep) = select.test_rows(chunk) else {
-                    break;
-                };
-                // Move the observations to keep to the front of the chunk.
-                take = 0;
-                for (row, _) in keep.iter().enumerate().filter(|&(_, &keep)| keep) {
-                    if row != take {
-                        let from = row * row_width;
-                        chunk_slice.copy_within(from..from + row_width, take * row_width);
-                    }
-                    take += 1;
-                }
-            }
-            let chunk_slice = &chunk_slice[..take * row_width];
-            n_read += take;
-            if test_vars.is_some() {
-                for col in &mut cols {
-                    col.grow(take, rows.len());
-                }
-            }
-
-            let decode = |(cols, vars): (&mut [StreamColBuffer], &[usize])| {
-                layout
-                    .decode(cols, vars, chunk_slice, capacity)
-                    .map_err(|e| decode_err(vars, e))
-            };
-
-            #[cfg(not(target_arch = "wasm32"))]
-            let done = if threads > 1 && take >= PARALLEL_DTA_CHUNK_MIN_ROWS && cols.len() >= 2 {
-                use rayon::prelude::*;
-                let share = cols.len().div_ceil(threads);
-                crate::parallel::try_run_in_pool(threads, || {
-                    cols.par_chunks_mut(share)
-                        .zip(decoded_vars.par_chunks(share))
-                        .try_for_each(decode)
-                })
-            } else {
-                None
-            };
-            #[cfg(target_arch = "wasm32")]
-            let done = {
-                let _ = threads;
-                None
-            };
-            done.unwrap_or_else(|| decode((&mut cols, &decoded_vars)))?;
-        }
-    }
-    if row_base < n_obs {
-        buf_reader
-            .seek(SeekFrom::Start(row_pos(n_obs)))
-            .map_err(|e| dta_read_err(path, format!("seek in <data> failed: {e}")))?;
-    }
+    records.read(&mut taken, &mut buf_reader, select.as_deref_mut())?;
 
     let mut tag_close = [0u8; 7];
     buf_reader
@@ -1898,7 +1773,7 @@ pub(crate) fn read_dta_v117_plus<R: Read + Seek>(
     if &strl_open != b"<strls>" {
         return Err(dta_read_err(path, "malformed <strls> opening tag"));
     }
-    let strl_refs = cols.iter().filter_map(|col| match col {
+    let strl_refs = taken.cols.iter().filter_map(|col| match col {
         StreamColBuffer::StrL(refs) => Some(refs),
         _ => None,
     });
@@ -2017,78 +1892,16 @@ pub(crate) fn read_dta_v117_plus<R: Read + Seek>(
         return Err(dta_read_err(path, "missing </stata_dta> trailer"));
     }
 
-    // As after `drop`: an unread variable takes its characteristics with it, and the data stay
-    // sorted by the keys before it.
-    let unread: HashSet<&str> = (0..n_vars)
-        .filter(|&j| !is_read(j))
-        .map(|j| var_names[j].as_str())
-        .collect();
-    let mut dataset = StataDataset::with_obs(n_read);
-    if !raw_ds_label.is_empty() {
-        if let Ok(s) = std::str::from_utf8(&raw_ds_label) {
-            dataset.set_dataset_label(Some(s.to_string()));
-        } else {
-            dataset.set_dataset_label_bytes(Some(raw_ds_label));
-        }
-    }
-    for (target, cname, val) in parsed_chars {
-        if unread.contains(target.as_str()) {
-            continue;
-        }
-        match val {
-            ParsedCharVal::Raw(raw) => dataset.set_characteristic_bytes(target, cname, raw),
-            ParsedCharVal::Utf8(s) => dataset.set_characteristic(target, cname, s),
-        }
-    }
-
-    for col in &cols {
-        if let StreamColBuffer::StrL(refs) = col {
-            refs.iter().for_each(|&key| strls.expect(key));
-        }
-    }
-    let mut cols = cols.into_iter();
-    for &j in &read_vars {
-        let data = match in_memory.get_mut(j).and_then(Option::take) {
-            Some(data) => data,
-            None => {
-                let col_buf = cols.next().expect("a buffer for each decoded variable");
-                let data = Arc::new(col_buf.into_column_data(&var_names[j], &mut strls, path)?);
-                // A read with a selector has not checked the texts that no observation refers to.
-                let is_checked = select.is_none() || !matches!(*data, ColumnData::StrL(_));
-                if reads_all_rows
-                    && is_checked
-                    && let Some(kept) = kept.as_deref_mut()
-                {
-                    kept.add_decoded(j, &data);
-                }
-                data
-            }
-        };
-        let (lbl_opt, raw_lbl_opt) = std::mem::take(&mut var_labels[j]);
-        let mut var = StataVariable::with_metadata_arc(
-            var_names[j].clone(),
-            lbl_opt,
-            var_formats[j].clone(),
-            var_vlab_names[j].clone(),
-            data,
-        );
-        // Black-box Stata 19.5: an empty `<formats>` slot (`""`) stays empty in memory
-        // rather than substituting a default `%10.0g`.
-        if var_formats[j].is_empty() {
-            var.display_format.clear();
-        }
-        // Every cell was already validated during streaming decode above; avoid a second full-RAM
-        // scan over all columns while still checking name uniqueness and observation count.
-        dataset.add_variable_unchecked_valid(var)?;
-        if let Some(raw_lbl) = raw_lbl_opt {
-            dataset.set_variable_label_bytes(&var_names[j], Some(raw_lbl))?;
-        }
-    }
-
-    let sorted_by = sort_keys
-        .iter()
-        .take_while(|key| !unread.contains(key.as_str()));
-    dataset.set_sort_keys(sorted_by.cloned().collect());
+    let description = Description {
+        label: raw_ds_label,
+        characteristics: parsed_chars,
+        formats: var_formats,
+        value_label_names: var_vlab_names,
+        labels: var_labels,
+        sort_keys,
+    };
+    let is_checked = select.is_none();
+    let mut dataset = records.dataset(taken, description, strls, is_checked, kept)?;
 
     // Decode `<lbl>` blocks from `<value_labels>`.
     {
@@ -2215,13 +2028,15 @@ fn select_in_memory(
     #[cfg(not(target_arch = "wasm32"))]
     let gathered: Option<Vec<_>> = (threads > 1
         && read_vars.len() >= 2
-        && selected.len().saturating_mul(read_vars.len())
-            >= crate::parallel::PARALLEL_PERMUTE_CELL_THRESHOLD)
-        .then(|| {
-            use rayon::prelude::*;
-            crate::parallel::try_run_in_pool(threads, || read_vars.par_iter().map(gather).collect())
-        })
-        .flatten();
+        && crate::parallel::is_worth_threads(
+            selected.len().saturating_mul(read_vars.len()),
+            crate::parallel::PARALLEL_PERMUTE_CELL_THRESHOLD,
+        ))
+    .then(|| {
+        use rayon::prelude::*;
+        crate::parallel::try_run_in_pool(threads, || read_vars.par_iter().map(gather).collect())
+    })
+    .flatten();
     #[cfg(target_arch = "wasm32")]
     let gathered: Option<Vec<_>> = {
         let _ = threads;
@@ -2740,6 +2555,16 @@ pub(crate) fn write_dta_v118_to_writer<W: Write + Seek>(
         let mut chunk_buf = vec![0u8; chunk_rows * row_width];
         let mut row_base = 0usize;
 
+        // The blocks are too small for threads that have to wait for a processor.
+        #[cfg(not(target_arch = "wasm32"))]
+        let threads = if crate::parallel::leaves_room_for(
+            n_obs.saturating_mul(dataset.n_vars()),
+            crate::parallel::PARALLEL_PERMUTE_CELL_THRESHOLD,
+        ) {
+            threads
+        } else {
+            1
+        };
         while row_base < n_obs {
             let take = (n_obs - row_base).min(chunk_rows);
             let active = &mut chunk_buf[..take * row_width];
@@ -2836,7 +2661,8 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
-    use crate::dataset::dta_io::{encode_dta, read_dta_from_reader};
+    use crate::dataset::dta_io::{encode_dta_release_with_threads, read_dta_from_reader};
+    use dta::stata::dta::release::Release;
 
     struct CountedFile<'a> {
         file: Cursor<&'a [u8]>,
@@ -3052,7 +2878,7 @@ mod tests {
             layout.release = release;
             let vars: Vec<usize> = (0..layout.kinds.len()).collect();
             let mut cols: Vec<_> = (layout.kinds.iter())
-                .map(|&kind| StreamColBuffer::preallocate(kind, n, release))
+                .map(|&kind| StreamColBuffer::preallocate(kind, n))
                 .collect();
             layout.decode(&mut cols, &vars, &rows, n).unwrap();
             for (col, var) in cols.into_iter().zip(vars) {
@@ -3068,7 +2894,7 @@ mod tests {
                     DtaVarKind::FixedStr(width) => StreamColBuffer::StrArena {
                         col: FixedStrColumn::with_capacity(width, n),
                     },
-                    kind => StreamColBuffer::preallocate(kind, n, release),
+                    kind => StreamColBuffer::preallocate(kind, n),
                 };
                 layout.decode_slow(&mut cells, var, &rows, n).unwrap();
                 let [tiles, cells] = [col, cells].map(|col| {
@@ -3095,7 +2921,7 @@ mod tests {
                     row_width: layout.row_width,
                     offset,
                 };
-                let mut col = StreamColBuffer::preallocate(kind, READ_TILE_ROWS, layout.release);
+                let mut col = StreamColBuffer::preallocate(kind, READ_TILE_ROWS);
                 assert!(col.push_tile(cells, layout.release, bo), "{kind:?} {bo:?}");
             }
         }
@@ -3110,7 +2936,7 @@ mod tests {
             rows[at..at + 8].copy_from_slice(&(0xFFE0_u64 << 48).to_le_bytes());
         }
         let mut cols: Vec<_> = (0..3)
-            .map(|_| StreamColBuffer::preallocate(DtaVarKind::Double, 1000, layout.release))
+            .map(|_| StreamColBuffer::preallocate(DtaVarKind::Double, 1000))
             .collect();
         let error = layout.decode(&mut cols, &[0, 1, 2], &rows, 1000);
         assert_eq!(
@@ -3130,11 +2956,18 @@ mod tests {
             data.add_variable(var).unwrap();
         }
         let path = Path::new("big.dta");
-        let bytes = encode_dta(&data, path).unwrap();
+        // Today's format, those of Stata 13, 12 and 11.
+        for release in [Release::V118, Release::V117, Release::V115, Release::V114] {
+            let bytes = encode_dta_release_with_threads(&data, path, release, 1).unwrap();
+            the_chosen_observations_of(&bytes, path, n);
+        }
+    }
+
+    fn the_chosen_observations_of(bytes: &[u8], path: &Path, n: usize) {
         let read = |rows: Range<usize>, stop_after: usize| {
             let count = Cell::new(0);
             let file = CountedFile {
-                file: Cursor::new(&bytes),
+                file: Cursor::new(bytes),
                 read: &count,
             };
             let mut select = Select {

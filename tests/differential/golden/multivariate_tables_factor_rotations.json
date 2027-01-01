@@ -1,0 +1,190 @@
+{
+  "schema_version": 1,
+  "case_id": "multivariate_tables_factor_rotations",
+  "reference_engine": "stata-se",
+  "observation": {
+    "observed_rc": 0,
+    "scalars": {},
+    "matrices": {
+      "e(r_Ev)": {
+        "rows": 1,
+        "cols": 2,
+        "row_stripes": [
+          [
+            "",
+            "r1"
+          ]
+        ],
+        "col_stripes": [
+          [
+            "",
+            "Factor1"
+          ],
+          [
+            "",
+            "Factor2"
+          ]
+        ],
+        "values": [
+          {
+            "kind": "finite",
+            "value": 2.709787974362825
+          },
+          {
+            "kind": "finite",
+            "value": 1.6255159663753358
+          }
+        ]
+      },
+      "e(r_L)": {
+        "rows": 7,
+        "cols": 2,
+        "row_stripes": [
+          [
+            "",
+            "v1"
+          ],
+          [
+            "",
+            "v2"
+          ],
+          [
+            "",
+            "v3"
+          ],
+          [
+            "",
+            "v4"
+          ],
+          [
+            "",
+            "v5"
+          ],
+          [
+            "",
+            "v6"
+          ],
+          [
+            "",
+            "a_rather_long_variable_name"
+          ]
+        ],
+        "col_stripes": [
+          [
+            "",
+            "Factor1"
+          ],
+          [
+            "",
+            "Factor2"
+          ]
+        ],
+        "values": [
+          {
+            "kind": "finite",
+            "value": 0.8537999858136173
+          },
+          {
+            "kind": "finite",
+            "value": 0.010804307025560955
+          },
+          {
+            "kind": "finite",
+            "value": 0.8431027323907472
+          },
+          {
+            "kind": "finite",
+            "value": -0.006246392662418297
+          },
+          {
+            "kind": "finite",
+            "value": 0.023656991168216127
+          },
+          {
+            "kind": "finite",
+            "value": 0.7668149174640114
+          },
+          {
+            "kind": "finite",
+            "value": 0.8216537463181338
+          },
+          {
+            "kind": "finite",
+            "value": 0.00505373705493746
+          },
+          {
+            "kind": "finite",
+            "value": 0.7704249123328643
+          },
+          {
+            "kind": "finite",
+            "value": 0.008890859719337426
+          },
+          {
+            "kind": "finite",
+            "value": -0.023916212448068564
+          },
+          {
+            "kind": "finite",
+            "value": 0.7359679169938842
+          },
+          {
+            "kind": "finite",
+            "value": 0.013794143395968149
+          },
+          {
+            "kind": "finite",
+            "value": 0.7039898690814487
+          }
+        ]
+      },
+      "e(r_T)": {
+        "rows": 2,
+        "cols": 2,
+        "row_stripes": [
+          [
+            "",
+            "Factor1"
+          ],
+          [
+            "",
+            "Factor2"
+          ]
+        ],
+        "col_stripes": [
+          [
+            "",
+            "Factor1"
+          ],
+          [
+            "",
+            "Factor2"
+          ]
+        ],
+        "values": [
+          {
+            "kind": "finite",
+            "value": 0.9997300961250699
+          },
+          {
+            "kind": "finite",
+            "value": 0.02323219537104652
+          },
+          {
+            "kind": "finite",
+            "value": -0.02323219537104652
+          },
+          {
+            "kind": "finite",
+            "value": 0.9997300961250699
+          }
+        ]
+      }
+    },
+    "sample": null,
+    "dataset": null,
+    "stdout": "\nFactor analysis/correlation                      Number of obs    =      1,100\n    Method: principal-component factors          Retained factors =          2\n    Rotation: orthogonal varimax (Kaiser on)     Number of params =         13\n\n    --------------------------------------------------------------------------\n         Factor  |     Variance   Difference        Proportion   Cumulative\n    -------------+------------------------------------------------------------\n        Factor1  |      3.09284      0.91285            0.4418       0.4418\n        Factor2  |      2.17999            .            0.3114       0.7533\n    --------------------------------------------------------------------------\n    LR test: independent vs. saturated:  chi2(21) = 3858.74 Prob>chi2 = 0.0000\n\nRotated factor loadings (pattern matrix) and unique variances\n\n    -------------------------------------------------\n        Variable |  Factor1   Factor2 |   Uniqueness \n    -------------+--------------------+--------------\n              v1 |   0.8980    0.0104 |      0.1935  \n              v2 |   0.8917   -0.0072 |      0.2048  \n              v3 |   0.0257    0.8706 |      0.2414  \n              v4 |   0.8788    0.0046 |      0.2276  \n              v5 |   0.8469    0.0086 |      0.2827  \n              v6 |  -0.0282    0.8519 |      0.2735  \n    a_rather_l~e |   0.0148    0.8344 |      0.3036  \n    -------------------------------------------------\n\nFactor rotation matrix\n\n    --------------------------------\n                 | Factor1  Factor2 \n    -------------+------------------\n         Factor1 |  0.9996   0.0273 \n         Factor2 | -0.0273   0.9996 \n    --------------------------------\n\nFactor analysis/correlation                      Number of obs    =      1,100\n    Method: principal-component factors          Retained factors =          2\n    Rotation: orthogonal varimax (Kaiser on)     Number of params =         13\n\n    --------------------------------------------------------------------------\n         Factor  |     Variance   Difference        Proportion   Cumulative\n    -------------+------------------------------------------------------------\n        Factor1  |      3.09284      0.91285            0.4418       0.4418\n        Factor2  |      2.17999            .            0.3114       0.7533\n    --------------------------------------------------------------------------\n    LR test: independent vs. saturated:  chi2(21) = 3858.74 Prob>chi2 = 0.0000\n\nRotated factor loadings (pattern matrix) and unique variances\n\n    -------------------------------------------------\n        Variable |  Factor1   Factor2 |   Uniqueness \n    -------------+--------------------+--------------\n              v1 |   0.8980           |      0.1935  \n              v2 |   0.8917           |      0.2048  \n              v3 |             0.8706 |      0.2414  \n              v4 |   0.8788           |      0.2276  \n              v5 |   0.8469           |      0.2827  \n              v6 |             0.8519 |      0.2735  \n    a_rather_l~e |             0.8344 |      0.3036  \n    -------------------------------------------------\n    (blanks represent abs(loading)<.4)\n\nFactor rotation matrix\n\n    --------------------------------\n                 | Factor1  Factor2 \n    -------------+------------------\n         Factor1 |  0.9996   0.0273 \n         Factor2 | -0.0273   0.9996 \n    --------------------------------\n\nFactor analysis/correlation                      Number of obs    =      1,100\n    Method: principal-component factors          Retained factors =          2\n    Rotation: (unrotated)                        Number of params =         13\n\n    --------------------------------------------------------------------------\n         Factor  |   Eigenvalue   Difference        Proportion   Cumulative\n    -------------+------------------------------------------------------------\n        Factor1  |      3.09352      0.91422            0.4419       0.4419\n        Factor2  |      2.17931      1.72365            0.3113       0.7533\n        Factor3  |      0.45566      0.08513            0.0651       0.8184\n        Factor4  |      0.37053      0.00456            0.0529       0.8713\n        Factor5  |      0.36597      0.07933            0.0523       0.9236\n        Factor6  |      0.28664      0.03826            0.0409       0.9645\n        Factor7  |      0.24838            .            0.0355       1.0000\n    --------------------------------------------------------------------------\n    LR test: independent vs. saturated:  chi2(21) = 3858.74 Prob>chi2 = 0.0000\n\nUnrotated factor loadings (pattern matrix) and unique variances\n\n    -------------------------------------------------\n        Variable |  Factor1   Factor2 |   Uniqueness \n    -------------+--------------------+--------------\n              v1 |   0.8980   -0.0141 |      0.1935  \n              v2 |   0.8912   -0.0316 |      0.2048  \n              v3 |   0.0495    0.8696 |      0.2414  \n              v4 |   0.8786   -0.0194 |      0.2276  \n              v5 |   0.8468   -0.0146 |      0.2827  \n              v6 |  -0.0049    0.8523 |      0.2735  \n    a_rather_l~e |   0.0376    0.8336 |      0.3036  \n    -------------------------------------------------\n\nFactor analysis/correlation                      Number of obs    =      1,100\n    Method: principal-component factors          Retained factors =          2\n    Rotation: orthogonal varimax (Kaiser off)    Number of params =         13\n\n    --------------------------------------------------------------------------\n         Factor  |     Variance   Difference        Proportion   Cumulative\n    -------------+------------------------------------------------------------\n        Factor1  |      3.09283      0.91284            0.4418       0.4418\n        Factor2  |      2.18000            .            0.3114       0.7533\n    --------------------------------------------------------------------------\n    LR test: independent vs. saturated:  chi2(21) = 3858.74 Prob>chi2 = 0.0000\n\nRotated factor loadings (pattern matrix) and unique variances\n\n    -------------------------------------------------\n        Variable |  Factor1   Factor2 |   Uniqueness \n    -------------+--------------------+--------------\n              v1 |   0.8980           |      0.1935  \n              v2 |   0.8917           |      0.2048  \n              v3 |             0.8706 |      0.2414  \n              v4 |   0.8788           |      0.2276  \n              v5 |   0.8469           |      0.2827  \n              v6 |             0.8519 |      0.2735  \n    a_rather_l~e |             0.8344 |      0.3036  \n    -------------------------------------------------\n    (blanks represent abs(loading)<.2)\n\nFactor rotation matrix\n\n    --------------------------------\n                 | Factor1  Factor2 \n    -------------+------------------\n         Factor1 |  0.9996   0.0275 \n         Factor2 | -0.0275   0.9996 \n    --------------------------------\n\nFactor analysis/correlation                      Number of obs    =      1,100\n    Method: principal-component factors          Retained factors =          2\n    Rotation: oblique promax (Kaiser off)        Number of params =         13\n\n    --------------------------------------------------------------------------\n         Factor  |     Variance   Proportion    Rotated factors are correlated\n    -------------+------------------------------------------------------------\n        Factor1  |      3.09305       0.4419\n        Factor2  |      2.18027       0.3115\n    --------------------------------------------------------------------------\n    LR test: independent vs. saturated:  chi2(21) = 3858.74 Prob>chi2 = 0.0000\n\nRotated factor loadings (pattern matrix) and unique variances\n\n    -------------------------------------------------\n        Variable |  Factor1   Factor2 |   Uniqueness \n    -------------+--------------------+--------------\n              v1 |   0.8980    0.0064 |      0.1935  \n              v2 |   0.8918   -0.0112 |      0.2048  \n              v3 |   0.0213    0.8705 |      0.2414  \n              v4 |   0.8789    0.0007 |      0.2276  \n              v5 |   0.8469    0.0048 |      0.2827  \n              v6 |  -0.0326    0.8520 |      0.2735  \n    a_rather_l~e |   0.0106    0.8343 |      0.3036  \n    -------------------------------------------------\n\nFactor rotation matrix\n\n    --------------------------------\n                 | Factor1  Factor2 \n    -------------+------------------\n         Factor1 |  0.9997   0.0324 \n         Factor2 | -0.0229   0.9995 \n    --------------------------------\n\nFactor analysis/correlation                      Number of obs    =      1,100\n    Method: principal-component factors          Retained factors =          2\n    Rotation: (unrotated)                        Number of params =         13\n\n    --------------------------------------------------------------------------\n         Factor  |   Eigenvalue   Difference        Proportion   Cumulative\n    -------------+------------------------------------------------------------\n        Factor1  |      3.09352      0.91422            0.4419       0.4419\n        Factor2  |      2.17931      1.72365            0.3113       0.7533\n        Factor3  |      0.45566      0.08513            0.0651       0.8184\n        Factor4  |      0.37053      0.00456            0.0529       0.8713\n        Factor5  |      0.36597      0.07933            0.0523       0.9236\n        Factor6  |      0.28664      0.03826            0.0409       0.9645\n        Factor7  |      0.24838            .            0.0355       1.0000\n    --------------------------------------------------------------------------\n    LR test: independent vs. saturated:  chi2(21) = 3858.74 Prob>chi2 = 0.0000\n\nFactor loadings (pattern matrix) and unique variances\n\n    -------------------------------------------------\n        Variable |  Factor1   Factor2 |   Uniqueness \n    -------------+--------------------+--------------\n              v1 |   0.8980   -0.0141 |      0.1935  \n              v2 |   0.8912   -0.0316 |      0.2048  \n              v3 |   0.0495    0.8696 |      0.2414  \n              v4 |   0.8786   -0.0194 |      0.2276  \n              v5 |   0.8468   -0.0146 |      0.2827  \n              v6 |  -0.0049    0.8523 |      0.2735  \n    a_rather_l~e |   0.0376    0.8336 |      0.3036  \n    -------------------------------------------------\n\nFactor analysis/correlation                      Number of obs    =      1,100\n    Method: principal factors                    Retained factors =          2\n    Rotation: orthogonal varimax (Kaiser off)    Number of params =         13\n\n    --------------------------------------------------------------------------\n         Factor  |     Variance   Difference        Proportion   Cumulative\n    -------------+------------------------------------------------------------\n        Factor1  |      2.70979      1.08427            0.7153       0.7153\n        Factor2  |      1.62552            .            0.4291       1.1444\n    --------------------------------------------------------------------------\n    LR test: independent vs. saturated:  chi2(21) = 3858.74 Prob>chi2 = 0.0000\n\nRotated factor loadings (pattern matrix) and unique variances\n\n    -------------------------------------------------\n        Variable |  Factor1   Factor2 |   Uniqueness \n    -------------+--------------------+--------------\n              v1 |   0.8538    0.0108 |      0.2709  \n              v2 |   0.8431   -0.0062 |      0.2891  \n              v3 |   0.0237    0.7668 |      0.4114  \n              v4 |   0.8217    0.0051 |      0.3249  \n              v5 |   0.7704    0.0089 |      0.4064  \n              v6 |  -0.0239    0.7360 |      0.4578  \n    a_rather_l~e |   0.0138    0.7040 |      0.5042  \n    -------------------------------------------------\n\nFactor rotation matrix\n\n    --------------------------------\n                 | Factor1  Factor2 \n    -------------+------------------\n         Factor1 |  0.9997   0.0232 \n         Factor2 | -0.0232   0.9997 \n    --------------------------------\n",
+    "output_files": {},
+    "completed": true
+  }
+}

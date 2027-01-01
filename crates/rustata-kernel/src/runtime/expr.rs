@@ -16,13 +16,15 @@ use crate::session::{SessionError, StataMissing, StataScalar, StataSession};
 use rustata_mata::vmath;
 
 mod branches;
+mod groups;
 mod num_fns;
 mod row_blocks;
 mod row_numbers;
 
 use branches::BlockRun;
+use groups::{Groups, Piece};
 pub(crate) use num_fns::{DrawnExpr, SharedFn, draws};
-pub(crate) use row_blocks::{DenseRows, RowBlock};
+pub(crate) use row_blocks::{DenseRows, RowBlock, count_on, push_rows};
 pub(crate) use row_numbers::RowNumbers;
 
 /// Parsed Stata expression AST reusable across all rows of a dataset.
@@ -94,9 +96,7 @@ pub enum BinaryOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ByGroupContext {
     by_vars: Vec<String>,
-    group_start: Vec<usize>,
-    group_end: Vec<usize>,
-    group_count: usize,
+    groups: Arc<Groups>,
 }
 
 impl ByGroupContext {
@@ -107,21 +107,13 @@ impl ByGroupContext {
         n_obs: usize,
         starts: &[usize],
     ) -> Result<Self, SessionError> {
-        if n_obs == 0 {
-            if !starts.is_empty() {
-                return Err(SessionError::runtime(
-                    198,
-                    "by-group starts supplied for an empty dataset",
-                ));
-            }
-            return Ok(Self {
-                by_vars,
-                group_start: Vec::new(),
-                group_end: Vec::new(),
-                group_count: 0,
-            });
+        if n_obs == 0 && !starts.is_empty() {
+            return Err(SessionError::runtime(
+                198,
+                "by-group starts supplied for an empty dataset",
+            ));
         }
-        if starts.first() != Some(&0) {
+        if n_obs > 0 && starts.first() != Some(&0) {
             return Err(SessionError::runtime(
                 198,
                 "first by-group must start at row 0",
@@ -133,20 +125,9 @@ impl ByGroupContext {
                 "by-group starts must be strictly increasing and inside the dataset",
             ));
         }
-        let mut group_start = vec![0usize; n_obs];
-        let mut group_end = vec![0usize; n_obs];
-        for (idx, &start) in starts.iter().enumerate() {
-            let end = starts.get(idx + 1).copied().unwrap_or(n_obs);
-            for row in start..end {
-                group_start[row] = start;
-                group_end[row] = end;
-            }
-        }
         Ok(Self {
             by_vars,
-            group_start,
-            group_end,
-            group_count: starts.len(),
+            groups: Arc::new(Groups::from_starts(starts, n_obs)),
         })
     }
 
@@ -162,54 +143,17 @@ impl ByGroupContext {
             let var = dataset
                 .variable(name)
                 .ok_or_else(|| SessionError::runtime(111, format!("variable {name} not found")))?;
-            columns.push(var.data());
+            columns.push(var);
         }
         let n_obs = dataset.n_obs();
-        if n_obs == 0 {
-            return Ok(Self {
-                by_vars: by_vars.to_vec(),
-                group_start: Vec::new(),
-                group_end: Vec::new(),
-                group_count: 0,
-            });
-        }
-        let mut group_start = vec![0usize; n_obs];
-        let mut group_end = vec![0usize; n_obs];
-        let mut group_count = 0usize;
-        let mut start = 0usize;
-        match columns.as_slice() {
-            [col] => {
-                for row in 1..n_obs {
-                    if col.cmp_rows(row - 1, row) != Ordering::Equal {
-                        group_start[start..row].fill(start);
-                        group_end[start..row].fill(row);
-                        group_count += 1;
-                        start = row;
-                    }
-                }
-            }
-            cols => {
-                for row in 1..n_obs {
-                    if cols
-                        .iter()
-                        .any(|col| col.cmp_rows(row - 1, row) != Ordering::Equal)
-                    {
-                        group_start[start..row].fill(start);
-                        group_end[start..row].fill(row);
-                        group_count += 1;
-                        start = row;
-                    }
-                }
-            }
-        }
-        group_start[start..n_obs].fill(start);
-        group_end[start..n_obs].fill(n_obs);
-        group_count += 1;
+        let cells = columns.iter().map(|var| var.cells_epoch()).collect();
+        let groups = groups::remembered(cells, n_obs, || {
+            let columns: Vec<&ColumnData> = columns.iter().map(|var| var.data()).collect();
+            Groups::of_columns(&columns, n_obs)
+        });
         Ok(Self {
             by_vars: by_vars.to_vec(),
-            group_start,
-            group_end,
-            group_count,
+            groups,
         })
     }
 
@@ -221,18 +165,18 @@ impl ByGroupContext {
     /// Number of observation rows this context was prepared for.
     #[must_use]
     pub fn n_obs(&self) -> usize {
-        self.group_start.len()
+        self.groups.n_obs()
     }
 
     #[must_use]
-    pub const fn group_count(&self) -> usize {
-        self.group_count
+    pub fn group_count(&self) -> usize {
+        self.groups.count()
     }
 
     /// Half-open `[start, end)` bounds of the group containing `row`.
     #[must_use]
     pub fn group_bounds(&self, row: usize) -> Option<(usize, usize)> {
-        Some((*self.group_start.get(row)?, *self.group_end.get(row)?))
+        self.groups.bounds(row)
     }
 }
 
@@ -280,7 +224,7 @@ pub fn eval_scalar_expr(session: &StataSession, source: &str) -> Result<StataSca
 
 #[cfg(test)]
 thread_local! {
-    static EVAL_EXPR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static EVAL_EXPR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Evaluate a parsed expression at optional 0-based observation index `row`.
@@ -467,6 +411,11 @@ pub(crate) fn expr_counts_rows(expr: &Expr) -> bool {
         }
         Expr::Binary { left, right, .. } => expr_counts_rows(left) || expr_counts_rows(right),
     }
+}
+
+/// Whether the order of the rows matters to `expr`: it counts rows, takes lags or draws random numbers.
+pub(crate) fn order_matters(expr: &Expr) -> bool {
+    expr_counts_rows(expr) || expr_has_ts_term(expr) || num_fns::draws(expr)
 }
 
 /// Whether `expr` may read the variable `name`. A name in an expression can be an abbreviation.
@@ -767,16 +716,58 @@ fn lag_col_fill_packed_block(
     offset: i32,
     out: &mut [f64],
 ) {
-    if ctx.by_ctx.is_none() {
-        let lo = start_row as i64 + i64::from(offset);
-        let hi = lo + out.len() as i64;
-        if lo >= 0 && (hi as u64) <= (ctx.n_obs as u64) {
-            col_fill_packed_block(col, lo as usize, out);
-            return;
+    let far = offset.unsigned_abs() as usize;
+    // The rows of `out` whose neighbour is in the data.
+    let have = if offset < 0 {
+        far.saturating_sub(start_row).min(out.len())..out.len()
+    } else {
+        let last = ctx.n_obs.saturating_sub(far);
+        0..last.saturating_sub(start_row).min(out.len())
+    };
+    out[..have.start].fill(PACKED_MISSING_DOT);
+    out[have.end..].fill(PACKED_MISSING_DOT);
+    if !have.is_empty() {
+        let first = if offset < 0 {
+            start_row + have.start - far
+        } else {
+            start_row + far
+        };
+        col_fill_packed_block(col, first, &mut out[have]);
+    }
+    let Some(groups) = ctx.groups() else {
+        return;
+    };
+    for Piece { group, rows } in groups.pieces(start_row, out.len()) {
+        // The neighbours of these rows are in another group.
+        let without = if offset < 0 {
+            rows.start..rows.end.min(group.start.saturating_add(far))
+        } else {
+            rows.start.max(group.end.saturating_sub(far))..rows.end
+        };
+        if !without.is_empty() {
+            out[without.start - start_row..without.end - start_row].fill(PACKED_MISSING_DOT);
         }
     }
-    for (i, dst) in out.iter_mut().enumerate() {
-        *dst = lag_col_packed_single(col, ctx, start_row + i, offset);
+}
+
+/// Replaces each number `k` of `out` by the value of `col` in the row `k` of `group`.
+fn subscripts(col: &ColumnData, group: std::ops::Range<usize>, out: &mut [f64]) {
+    // `x[1]` and `x[_N]` ask for the same row again and again.
+    let mut last = (f64::NAN, PACKED_MISSING_DOT);
+    for cell in out {
+        let k = *cell;
+        if k != last.0 {
+            let row = if k > MAX_STATA_DOUBLE {
+                None
+            } else {
+                subscript_offset(k, group.len())
+            };
+            let value = row.map_or(PACKED_MISSING_DOT, |row| {
+                col_get_packed_f64(col, group.start + row)
+            });
+            last = (k, value);
+        }
+        *cell = last.1;
     }
 }
 
@@ -1401,13 +1392,64 @@ impl<'a> BoundEvalCtx<'a> {
         ts_ref.reader(self.n_obs, |idx| self.cols.col(idx))
     }
 
+    /// The groups of the `by` prefix, if there is one for these rows.
+    #[inline]
+    fn groups(&self) -> Option<&'a Groups> {
+        let groups = &*self.by_ctx?.groups;
+        (groups.n_obs() == self.n_obs).then_some(groups)
+    }
+
     #[inline]
     pub(crate) fn group_bounds(&self, row: usize) -> Option<(usize, usize)> {
-        let ctx = self.by_ctx?;
-        if ctx.n_obs() != self.n_obs {
-            return None;
+        self.groups()?.bounds(row)
+    }
+
+    /// Writes `_n` of the rows from `first` on.
+    #[inline]
+    fn row_numbers(&self, first: usize, out: &mut [f64]) {
+        if let Some(groups) = self.groups() {
+            groups.row_numbers(first, out);
+        } else {
+            for (k, n) in out.iter_mut().enumerate() {
+                *n = (first + k + 1) as f64;
+            }
         }
-        ctx.group_bounds(row)
+    }
+
+    /// Writes `_N` of the rows from `first` on.
+    #[inline]
+    fn group_sizes(&self, first: usize, out: &mut [f64]) {
+        match self.groups() {
+            Some(groups) => groups.sizes(first, out),
+            None => out.fill(self.n_obs as f64),
+        }
+    }
+
+    /// Adds up `out`, the values of the rows from `first` on, within each group. A missing value
+    /// counts as zero.
+    pub(crate) fn running_sums(&self, first: usize, state: &mut RunningSumState, out: &mut [f64]) {
+        let mut add = |group: usize, values: &mut [f64]| {
+            if state.last_group != Some(group) {
+                state.last_group = Some(group);
+                state.total = 0.0;
+            }
+            for value in values {
+                state.total += if *value <= MAX_STATA_DOUBLE {
+                    *value
+                } else {
+                    0.0
+                };
+                *value = pack_f64(state.total);
+            }
+        };
+        match self.groups() {
+            Some(groups) => {
+                for Piece { group, rows } in groups.pieces(first, out.len()) {
+                    add(group.start, &mut out[rows.start - first..rows.end - first]);
+                }
+            }
+            None => add(0, out),
+        }
     }
 
     /// The row whose value `x[index]` is in `row`: `index` counts within the group of a `by`
@@ -2604,21 +2646,24 @@ impl FlatBoundProg {
                 lag_col_fill_packed_block(cols[slot as usize], ctx, start_row, offset, out);
                 return;
             }
-            FastKernel::RowNum if ctx.by_ctx.is_none() => {
-                for (i, dst) in out.iter_mut().enumerate() {
-                    *dst = (start_row + i + 1) as f64;
-                }
+            FastKernel::RowNum => {
+                ctx.row_numbers(start_row, out);
                 return;
             }
-            FastKernel::NObs if ctx.by_ctx.is_none() => {
-                out.fill(ctx.n_obs as f64);
+            FastKernel::NObs => {
+                ctx.group_sizes(start_row, out);
                 return;
             }
-            FastKernel::RowNumOpConst { op, rhs } if ctx.by_ctx.is_none() => {
-                for (i, dst) in out.iter_mut().enumerate() {
-                    *dst = (start_row + i + 1) as f64;
-                }
+            FastKernel::RowNumOpConst { op, rhs } => {
+                ctx.row_numbers(start_row, out);
                 eval_binary_block_const_rhs(op, out, rhs);
+                return;
+            }
+            FastKernel::RowNumOpNObs { op } => {
+                let mut sizes = [0.0f64; FLAT_BLOCK_LEN];
+                ctx.row_numbers(start_row, out);
+                ctx.group_sizes(start_row, &mut sizes[..len]);
+                eval_binary_block(op, out, &sizes[..len]);
                 return;
             }
             FastKernel::General => {}
@@ -2800,83 +2845,60 @@ impl FlatBoundProg {
                 FlatOp::Ts(slot) => {
                     let reader = ctx.ts_reader(&self.ts_refs[slot as usize]);
                     let dst = &mut stack[sp][..len];
-                    for (i, d) in dst.iter_mut().enumerate() {
-                        *d = reader.eval(chunk.row_at(i)).to_packed_double().raw();
+                    match chunk {
+                        FlatChunk::Contig(start) => reader.fill(start, dst),
+                        FlatChunk::Rows(rows) => {
+                            for (d, &row) in dst.iter_mut().zip(rows) {
+                                *d = reader.eval(row).to_packed_double().raw();
+                            }
+                        }
                     }
                     sp += 1;
                 }
                 FlatOp::SubscriptCol(slot) => {
                     let col = cols[slot as usize];
                     let buf = &mut stack[sp - 1][..len];
-                    if ctx.by_ctx.is_none() {
-                        let span = ctx.n_obs;
-                        for dst in buf.iter_mut() {
-                            let idx_f = *dst;
-                            *dst = if idx_f > MAX_STATA_DOUBLE {
-                                PACKED_MISSING_DOT
-                            } else {
-                                match subscript_offset(idx_f, span) {
-                                    Some(off) => col_get_packed_f64(col, off),
-                                    None => PACKED_MISSING_DOT,
-                                }
-                            };
+                    match (ctx.groups(), chunk) {
+                        (None, _) => subscripts(col, 0..ctx.n_obs, buf),
+                        (Some(groups), FlatChunk::Contig(start)) => {
+                            for Piece { group, rows } in groups.pieces(start, len) {
+                                subscripts(
+                                    col,
+                                    group,
+                                    &mut buf[rows.start - start..rows.end - start],
+                                );
+                            }
                         }
-                    } else {
-                        for (i, dst) in buf.iter_mut().enumerate() {
-                            let idx_f = *dst;
-                            let row = chunk.row_at(i);
-                            *dst = if idx_f > MAX_STATA_DOUBLE {
-                                PACKED_MISSING_DOT
-                            } else {
-                                let (base, span) = match ctx.group_bounds(row) {
-                                    Some((s, e)) => (s, e - s),
-                                    None => (0, ctx.n_obs),
-                                };
-                                match subscript_offset(idx_f, span) {
-                                    Some(off) => col_get_packed_f64(col, base + off),
-                                    None => PACKED_MISSING_DOT,
-                                }
-                            };
+                        (Some(_), FlatChunk::Rows(rows)) => {
+                            for (cell, &row) in buf.iter_mut().zip(rows) {
+                                let (start, end) = ctx.group_bounds(row).unwrap_or((0, ctx.n_obs));
+                                subscripts(col, start..end, std::slice::from_mut(cell));
+                            }
                         }
                     }
                 }
                 FlatOp::RowNum => {
                     let dst = &mut stack[sp][..len];
-                    if ctx.by_ctx.is_none() {
-                        match chunk {
-                            FlatChunk::Contig(start) => {
-                                for (i, d) in dst.iter_mut().enumerate() {
-                                    *d = (start + i + 1) as f64;
-                                }
+                    match chunk {
+                        FlatChunk::Contig(start) => ctx.row_numbers(start, dst),
+                        FlatChunk::Rows(rows) => {
+                            for (d, &row) in dst.iter_mut().zip(rows) {
+                                let start = ctx.group_bounds(row).map_or(0, |(start, _)| start);
+                                *d = (row - start + 1) as f64;
                             }
-                            FlatChunk::Rows(rows) => {
-                                for (d, &row) in dst.iter_mut().zip(rows) {
-                                    *d = (row + 1) as f64;
-                                }
-                            }
-                        }
-                    } else {
-                        for (i, d) in dst.iter_mut().enumerate() {
-                            let row = chunk.row_at(i);
-                            *d = match ctx.group_bounds(row) {
-                                Some((start, _)) => (row - start + 1) as f64,
-                                None => (row + 1) as f64,
-                            };
                         }
                     }
                     sp += 1;
                 }
                 FlatOp::NObs => {
                     let dst = &mut stack[sp][..len];
-                    if ctx.by_ctx.is_none() {
-                        dst.fill(ctx.n_obs as f64);
-                    } else {
-                        for (i, d) in dst.iter_mut().enumerate() {
-                            let row = chunk.row_at(i);
-                            *d = match ctx.group_bounds(row) {
-                                Some((start, end)) => (end - start) as f64,
-                                None => ctx.n_obs as f64,
-                            };
+                    match chunk {
+                        FlatChunk::Contig(start) => ctx.group_sizes(start, dst),
+                        FlatChunk::Rows(rows) => {
+                            for (d, &row) in dst.iter_mut().zip(rows) {
+                                let (start, end) = ctx.group_bounds(row).unwrap_or((0, ctx.n_obs));
+                                *d = (end - start) as f64;
+                            }
                         }
                     }
                     sp += 1;
@@ -3067,32 +3089,12 @@ impl FlatBoundProg {
                         .expect("running-sum state provided for FlatOp::RunningSum")
                         [slot as usize];
                     let buf = &mut stack[sp - 1][..len];
-                    if ctx.by_ctx.is_none() {
-                        let mut total = if state.last_group == Some(0) {
-                            state.total
-                        } else {
-                            state.last_group = Some(0);
-                            0.0
-                        };
-                        for dst in buf.iter_mut() {
-                            let x = if *dst <= MAX_STATA_DOUBLE { *dst } else { 0.0 };
-                            total += x;
-                            *dst = pack_f64(total);
-                        }
-                        state.total = total;
-                    } else {
-                        for (i, dst) in buf.iter_mut().enumerate() {
-                            let row = chunk.row_at(i);
-                            let x = if *dst <= MAX_STATA_DOUBLE { *dst } else { 0.0 };
-                            let group_start = ctx.group_bounds(row).map_or(0, |(s, _)| s);
-                            let total = if state.last_group == Some(group_start) {
-                                state.total + x
-                            } else {
-                                state.last_group = Some(group_start);
-                                x
-                            };
-                            state.total = total;
-                            *dst = pack_f64(total);
+                    match chunk {
+                        FlatChunk::Contig(start) => ctx.running_sums(start, state, buf),
+                        FlatChunk::Rows(rows) => {
+                            for (cell, &row) in buf.iter_mut().zip(rows) {
+                                ctx.running_sums(row, state, std::slice::from_mut(cell));
+                            }
                         }
                     }
                 }
@@ -4160,6 +4162,7 @@ impl BoundNumExpr {
             first: 0,
             end: len,
             mask,
+            whole_from: self.whole_from(),
         };
         let unpacked = |value| PackedDouble::from_raw(value).to_stata_num();
         #[cfg(not(target_arch = "wasm32"))]
@@ -4195,18 +4198,9 @@ impl BoundNumExpr {
                     let n = (len - start).min(FLAT_BLOCK_LEN);
                     let block = rows.block(start, n, &mut places);
                     let values = self.eval_row_block(&prep, ctx, None, &block, &mut values);
-                    match block {
-                        RowBlock::Contig(first, _) => {
-                            for (cell, &value) in out[first..].iter_mut().zip(values) {
-                                *cell = unpacked(value);
-                            }
-                        }
-                        RowBlock::Rows(rows) => {
-                            for (&row, &value) in rows.iter().zip(values) {
-                                out[row] = unpacked(value);
-                            }
-                        }
-                    }
+                    block.zip_cells(&mut out, 0, values, |cell, value, on| {
+                        *cell = if on { unpacked(value) } else { *cell };
+                    });
                 }
                 out
             }
@@ -5123,7 +5117,7 @@ fn compile_call(
             real => Some(BoundNumExpr::str_num(real)),
         },
         "strlen" | "length" | "ustrlen" | "wordcount" | "strpos" | "index" | "strrpos"
-        | "indexnot" | "strmatch" | "date" | "daily" | "clock"
+        | "indexnot" | "strmatch" | "date" | "daily" | "clock" | "regexm" | "ustrregexm"
             if name != "Clock" =>
         {
             BoundStrNum::compile_call(&lower, args, session, forbid_subscript_col)
@@ -8148,6 +8142,8 @@ mod tests {
             700.0,
             709.9,
             -746.0,
+            -37.519_379_347_120_46,
+            -37.6,
             1e300,
             -1e300,
             5e-324,
@@ -8158,8 +8154,8 @@ mod tests {
         ];
         let ordinary = (0..500).map(|i| (f64::from(i) * 0.7).sin() * 30.0);
         let given: Vec<f64> = special.into_iter().chain(ordinary).collect();
-        use UnaryMathFn::{Exp, InvLogit, Ln, Log10, Sqrt, Trunc};
-        for function in [Exp, InvLogit, Ln, Log10, Sqrt, Trunc] {
+        use UnaryMathFn::{Exp, InvLogit, Ln, Log10, Normal, Sqrt, Trunc};
+        for function in [Exp, InvLogit, Ln, Log10, Normal, Sqrt, Trunc] {
             let mut block = given.clone();
             function.eval_block(&mut block);
             for (&v, y) in given.iter().zip(block) {

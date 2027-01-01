@@ -588,7 +588,7 @@ mod tests {
     use super::*;
     use crate::rng::SplitMix64;
 
-    fn pool_run<R: Send>(threads: usize, f: impl FnOnce(&Pool) -> R) -> R {
+    fn pool_run<R: Send>(threads: usize, f: impl FnOnce(&Pool) -> R + Send) -> R {
         par::with_pool(threads, f).unwrap()
     }
 

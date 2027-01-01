@@ -1,9 +1,9 @@
-//! `exp`, `ln` and `ln_1p` of whole slices, four values at a time, with the bits of the C library.
+//! `exp`, `ln`, `ln_1p` and `exp_m1` of whole slices, four values at a time, with the bits of the C library.
 //!
 //! The formulas and tables of `exp` and `ln` are those of Arm's optimized routines, which glibc
-//! has used since 2.28; `ln_1p` follows fdlibm. A product and a sum are fused exactly where they
+//! has used since 2.28; `ln_1p` and `exp_m1` follow fdlibm. A product and a sum are fused exactly where they
 //! are in glibc's own build for processors with FMA, so both give the same bits; glibc 2.35 has no
-//! such build of `ln_1p`, so there is a second form that fuses nothing. Which of the two, if any,
+//! such build of the last two, so there is a second form that fuses nothing. Which of the two, if any,
 //! has the bits of this machine's library is found out once, on first use. If none has, or the
 //! processor has no AVX2 and FMA, the functions here call the library for each value. So no result
 //! depends on which of these happened.
@@ -11,7 +11,7 @@
 //! `exp` and `ln`: Copyright (c) 2018-2023, Arm Limited.
 //! SPDX-License-Identifier: MIT OR Apache-2.0 WITH LLVM-exception
 //!
-//! `ln_1p`: Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. Developed at
+//! `ln_1p` and `exp_m1`: Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. Developed at
 //! SunPro, a Sun Microsystems, Inc. business. Permission to use, copy, modify, and distribute
 //! this software is freely granted, provided that this notice is preserved.
 //!
@@ -100,11 +100,17 @@ pub fn ln_1p(values: &mut [f64]) {
     Function::Ln1p.apply(values);
 }
 
+/// Replaces every value by [`f64::exp_m1`] of it.
+pub fn exp_m1(values: &mut [f64]) {
+    Function::ExpM1.apply(values);
+}
+
 #[derive(Clone, Copy)]
 enum Function {
     Exp,
     Ln,
     Ln1p,
+    ExpM1,
 }
 
 impl Function {
@@ -124,6 +130,7 @@ impl Function {
             Self::Exp => f64::exp,
             Self::Ln => f64::ln,
             Self::Ln1p => f64::ln_1p,
+            Self::ExpM1 => f64::exp_m1,
         };
         values.iter_mut().for_each(|v| *v = library(*v));
     }
@@ -161,6 +168,8 @@ mod wasm_lanes {
                 let (c, near) = (Ln::new(), Near::new());
                 in_twos(values, |x| c.ln_1p(&near, x), f64::ln_1p);
             }
+            // Rare in the browser, which has the library's function for it.
+            Function::ExpM1 => function.apply_library(values),
         }
     }
 
@@ -420,7 +429,8 @@ mod lanes {
     use pulp::x86::V3;
     use pulp::{NullaryFnOnce, cast};
     use std::arch::x86_64::{
-        __m128i, __m256d, __m256i, _CMP_GE_OQ, _CMP_GT_OQ, _CMP_LT_OQ, _CMP_NEQ_OQ,
+        __m128i, __m256d, __m256i, _CMP_EQ_OQ, _CMP_GE_OQ, _CMP_GT_OQ, _CMP_LE_OQ, _CMP_LT_OQ,
+        _CMP_NEQ_OQ, _MM_FROUND_NO_EXC, _MM_FROUND_TO_ZERO,
     };
     use std::sync::OnceLock;
 
@@ -436,7 +446,7 @@ mod lanes {
         /// The lanes that give the bits of the C library for `function`, if any do.
         #[inline]
         pub(super) fn with_bits_of_library(function: Function) -> Option<Self> {
-            static LANES: [OnceLock<Option<Lanes>>; 3] = [const { OnceLock::new() }; 3];
+            static LANES: [OnceLock<Option<Lanes>>; 4] = [const { OnceLock::new() }; 4];
             *LANES[function as usize].get_or_init(|| {
                 let v3 = V3::try_new()?;
                 let forms = [true, false].map(|fused| Self { v3, fused });
@@ -507,6 +517,7 @@ mod lanes {
                 Function::Exp => in_fours(values, |x| lanes.exp(x), f64::exp),
                 Function::Ln => in_fours(values, |x| lanes.ln(x), f64::ln),
                 Function::Ln1p => in_fours(values, |x| lanes.ln_1p(x), f64::ln_1p),
+                Function::ExpM1 => in_fours(values, |x| lanes.exp_m1(x), f64::exp_m1),
             }
         }
     }
@@ -644,7 +655,8 @@ mod lanes {
             (first, avx2._mm256_unpackhi_epi64(even, odd))
         }
 
-        /// `e^x`, and the lanes left to the library (512 and more on either side).
+        /// `e^x`, and the lanes left to the library: 512 and more on either side, where it rounds in
+        /// another way, up to the numbers whose result is exactly 0.
         #[inline(always)]
         fn exp(self, x: __m256d) -> (__m256d, i32) {
             const INV_LN2_N: u64 = 0x4067_1547_652b_82fe;
@@ -670,8 +682,10 @@ mod lanes {
             let high = self.mul_add(r, c(C5), c(C4));
             let t = self.mul_add(r2, low, self.add(cast(tail), r));
             let t = self.mul_add(self.mul(r2, r2), high, t);
-            let ok = self.within(x, -511.0, 512.0);
-            (self.mul_add(scale, t, scale), self.lanes_of(ok) ^ 15)
+            let y = self.mul_add(scale, t, scale);
+            let zero = self.compare::<_CMP_LE_OQ>(x, -746.0);
+            let ok = self.0.avx._mm256_or_pd(self.within(x, -511.0, 512.0), zero);
+            (self.unless(zero, y), self.lanes_of(ok) ^ 15)
         }
 
         /// `ln x`, and the lanes left to the library (zero, negative, subnormal, infinite).
@@ -827,6 +841,79 @@ mod lanes {
             );
             (y, (self.lanes_of(ok) ^ 15) | self.lanes_of(short))
         }
+
+        /// `e^x - 1`, and the lanes left to the library: `|x|` below `2^-54` and from 38.8 on.
+        #[inline(always)]
+        fn exp_m1(self, x: __m256d) -> (__m256d, i32) {
+            const LN2_HI: u64 = 0x3fe6_2e42_fee0_0000;
+            const LN2_LO: u64 = 0x3dea_39ef_3579_3c76;
+            const INV_LN2: u64 = 0x3ff7_1547_652b_82fe;
+            const Q1: u64 = 0xbfa1_1111_1111_10f4;
+            const Q2: u64 = 0x3f5a_01a0_19fe_5585;
+            const Q3: u64 = 0xbf14_ce19_9eaa_dbb7;
+            const Q4: u64 = 0x3ed0_cfca_86e6_5239;
+            const Q5: u64 = 0xbe8a_fdb7_6e09_c32d;
+            // The library tells ranges apart by the upper half of a value: this is ln(2) / 2.
+            const UP_TO_HALF: u64 = 0x3fd6_2e43_0000_0000;
+            const FROM: u64 = 0x3c90_0000_0000_0000;
+            const SHIFT: f64 = 6_755_399_441_055_744.0; // 1.5 * 2^52
+            let c = |v: u64| self.all(bits(v));
+            let (one, half) = (self.all(1.0), self.all(0.5));
+            let (avx, avx2) = (self.0.avx, self.0.avx2);
+            let size = self.abs(x);
+
+            // x = k ln2 + r, and `lost` is what rounding took from r
+            let signed_half = avx._mm256_or_pd(half, self.and(x, self.all(-0.0)));
+            let k = self.mul_add(c(INV_LN2), x, signed_half);
+            let k = avx._mm256_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(k);
+            let k = self.unless(self.compare::<_CMP_LT_OQ>(size, bits(UP_TO_HALF)), k);
+            let hi = self.sub(x, self.mul(k, c(LN2_HI)));
+            let lo = self.mul(k, c(LN2_LO));
+            let r = self.sub(hi, lo);
+            let lost = self.sub(self.sub(hi, r), lo);
+
+            let half_r = self.mul(half, r);
+            let square = self.mul(r, half_r);
+            let square2 = self.mul(square, square);
+            let square4 = self.mul(square2, square2);
+            let r1 = self.mul_add(square, c(Q1), one);
+            let r2 = self.mul_add(square, c(Q3), c(Q2));
+            let r3 = self.mul_add(square, c(Q5), c(Q4));
+            let r1 = self.mul_add(square4, r3, self.mul_add(square2, r2, r1));
+            let t = self.mul_add(self.negate(r1), half_r, self.all(3.0));
+            let below = self.mul_add(self.negate(r), t, self.all(6.0));
+            let e = self.mul(square, self.div(self.sub(r1, t), below));
+
+            // k = 0
+            let y_0 = self.sub(r, self.mul_add(r, e, self.negate(square)));
+            let e = self.mul_add(r, self.sub(e, lost), self.negate(lost));
+            let e = self.sub(e, square);
+            let rest = self.sub(r, e);
+            // 2^k and 2^-k
+            let power = |k: __m256d| -> __m256d {
+                let k: __m256i = cast(self.add(k, self.all(SHIFT)));
+                let k = avx2._mm256_add_epi64(k, self.all_bits(1023));
+                cast(avx2._mm256_slli_epi64::<52>(k))
+            };
+            let (up, down) = (power(k), power(self.negate(k)));
+            let e_less_r = self.sub(e, r);
+            // k <= -2, then 2 <= k < 20 and 20 <= k
+            let y = self.sub(self.mul(self.sub(one, e_less_r), up), one);
+            let middle = self.mul(self.sub(self.sub(one, down), e_less_r), up);
+            let y = self.select(self.compare::<_CMP_GE_OQ>(k, 2.0), middle, y);
+            let high = self.mul(self.add(self.sub(r, self.add(e, down)), one), up);
+            let y = self.select(self.compare::<_CMP_GE_OQ>(k, 20.0), high, y);
+            // k = 1
+            let above = self.add(one, self.mul(self.all(2.0), rest));
+            let under = self.mul(self.all(-2.0), self.sub(e, self.add(r, half)));
+            let y_1 = self.select(self.compare::<_CMP_LT_OQ>(r, -0.25), under, above);
+            let y = self.select(self.compare::<_CMP_EQ_OQ>(k, 1.0), y_1, y);
+            // k = -1
+            let y_minus_1 = self.sub(self.mul(half, rest), half);
+            let y = self.select(self.compare::<_CMP_EQ_OQ>(k, -1.0), y_minus_1, y);
+            let y = self.select(self.compare::<_CMP_EQ_OQ>(k, 0.0), y_0, y);
+            (y, self.lanes_of(self.within(size, bits(FROM), 38.8)) ^ 15)
+        }
     }
 }
 
@@ -975,7 +1062,7 @@ static LN_TABLE: [[u64; 2]; 128] = [
 /// Among random values that can take millions of tries.
 #[cfg(target_arch = "x86_64")]
 #[rustfmt::skip]
-static TELLING: [&[u64]; 3] = [
+static TELLING: [&[u64]; 4] = [
     &[
         0xbff6_61bd_b387_dcc0, 0xc06f_6e29_cd57_f042, 0x4050_704e_f891_72e0, 0x3fc2_566a_31ce_23d0,
         0xc07b_ceed_f934_a634, 0xc04e_6ea0_ad6e_6170, 0xc069_b54f_2652_51a0, 0x4068_9403_33b7_09d8,
@@ -1006,6 +1093,11 @@ static TELLING: [&[u64]; 3] = [
         0xbfd2_69c2_a527_4467, 0xbfd1_d576_1a77_729a, 0xbfd5_2983_11c4_f601, 0xbfc6_e481_6f14_c62f,
         0x3fe2_469d_ed5b_071d, 0xbfca_a8e2_d07f_5dfe, 0x3fda_5222_4ada_2a94, 0xbfd0_042e_0143_8c94,
     ],
+    &[
+        0x3ff0_8e52_9e9d_79bd, 0x4042_9312_e701_cbdd, 0x4036_9272_b5e0_c871, 0x3fd8_2783_3a51_51dd,
+        0x3fd9_5b9e_8951_be2e, 0x3ff0_4942_1900_0264, 0x4024_1de0_eca1_0452, 0x403c_c88a_e59a_e503,
+        0x3fcb_ef80_f6ba_a2b9, 0x3fcd_eae9_7342_67f0, 0xbfd7_c653_0295_171b, 0x3ff0_a6aa_5dc4_a91e,
+    ],
 ];
 
 #[cfg(test)]
@@ -1029,6 +1121,7 @@ mod tests {
             -511.0,
             709.79,
             -745.2,
+            -746.0,
             -708.4,
             9_007_199_254_740_992.0,
             1.862_645_149_230_957e-9,
@@ -1042,6 +1135,17 @@ mod tests {
             f64::NEG_INFINITY,
             std::f64::consts::SQRT_2,
             8.988_465_674_311_579e307,
+            // Where `exp_m1` changes its formula.
+            5.551_115_123_125_783e-17,
+            0.346_573_829_650_878_9,
+            -0.346_573_829_650_878_9,
+            1.039_720_770_839_917_9,
+            -1.039_720_770_839_917_9,
+            std::f64::consts::LN_2 - 0.25,
+            13.516_370_020_918_433,
+            55.5 * std::f64::consts::LN_2,
+            38.8,
+            -38.8,
         ];
         let around = borders.iter().flat_map(|&v: &f64| {
             (-3_i64..=3).map(move |step| f64::from_bits(v.to_bits().wrapping_add_signed(step)))
@@ -1084,7 +1188,7 @@ mod tests {
 
     #[test]
     fn slices_have_the_bits_of_the_library() {
-        for function in [Function::Exp, Function::Ln, Function::Ln1p] {
+        for function in [Function::Exp, Function::Ln, Function::Ln1p, Function::ExpM1] {
             let given = values();
             // Lengths that leave no, one, two and three values for the end.
             for length in given.len() - 3..=given.len() {

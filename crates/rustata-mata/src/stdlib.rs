@@ -37,6 +37,7 @@ use statrs::function::gamma::{checked_gamma_lr, checked_gamma_ur, digamma, gamma
 use crate::error::{MataError, MataResult};
 use crate::host::{AddVarType, ExecStataOptions, MataHost, ObsSpec, SelectVar, VarRef, VarSpec};
 use crate::linalg::{self, CrossSide, QuadSum};
+use crate::sorted_rows::SortedRows;
 use crate::value::{
     AssocArray, AssocKey, AssocKeyAtom, AssocKeyType, ComplexMatrix, MataComplex, MataPointer,
     MataReal, MataString, MataValue, Matrix, MissingTag, RealMatrix, StringMatrix, ViewHandle,
@@ -65,47 +66,141 @@ pub(crate) struct BuiltinEntry {
     pub(crate) name: &'static str,
     pub(crate) func: Builtin,
     pub(crate) meta: crate::effects::BuiltinMeta,
-    /// What `func` does with real scalars, if nothing but this.
-    pub(crate) of_reals: Option<OfReals>,
+    /// What `func` does with real scalars, for each of [`Arguments`], if nothing but this.
+    pub(crate) of_reals: &'static [Option<OfReals>; 3],
 }
 
-/// A function of finite reals.
+/// How a call gives real scalars to a function.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Arguments {
+    /// `f(x)`
+    One,
+    /// `f(x, y)`
+    Two,
+    /// `f((x, y))` or `f((x \ y))`
+    Joined,
+}
+
+/// A function of one or two real scalars.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum OfReals {
+pub(crate) struct OfReals {
+    of_finite: OfFinite,
+    /// The result if an argument is missing. A function of one number gets it twice.
+    of_missing: fn(MataReal, MataReal) -> MataReal,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum OfFinite {
     One(fn(f64) -> f64),
     Two(fn(f64, f64) -> f64),
 }
 
 impl OfReals {
-    /// `None` if the number of arguments is wrong or one of them is missing.
     #[inline]
-    pub(crate) fn call(self, x: MataReal, y: Option<MataReal>) -> Option<MataReal> {
-        if x.is_missing() || y.is_some_and(MataReal::is_missing) {
-            return None;
+    pub(crate) fn call(self, x: MataReal, y: Option<MataReal>) -> MataReal {
+        let y = y.unwrap_or(x);
+        if x.is_missing() || y.is_missing() {
+            return (self.of_missing)(x, y);
         }
-        match (self, y) {
-            (Self::One(f), None) => Some(unary_real(x, f)),
-            (Self::Two(f), Some(y)) => Some(arith(x, y, f)),
-            _ => None,
-        }
+        MataReal::new(match self.of_finite {
+            OfFinite::One(f) => f(x.to_stata_double()),
+            OfFinite::Two(f) => f(x.to_stata_double(), y.to_stata_double()),
+        })
     }
 }
 
-pub(crate) fn of_reals(name: &str) -> Option<OfReals> {
-    use OfReals::{One, Two};
-    Some(match name {
-        "abs" => One(f64::abs),
-        "sqrt" => One(f64::sqrt),
-        "exp" => One(f64::exp),
-        "ln" | "log" => One(f64::ln),
-        "floor" => One(f64::floor),
-        "ceil" => One(f64::ceil),
-        "trunc" => One(f64::trunc),
-        "sign" => One(sign_real),
-        "mod" => Two(mod_real),
-        "round" => Two(round_real),
-        "reldif" => Two(reldif_real),
+impl BuiltinEntry {
+    /// The function of `x` or of `x` and `y`.
+    #[inline]
+    pub(crate) fn of_scalars(&self, has_second: bool) -> Option<OfReals> {
+        self.of_reals[if has_second {
+            Arguments::Two
+        } else {
+            Arguments::One
+        } as usize]
+    }
+}
+
+/// What the function `name` does with these arguments, which is all that it does.
+pub(crate) fn of_reals(name: &str, arguments: Arguments) -> Option<OfReals> {
+    use Arguments as A;
+    use OfFinite::{One, Two};
+    let of_missing: fn(MataReal, MataReal) -> MataReal = match (name, arguments) {
+        ("floor" | "ceil" | "trunc" | "round", A::One) => |x, _| x,
+        ("round", A::Two) => |x, y| if y.is_missing() { MataReal::MISSING } else { x },
+        ("reldif", A::Two) => reldif_cell,
+        ("editmissing", A::Two) => |x, y| if x.is_missing() { y } else { x },
+        ("missing" | "hasmissing", A::One) => |_, _| MataReal::ONE,
+        ("nonmissing", A::One) => |_, _| MataReal::ZERO,
+        // The other one, if that is a number.
+        ("min" | "max", A::Joined) => |x, y| match (x.is_missing(), y.is_missing()) {
+            (false, _) => x,
+            (_, false) => y,
+            _ => MataReal::MISSING,
+        },
+        _ => |_, _| MataReal::MISSING,
+    };
+    let of_finite = match (name, arguments) {
+        ("abs", A::One) => One(f64::abs),
+        ("sqrt", A::One) => One(f64::sqrt),
+        ("exp", A::One) => One(f64::exp),
+        ("ln" | "log", A::One) => One(f64::ln),
+        ("ln1p", A::One) => One(f64::ln_1p),
+        ("log10", A::One) => One(f64::log10),
+        ("sin", A::One) => One(f64::sin),
+        ("cos", A::One) => One(f64::cos),
+        ("tan", A::One) => One(f64::tan),
+        ("asin", A::One) => One(f64::asin),
+        ("acos", A::One) => One(f64::acos),
+        ("atan", A::One) => One(f64::atan),
+        ("sinh", A::One) => One(f64::sinh),
+        ("cosh", A::One) => One(f64::cosh),
+        ("tanh", A::One) => One(f64::tanh),
+        ("asinh", A::One) => One(f64::asinh),
+        ("acosh", A::One) => One(f64::acosh),
+        ("atanh", A::One) => One(f64::atanh),
+        ("atan2", A::Two) => Two(|x, y| y.atan2(x)),
+        ("floor", A::One) => One(f64::floor),
+        ("ceil", A::One) => One(f64::ceil),
+        ("trunc", A::One) => One(f64::trunc),
+        ("round", A::One) => One(|x| (x + 0.5).floor()),
+        ("round", A::Two) => Two(round_real),
+        ("sign", A::One) => One(sign_real),
+        ("mod", A::Two) => Two(mod_real),
+        ("reldif", A::Two) => Two(reldif_real),
+        ("logit", A::One) => One(|p| (p / (1.0 - p)).ln()),
+        ("invlogit", A::One) => One(|x| 1.0 / (1.0 + (-x).exp())),
+        ("normal", A::One) => One(norm_cdf),
+        ("invnormal", A::One) => One(invnormal),
+        ("normalden", A::One) => One(norm_pdf),
+        ("missing" | "hasmissing", A::One) => One(|_| 0.0),
+        ("nonmissing", A::One) => One(|_| 1.0),
+        ("editmissing", A::Two) => Two(|x, _| x),
+        ("min" | "max", A::One) => One(|x| x),
+        // The first of two equal numbers, as in a longer list.
+        ("min", A::Joined) => Two(|x, y| if y < x { y } else { x }),
+        ("max", A::Joined) => Two(|x, y| if y > x { y } else { x }),
+        (
+            "lngamma" | "gamma" | "digamma" | "trigamma" | "factorial" | "lnfactorial" | "expm1"
+            | "ln1m" | "log1m" | "log1p" | "cloglog" | "invcloglog",
+            A::One,
+        ) => match numeric_function(name, 1)? {
+            Numeric::One(f) => One(f),
+            _ => return None,
+        },
+        (
+            "comb" | "t" | "ttail" | "invt" | "invttail" | "tden" | "chi2" | "chi2tail" | "chi2den"
+            | "invchi2" | "invchi2tail" | "poisson" | "poissontail" | "poissonp",
+            A::Two,
+        ) => match numeric_function(name, 2)? {
+            Numeric::Two(f) => Two(f),
+            _ => return None,
+        },
         _ => return None,
+    };
+    Some(OfReals {
+        of_finite,
+        of_missing,
     })
 }
 
@@ -119,7 +214,8 @@ fn sign_real(x: f64) -> f64 {
     }
 }
 
-fn mod_real(x: f64, y: f64) -> f64 {
+#[inline]
+pub(crate) fn mod_real(x: f64, y: f64) -> f64 {
     if y <= 0.0 {
         f64::NAN
     } else {
@@ -193,7 +289,7 @@ macro_rules! register_builtins {
                         name: $name,
                         func: f,
                         meta,
-                        of_reals: None,
+                        of_reals: &[None; 3],
                     },
                 );
                 debug_assert!(earlier.is_none(), "{} is registered twice", $name);
@@ -207,6 +303,7 @@ pub(crate) mod complex;
 mod date;
 mod deriv;
 mod dist;
+pub use date::DateMask;
 pub(crate) use deriv::{TYPE_NAME as DERIV_HANDLE, refuse_handle_copy};
 use dist::ttail;
 pub use dist::{Numeric, count, ln_normal, normal, normals, numeric_function};
@@ -246,7 +343,11 @@ fn registry() -> &'static HashMap<&'static str, BuiltinEntry> {
         tokens::register(&mut map, &mut next_id);
         files::register(&mut map, &mut next_id);
         for (name, entry) in &mut map {
-            entry.of_reals = of_reals(name);
+            let functions = [Arguments::One, Arguments::Two, Arguments::Joined];
+            let functions = functions.map(|arguments| of_reals(name, arguments));
+            if functions.iter().any(Option::is_some) {
+                entry.of_reals = Box::leak(Box::new(functions));
+            }
         }
         map
     })
@@ -5578,96 +5679,46 @@ fn sort_keys_from_real(
     Ok(out)
 }
 
-/// Stable sort permutation (0-based rows) of `v` by `keys`.
-fn sort_perm(v: &MataValue, keys: &[(usize, bool)]) -> MataResult<Vec<usize>> {
-    let (r, k) = v.shape();
-    let mut perm = crate::value::alloc_elements(1, r)?;
-    perm.extend(0..r);
-    match v {
-        MataValue::RealMatrix(m) => {
-            let s = m.as_slice();
-            perm.sort_unstable_by(|&a, &b| {
-                for &(col, desc) in keys {
-                    let o = s[a * k + col].stata_cmp(s[b * k + col]);
-                    let o = if desc { o.reverse() } else { o };
-                    if o != Ordering::Equal {
-                        return o;
-                    }
-                }
-                a.cmp(&b)
-            });
-        }
-        MataValue::StringMatrix(m) => {
-            let s = m.as_slice();
-            perm.sort_unstable_by(|&a, &b| {
-                for &(col, desc) in keys {
-                    let o = s[a * k + col].as_bytes().cmp(s[b * k + col].as_bytes());
-                    let o = if desc { o.reverse() } else { o };
-                    if o != Ordering::Equal {
-                        return o;
-                    }
-                }
-                a.cmp(&b)
-            });
-        }
-        other => {
-            return Err(MataError::type_mismatch(format!(
-                "cannot sort {}",
-                other.type_name()
-            )));
-        }
-    }
-    Ok(perm)
-}
-
-/// The permutation of `sort()` and `order()`: Stata puts equal rows in a random order.
+/// The order of the rows (0-based) in `sort()` and `order()`: Stata puts equal rows in a random order.
 fn random_sort_perm(
     c: &mut Call<'_>,
     v: &MataValue,
     keys: &[(usize, bool)],
 ) -> MataResult<Vec<usize>> {
-    let mut perm = sort_perm(v, keys)?;
-    if keys.is_empty() || perm.is_empty() {
-        return Ok(perm);
+    let sorted = SortedRows::new(v, keys)?;
+    if keys.is_empty() || sorted.len() == 0 {
+        return sorted.rows();
     }
-    let cells = v.shape().1;
-    let equal = |a: usize, b: usize| {
-        keys.iter().all(|&(col, _)| match v {
-            MataValue::RealMatrix(m) => {
-                let s = m.as_slice();
-                s[a * cells + col].stata_cmp(s[b * cells + col]).is_eq()
-            }
-            MataValue::StringMatrix(m) => {
-                let s = m.as_slice();
-                s[a * cells + col].as_bytes() == s[b * cells + col].as_bytes()
-            }
-            _ => false,
-        })
-    };
-    let mut group = crate::value::alloc_elements(1, perm.len())?;
-    group.push(0u32);
-    for pair in perm.windows(2) {
-        let last = group[group.len() - 1];
-        group.push(last + u32::from(!equal(pair[0], pair[1])));
-    }
-    let has_ties = (group[perm.len() - 1] as usize) + 1 < perm.len();
-    let numbers = c.host_mut().sort_numbers(perm.len(), has_ties)?;
+    let has_ties = sorted.has_ties();
+    let numbers = c.host_mut().sort_numbers(sorted.len(), has_ties)?;
     if has_ties {
-        crate::sort_order::place_ties(&mut perm, &group, numbers);
+        crate::sort_order::place_ties(&sorted, numbers)
+    } else {
+        sorted.rows()
     }
-    Ok(perm)
 }
 
-fn rows_equal(v: &MataValue, a: usize, b: usize) -> bool {
-    let k = v.shape().1;
-    match v {
-        MataValue::RealMatrix(m) => (0..k)
-            .all(|j| m.as_slice()[a * k + j].stata_cmp(m.as_slice()[b * k + j]) == Ordering::Equal),
-        MataValue::StringMatrix(m) => {
-            (0..k).all(|j| m.as_slice()[a * k + j] == m.as_slice()[b * k + j])
-        }
-        _ => false,
+/// Whether Stata finds the rows `uniq` among `rows` of them without a sort, so that the random numbers of
+/// `sort` stay where they are. `uniq` has its values from the least to the largest, and then those
+/// that are missing.
+///
+/// Black-box Stata 19.5: more than 10,000 rows, a single column whose numbers are whole, and at least
+/// one of them, with the largest less than two numbers per row above the smallest. Missing values
+/// do not matter. A matrix without columns is not sorted either.
+fn unique_without_sort(uniq: &MataValue, rows: usize) -> bool {
+    const FEW_ROWS: usize = 10_000;
+    let cols = uniq.shape().1;
+    let MataValue::RealMatrix(m) = uniq else {
+        return cols == 0;
+    };
+    if cols != 1 || rows <= FEW_ROWS {
+        return cols == 0;
     }
+    let numbers = || m.as_slice().iter().map_while(|cell| cell.value());
+    let (Some(least), Some(most)) = (numbers().next(), numbers().last()) else {
+        return false;
+    };
+    most - least < 2.0 * rows as f64 && numbers().all(|x| x.fract() == 0.0)
 }
 
 fn b_uniqrows(c: &mut Call<'_>) -> MataResult<MataValue> {
@@ -5676,32 +5727,23 @@ fn b_uniqrows(c: &mut Call<'_>) -> MataResult<MataValue> {
     let with_count = c.flag(1, false)?;
     let k = v.shape().1;
     let keys: Vec<(usize, bool)> = (0..k).map(|j| (j, false)).collect();
-    let perm = sort_perm(&v, &keys)?;
-    if perm.len() > 1 {
-        c.host_mut().sort_numbers(perm.len(), false)?;
+    let sorted = SortedRows::new(&v, &keys)?;
+    let (firsts, counts) = sorted.firsts()?;
+    let uniq = crate::vm::select_value(&v, Some(&firsts), None)?;
+    let sorts = sorted.len() > 1 && !unique_without_sort(&uniq, sorted.len());
+    // Black-box Stata 19.5: a matrix without columns gets no counts, and texts cannot have them,
+    // which is said before the sort.
+    let result = if with_count && k > 0 {
+        let counts = counts.into_iter().map(|n| MataReal::new(n as f64));
+        let counts = rv(Matrix::col_vector(counts.collect()));
+        crate::vm::join_values(&uniq, &counts, true)?
+    } else {
+        uniq
+    };
+    if sorts {
+        c.host_mut().sort_numbers(sorted.len(), false)?;
     }
-    let mut keep: Vec<usize> = Vec::new();
-    let mut counts: Vec<usize> = Vec::new();
-    for &i in &perm {
-        match keep.last() {
-            Some(&last) if rows_equal(&v, last, i) => *counts.last_mut().expect("parallel") += 1,
-            _ => {
-                keep.push(i);
-                counts.push(1);
-            }
-        }
-    }
-    let uniq = crate::vm::select_value(&v, Some(&keep), None)?;
-    if !with_count {
-        return Ok(uniq);
-    }
-    let cnt = rv(Matrix::col_vector(
-        counts
-            .into_iter()
-            .map(|n| MataReal::new(n as f64))
-            .collect(),
-    ));
-    crate::vm::join_values(&uniq, &cnt, true)
+    Ok(result)
 }
 
 /// `panelsetup(V, col [, minobs [, maxobs]])`: one `(first, last)` row per run of equal
@@ -6557,6 +6599,11 @@ fn count_utf8_units(bytes: &[u8]) -> usize {
         n += 1;
     }
     n
+}
+
+/// The columns that `text` takes on the screen.
+pub(crate) fn display_columns(text: &str) -> usize {
+    count_display_cols(text.as_bytes())
 }
 
 fn count_display_cols(bytes: &[u8]) -> usize {
@@ -8437,9 +8484,87 @@ pub(super) fn b_collate_in_place(c: &mut Call<'_>) -> MataResult<MataValue> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MataReal, QuadSum, RealMatrix, running_sums};
+    use super::{
+        Arg, Arguments, MataReal, MataValue, QuadSum, RealMatrix, all_builtins, call_builtin_entry,
+        running_sums, rv,
+    };
     use crate::vm::MataVm;
     use crate::vm::tests::{TestHost, run, scalar};
+
+    /// Numbers that need no matrix give the bits that the built-in function gives for matrices.
+    #[test]
+    fn functions_of_real_scalars_are_the_built_in_functions() {
+        let numbers = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            0.25,
+            2.5,
+            -2.5,
+            3.0,
+            7.3,
+            1e-320,
+            1e300,
+            -1e300,
+            1e17,
+            4503599627370497.5,
+            40.0,
+            -40.0,
+            710.0,
+            -750.0,
+            8.9e307,
+        ];
+        let missing = [".", ".a", ".z"].map(|name| {
+            let mut vm = MataVm::new();
+            let mut host = TestHost::default();
+            let text = format!("st_matrix(\"m\", {name})");
+            run(&mut vm, &mut host, &text).unwrap();
+            let m = crate::MataHost::st_matrix(&host, "m").unwrap().unwrap();
+            m.as_slice()[0]
+        });
+        let numbers: Vec<_> = (numbers.into_iter().map(MataReal::new))
+            .chain(missing)
+            .collect();
+        let mut vm = MataVm::new();
+        let mut host = TestHost::default();
+        let mut functions = 0;
+        for entry in all_builtins() {
+            for arguments in [Arguments::One, Arguments::Two, Arguments::Joined] {
+                let Some(function) = entry.of_reals[arguments as usize] else {
+                    continue;
+                };
+                functions += 1;
+                for &x in &numbers {
+                    for &y in &numbers {
+                        let scalar = |x| Arg::Temp(rv(RealMatrix::scalar(x)));
+                        let (args, y) = match arguments {
+                            Arguments::One => (vec![scalar(x)], None),
+                            Arguments::Two => (vec![scalar(x), scalar(y)], Some(y)),
+                            Arguments::Joined => {
+                                let both = RealMatrix::from_vec(1, 2, vec![x, y]).unwrap();
+                                (vec![Arg::Temp(rv(both))], Some(y))
+                            }
+                        };
+                        let value = call_builtin_entry(&mut vm, &mut host, entry, &args).unwrap();
+                        let MataValue::RealMatrix(value) = value else {
+                            panic!("{}: no real matrix", entry.name);
+                        };
+                        let bits = |x: MataReal| x.to_stata_double().to_bits();
+                        assert_eq!(
+                            bits(function.call(x, y)),
+                            bits(value.as_slice()[0]),
+                            "{} of {x:?} and {y:?}, {arguments:?}",
+                            entry.name
+                        );
+                    }
+                }
+            }
+        }
+        assert!(functions > 65, "{functions}");
+    }
 
     fn eval(src: &str) -> f64 {
         let mut vm = MataVm::new();

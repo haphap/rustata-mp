@@ -35,8 +35,11 @@
 //!   `[aw]`/`[fw]`).
 
 use crate::commands::data_glue::{detail_percentile, weighted_percentile};
+use crate::dataset::sort_numbers;
 use crate::session::column_summary::compensated_sum;
 use statrs::distribution::{ContinuousCDF, Normal};
+
+mod lanes;
 
 /// Kernel functions shared by `kdensity` and `lpoly` (Stata's definitions).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +168,7 @@ impl Kernel {
     }
 
     /// `K(z)`.
+    #[inline(always)]
     pub(super) fn eval(self, z: f64) -> f64 {
         let a = z.abs();
         match self {
@@ -230,6 +234,25 @@ impl Kernel {
 // Dense least squares (Householder QR)
 // =============================================================================================
 
+/// `v'c` for each of the `columns` (as long as `v`), added up from the first row to the last. Four
+/// at a time: an addition waits only for the one before it in the same sum.
+fn products(v: &[f64], columns: &[&[f64]]) -> Vec<f64> {
+    let mut all = Vec::with_capacity(columns.len());
+    for four in columns.chunks(4) {
+        let column = |i: usize| &four.get(i).copied().unwrap_or(v)[..v.len()];
+        let (a, b, c, d) = (column(0), column(1), column(2), column(3));
+        let mut sums = [-0.0; 4];
+        for (i, x) in v.iter().enumerate() {
+            sums[0] += x * a[i];
+            sums[1] += x * b[i];
+            sums[2] += x * c[i];
+            sums[3] += x * d[i];
+        }
+        all.extend_from_slice(&sums[..four.len()]);
+    }
+    all
+}
+
 /// A least-squares fit of `y` on the columns of a design (Householder QR).
 #[derive(Debug, Clone)]
 pub(super) struct LeastSquares {
@@ -241,62 +264,55 @@ pub(super) struct LeastSquares {
 }
 
 impl LeastSquares {
-    /// `None` when the design (rows of `x`, each of length `k`) is rank deficient or has fewer
-    /// rows than columns.
-    pub(super) fn fit(x: &[Vec<f64>], y: &[f64]) -> Option<Self> {
-        let n = x.len();
-        let k = x.first().map_or(0, Vec::len);
-        if k == 0 || n < k {
+    /// The fit of `y` on the columns `x`, each as long as `y`. `None` when they are rank deficient
+    /// or there are fewer rows than columns.
+    fn fit(mut x: Vec<Vec<f64>>, mut y: Vec<f64>) -> Option<Self> {
+        let k = x.len();
+        if k == 0 || y.len() < k {
             return None;
         }
-        // Column-major copy of the design.
-        let mut a: Vec<Vec<f64>> = (0..k)
-            .map(|j| x.iter().map(|row| row[j]).collect())
-            .collect();
-        let mut b = y.to_vec();
-        let scale = a
-            .iter()
-            .map(|c| c.iter().map(|v| v * v).sum::<f64>().sqrt())
-            .fold(0.0, f64::max);
+        let norm_of = |column: &[f64]| products(column, &[column])[0].sqrt();
+        let scale = x.iter().map(|c| norm_of(c)).fold(0.0, f64::max);
+        let mut v = Vec::with_capacity(y.len());
         for j in 0..k {
-            let norm = a[j][j..].iter().map(|v| v * v).sum::<f64>().sqrt();
+            let norm = norm_of(&x[j][j..]);
             if norm.is_nan() || norm <= 1e-12 * scale.max(f64::MIN_POSITIVE) {
                 return None;
             }
-            let alpha = if a[j][j] > 0.0 { -norm } else { norm };
-            let mut v: Vec<f64> = a[j][j..].to_vec();
+            let alpha = if x[j][j] > 0.0 { -norm } else { norm };
+            v.clear();
+            v.extend_from_slice(&x[j][j..]);
             v[0] -= alpha;
-            let vnorm2: f64 = v.iter().map(|t| t * t).sum();
-            if vnorm2 > 0.0 {
-                for col in a.iter_mut().skip(j) {
-                    let dot: f64 = v.iter().zip(&col[j..]).map(|(p, q)| p * q).sum();
-                    let f = 2.0 * dot / vnorm2;
-                    for (c, vi) in col[j..].iter_mut().zip(&v) {
+            let mut rest: Vec<&mut [f64]> = (x.iter_mut().skip(j).chain([&mut y]))
+                .map(|column| &mut column[j..])
+                .collect();
+            let mut with: Vec<&[f64]> = vec![&v];
+            with.extend(rest.iter().map(|column| &**column));
+            let dots = products(&v, &with);
+            if dots[0] > 0.0 {
+                for (column, dot) in rest.iter_mut().zip(&dots[1..]) {
+                    let f = 2.0 * dot / dots[0];
+                    for (c, vi) in column.iter_mut().zip(&v) {
                         *c -= f * vi;
                     }
-                }
-                let dot: f64 = v.iter().zip(&b[j..]).map(|(p, q)| p * q).sum();
-                let f = 2.0 * dot / vnorm2;
-                for (c, vi) in b[j..].iter_mut().zip(&v) {
-                    *c -= f * vi;
                 }
             }
         }
         let mut r = vec![0.0; k * k];
         for i in 0..k {
             for j in i..k {
-                r[i * k + j] = a[j][i];
+                r[i * k + j] = x[j][i];
             }
         }
         let mut beta = vec![0.0; k];
         for i in (0..k).rev() {
-            let mut s = b[i];
+            let mut s = y[i];
             for j in i + 1..k {
                 s -= r[i * k + j] * beta[j];
             }
             beta[i] = s / r[i * k + i];
         }
-        let rss = b[k..].iter().map(|v| v * v).sum();
+        let rss = y[k..].iter().map(|v| v * v).sum();
         Some(Self { beta, rss, r, k })
     }
 
@@ -634,21 +650,21 @@ impl PolyFit {
         } else {
             1.0
         };
-        let ys: Vec<f64> = sample.iter().map(|p| p.1).collect();
         let mut top = degree;
         loop {
             let powers: Vec<usize> = (usize::from(!constant)..=top).collect();
             if powers.is_empty() {
                 return None;
             }
-            let x: Vec<Vec<f64>> = sample
-                .iter()
-                .map(|&(x, _)| {
-                    let u = (x - center) / scale;
-                    powers.iter().map(|&p| u.powi(p as i32)).collect()
-                })
-                .collect();
-            if let Some(ls) = LeastSquares::fit(&x, &ys) {
+            let us = sample.iter().map(|p| (p.0 - center) / scale);
+            let columns = powers.iter().map(|&p| match p {
+                0 => vec![1.0; sample.len()],
+                1 => us.clone().collect(),
+                2 => us.clone().map(|u| u * u).collect(),
+                _ => us.clone().map(|u| u.powi(p as i32)).collect(),
+            });
+            let ys = sample.iter().map(|p| p.1).collect();
+            if let Some(ls) = LeastSquares::fit(columns.collect(), ys) {
                 let df = sample.len() as f64 - powers.len() as f64;
                 let s2 = if df > 0.0 { ls.rss / df } else { f64::NAN };
                 return Some(Self {
@@ -735,7 +751,7 @@ pub(super) fn normalize_lowess_bwidth(bw: f64) -> f64 {
 }
 
 /// The lowess smooth of `points` (sorted on x), one value per point (`NaN` = missing).
-pub(super) fn lowess(points: &[(f64, f64)], opts: LowessOptions) -> Vec<f64> {
+pub(super) fn lowess(points: &[(f64, f64)], opts: LowessOptions, threads: usize) -> Vec<f64> {
     let n = points.len();
     if n == 0 {
         return Vec::new();
@@ -747,48 +763,13 @@ pub(super) fn lowess(points: &[(f64, f64)], opts: LowessOptions) -> Vec<f64> {
     if n < 3 || points[0].0 == points[n - 1].0 || (!opts.mean && k == 0) {
         return vec![f64::NAN; n];
     }
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let lo = i.saturating_sub(k);
-        let hi = (i + k).min(n - 1);
-        let xi = points[i].0;
-        let delta = 1.0001 * (points[hi].0 - xi).max(xi - points[lo].0);
-        let (mut sw, mut swx, mut swy) = (0.0, 0.0, 0.0);
-        let mut window = Vec::with_capacity(hi - lo + 1);
-        for &(x, y) in &points[lo..=hi] {
-            let w = if opts.noweight || delta <= 0.0 {
-                1.0
-            } else {
-                let u = (x - xi).abs() / delta;
-                if u < 1.0 {
-                    let t = 1.0 - u * u * u;
-                    t * t * t
-                } else {
-                    0.0
-                }
-            };
-            sw += w;
-            swx += w * x;
-            swy += w * y;
-            window.push((w, x, y));
-        }
-        let (mx, my) = (swx / sw, swy / sw);
-        if opts.mean {
-            out.push(my);
-            continue;
-        }
-        let (mut sxx, mut sxy) = (0.0, 0.0);
-        for &(w, x, y) in &window {
-            sxx += w * (x - mx) * (x - mx);
-            sxy += w * (x - mx) * (y - my);
-        }
-        if sxx > 0.0 {
-            let slope = sxy / sxx;
-            out.push(my + slope * (xi - mx));
-        } else {
-            out.push(f64::NAN);
-        }
-    }
+    let lines = lanes::RunningLines {
+        points,
+        half: k,
+        mean: opts.mean,
+        noweight: opts.noweight,
+    };
+    let mut out = lines.all(threads);
     if opts.adjust {
         let my_all = points.iter().map(|p| p.1).sum::<f64>() / n as f64;
         let (sum_s, count_s) = out.iter().fold((0.0, 0usize), |(s, c), &v| {
@@ -1059,15 +1040,31 @@ pub(super) fn lpoly_at_weighted(
     v.is_finite().then_some(v)
 }
 
+/// The estimates of [`lpoly_at_weighted`] at `xs` and, with the bandwidth of the pilot fits, the
+/// standard errors of [`lpoly_se_at_weighted`].
+pub(super) fn lpoly_at_all(
+    sample: &[(f64, f64, f64)],
+    xs: &[f64],
+    (h, pilot): (f64, Option<f64>),
+    degree: usize,
+    kernel: Kernel,
+    threads: usize,
+) -> Vec<lanes::Local> {
+    let fits = lanes::LocalPolynomials {
+        sample,
+        h,
+        pilot,
+        degree,
+        kernel,
+    };
+    fits.all(xs, threads)
+}
+
 /// The default pilot bandwidth of the standard errors: 1.5 times the rule-of-thumb bandwidth
 /// of `degree` and `kernel` whatever `bwidth()` says (black-box Stata 19.5: `None` / missing
 /// when the rule of thumb is not identified).
-pub(super) fn default_pilot_width_weighted(
-    sample: &[(f64, f64, f64)],
-    degree: usize,
-    kernel: Kernel,
-) -> Option<f64> {
-    lpoly_rot_bandwidth_weighted(sample, degree, kernel).map(|bw| 1.5 * bw)
+pub(super) fn default_pilot_width(rule_of_thumb: f64) -> f64 {
+    1.5 * rule_of_thumb
 }
 
 /// The weighted pointwise standard error of the local polynomial estimate at `x0` (`None` where
@@ -1140,7 +1137,7 @@ pub(super) fn lpoly_se_at_weighted(
 /// deviation alone when the IQR is 0) of a non-empty sample.
 pub(super) fn kdensity_default_bandwidth(values: &[f64]) -> f64 {
     let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
+    sort_numbers(&mut sorted);
     let n = sorted.len() as f64;
     let mean = compensated_sum(sorted.iter().copied()) / n;
     let var = sorted.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (n - 1.0);
@@ -1177,116 +1174,78 @@ pub(super) fn kdensity_default_bandwidth_weighted(pairs: &[(f64, f64)], is_fweig
     0.9 * m / n_eff.powf(0.2)
 }
 
-/// The kernel density of `values` at `x` with bandwidth `h` (0 for a zero bandwidth).
-pub(super) fn kdensity_at(values: &[f64], x: f64, h: f64, kernel: Kernel) -> f64 {
-    if h.is_nan() || h <= 0.0 || values.is_empty() {
-        return 0.0;
-    }
-    values.iter().map(|v| kernel.eval((x - v) / h)).sum::<f64>() / (values.len() as f64 * h)
-}
-
-/// Evaluate `kdensity` across `xs` with distinct-`x.to_bits()` memoization and binary-search
-/// compact-support windowing for non-Gaussian kernels.
-pub(super) fn kdensity_eval_grid(values: &[f64], xs: &[f64], h: f64, kernel: Kernel) -> Vec<f64> {
+/// The kernel density of `values` at each of `xs` with bandwidth `h` (0 for a zero bandwidth), as
+/// `twoway kdensity` adds it up: over the values as they stand in the data.
+pub(super) fn kdensity_in_data_order(
+    values: &[f64],
+    xs: &[f64],
+    h: f64,
+    kernel: Kernel,
+    threads: usize,
+) -> Vec<f64> {
     if h.is_nan() || h <= 0.0 || values.is_empty() {
         return vec![0.0; xs.len()];
     }
+    let sums = lanes::KernelSums {
+        rows: values,
+        h,
+        distance: lanes::Distance::Over(h),
+        kernel,
+    };
     let denom = values.len() as f64 * h;
-    let inv_h = 1.0 / h;
-    let mut cache: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
-    if let Some(radius) = kernel.support_radius() {
-        let mut sorted = values.to_vec();
-        sorted.sort_by(f64::total_cmp);
-        let half_w = radius * h * (1.0 + 1e-12);
-        xs.iter()
-            .map(|&x| {
-                let key = (if x == 0.0 { 0.0 } else { x }).to_bits();
-                if let Some(&cached) = cache.get(&key) {
-                    return cached;
-                }
-                let lo = sorted.partition_point(|&v| v < x - half_w);
-                let hi = sorted.partition_point(|&v| v <= x + half_w);
-                let d = sorted[lo..hi]
-                    .iter()
-                    .map(|&v| kernel.eval((x - v) * inv_h))
-                    .sum::<f64>()
-                    / denom;
-                cache.insert(key, d);
-                d
-            })
-            .collect()
-    } else {
-        xs.iter()
-            .map(|&x| {
-                let key = (if x == 0.0 { 0.0 } else { x }).to_bits();
-                if let Some(&cached) = cache.get(&key) {
-                    return cached;
-                }
-                let d = values
-                    .iter()
-                    .map(|&v| kernel.eval((x - v) * inv_h))
-                    .sum::<f64>()
-                    / denom;
-                cache.insert(key, d);
-                d
-            })
-            .collect()
-    }
+    let sums = sums.all(xs, threads).into_iter();
+    sums.map(|sum| sum / denom).collect()
 }
 
-/// Evaluate weighted `kdensity` across `xs` with distinct-`x.to_bits()` memoization and
-/// binary-search compact-support windowing for non-Gaussian kernels.
+/// Evaluate `kdensity` across `xs`, with binary-search compact-support windowing for non-Gaussian
+/// kernels.
+pub(super) fn kdensity_eval_grid(
+    values: &[f64],
+    xs: &[f64],
+    h: f64,
+    kernel: Kernel,
+    threads: usize,
+) -> Vec<f64> {
+    kdensity_of_rows(values.to_vec(), values.len() as f64, xs, h, kernel, threads)
+}
+
+/// Evaluate weighted `kdensity` across `xs`, with binary-search compact-support windowing for
+/// non-Gaussian kernels.
 pub(super) fn kdensity_eval_grid_weighted(
     pairs: &[(f64, f64)],
     sum_w: f64,
     xs: &[f64],
     h: f64,
     kernel: Kernel,
+    threads: usize,
 ) -> Vec<f64> {
-    if h.is_nan() || h <= 0.0 || pairs.is_empty() || sum_w.is_nan() || sum_w <= 0.0 {
+    let rows: Vec<[f64; 2]> = pairs.iter().map(|&(v, w)| [v, w]).collect();
+    kdensity_of_rows(rows, sum_w, xs, h, kernel, threads)
+}
+
+fn kdensity_of_rows<R: lanes::Weighted>(
+    mut rows: Vec<R>,
+    sum_w: f64,
+    xs: &[f64],
+    h: f64,
+    kernel: Kernel,
+    threads: usize,
+) -> Vec<f64> {
+    if h.is_nan() || h <= 0.0 || rows.is_empty() || sum_w.is_nan() || sum_w <= 0.0 {
         return vec![0.0; xs.len()];
     }
-    let denom = sum_w * h;
-    let inv_h = 1.0 / h;
-    let mut cache: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
-    if let Some(radius) = kernel.support_radius() {
-        let mut sorted = pairs.to_vec();
-        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let half_w = radius * h * (1.0 + 1e-12);
-        xs.iter()
-            .map(|&x| {
-                let key = (if x == 0.0 { 0.0 } else { x }).to_bits();
-                if let Some(&cached) = cache.get(&key) {
-                    return cached;
-                }
-                let lo = sorted.partition_point(|&(v, _)| v < x - half_w);
-                let hi = sorted.partition_point(|&(v, _)| v <= x + half_w);
-                let d = sorted[lo..hi]
-                    .iter()
-                    .map(|&(v, w)| w * kernel.eval((x - v) * inv_h))
-                    .sum::<f64>()
-                    / denom;
-                cache.insert(key, d);
-                d
-            })
-            .collect()
-    } else {
-        xs.iter()
-            .map(|&x| {
-                let key = (if x == 0.0 { 0.0 } else { x }).to_bits();
-                if let Some(&cached) = cache.get(&key) {
-                    return cached;
-                }
-                let d = pairs
-                    .iter()
-                    .map(|&(v, w)| w * kernel.eval((x - v) * inv_h))
-                    .sum::<f64>()
-                    / denom;
-                cache.insert(key, d);
-                d
-            })
-            .collect()
+    if kernel.support_radius().is_some() {
+        rows.sort_by(|a, b| a.place().total_cmp(&b.place()));
     }
+    let sums = lanes::KernelSums {
+        rows: &rows,
+        h,
+        distance: lanes::Distance::Times(1.0 / h),
+        kernel,
+    };
+    let denom = sum_w * h;
+    let sums = sums.all(xs, threads).into_iter();
+    sums.map(|sum| sum / denom).collect()
 }
 
 /// Sample mean and standard deviation (the `normal` overlay of `kdensity`).
@@ -1313,6 +1272,26 @@ pub(super) fn mean_sd_weighted(pairs: &[(f64, f64)], is_fweight: bool) -> (f64, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn products_are_added_from_the_first_row_to_the_last() {
+        for rows in [0, 1, 2, 7, 100] {
+            let column = |j: usize| -> Vec<f64> {
+                let number = |i: usize| ((i * 7919 + j * 104_729) as f64).sin() * 1e3 / 7.0;
+                (0..rows).map(number).collect()
+            };
+            let v = column(0);
+            for count in 0..=9 {
+                let columns: Vec<Vec<f64>> = (1..=count).map(column).collect();
+                let columns: Vec<&[f64]> = columns.iter().map(Vec::as_slice).collect();
+                let alone = |c: &&[f64]| v.iter().zip(*c).map(|(a, b)| a * b).sum::<f64>();
+                let alone: Vec<u64> = columns.iter().map(|c| alone(c).to_bits()).collect();
+                let together = products(&v, &columns);
+                let together: Vec<u64> = together.iter().map(|x| x.to_bits()).collect();
+                assert_eq!(together, alone, "{rows} rows, {count} columns");
+            }
+        }
+    }
 
     /// Black-box Stata 19.5 (`lpoly y x, at() kernel(rectangle)` on `x = 1..10`,
     /// `y = 3 sin(x) + x / 2`): one-point windows are missing; two points at degree 2 / 3 fit
@@ -1393,7 +1372,7 @@ mod tests {
         let line: Vec<(f64, f64)> = (1..=9)
             .map(|i| (f64::from(i), 2.0 * f64::from(i)))
             .collect();
-        for (v, p) in lowess(&line, LowessOptions::default()).iter().zip(&line) {
+        for (v, p) in lowess(&line, LowessOptions::default(), 1).iter().zip(&line) {
             assert!((v - p.1).abs() < 1e-12);
         }
     }

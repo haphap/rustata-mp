@@ -11,3 +11,5 @@ mod project_inventory;
 mod regress_exclusions;
 mod repeatable_sums;
 mod session_runtime;
+#[cfg(target_arch = "x86_64")]
+mod vector_registers;

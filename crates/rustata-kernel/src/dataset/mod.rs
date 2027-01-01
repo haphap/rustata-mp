@@ -1,9 +1,11 @@
 mod column_cell;
+mod derived;
 pub mod diagnostics;
 pub mod dta_io;
 mod dta_stream;
 mod dta_text;
 mod equal_rows;
+mod falling;
 mod levels;
 mod no_rows;
 mod parts;
@@ -42,7 +44,7 @@ pub use dta_io::{read_dta, write_dta, write_dta_checked};
 pub(crate) use equal_rows::{EqualRows, RowList};
 pub(crate) use levels::ColumnLevels;
 pub use rustata_mata::sort_order::SortStream;
-pub(crate) use sort_group::sort_key_row_pairs_with_threads;
+pub(crate) use sort_group::{sort_key_row_pairs_with_threads, sort_numbers};
 pub use types::{
     BYTE_MISSING_BASE, ColumnData, DOUBLE_MISSING_BASE_BITS, DOUBLE_MISSING_MAX_BITS,
     DOUBLE_MISSING_STEP_BITS, FIXED_STR_INLINE_MAX_WIDTH, FLOAT_MISSING_BASE_BITS,
@@ -97,11 +99,15 @@ impl fmt::Debug for ColEpoch {
     }
 }
 
+/// What [`StataVariable::cells_state`] keeps.
+pub(crate) struct CellsState(ColEpoch, ColEpoch, NonzeroBoundHint);
+
 /// Optional conservative bounding range `lo..hi` outside of which every cell of a numeric
-/// [`StataVariable`] is guaranteed to equal finite `0` (`false` in Stata `if` expressions).
-/// Ignored by equality and serde, and automatically cleared on every mutation of `data`.
+/// [`StataVariable`] is guaranteed to equal finite `0` (`false` in Stata `if` expressions), with the
+/// token of the cells that it was found for ([`StataVariable::cells_epoch`]): it says nothing about
+/// any others. Ignored by equality and serde.
 #[derive(Clone, Default)]
-struct NonzeroBoundHint(Option<std::ops::Range<usize>>);
+struct NonzeroBoundHint(Option<(std::ops::Range<usize>, u64)>);
 
 impl PartialEq for NonzeroBoundHint {
     fn eq(&self, _other: &Self) -> bool {
@@ -305,7 +311,6 @@ impl StataVariable {
     fn bump_epoch(&mut self) {
         self.col_epoch = ColEpoch(next_dataset_epoch());
         self.cells_epoch = self.col_epoch;
-        self.nonzero_bound = NonzeroBoundHint::default();
     }
 
     /// Whether all but the values is the same. No `..` here, as in
@@ -332,11 +337,17 @@ impl StataVariable {
         self.cells_epoch.0
     }
 
+    /// The epochs and the bound, for [`StataDataset::cells_left_alone`].
+    pub(crate) fn cells_state(&self) -> CellsState {
+        CellsState(self.col_epoch, self.cells_epoch, self.nonzero_bound.clone())
+    }
+
     /// Optional conservative bounding range `lo..hi` outside of which every cell of this numeric
     /// variable is guaranteed to be finite `0`.
     #[must_use]
     pub(crate) fn nonzero_bound(&self) -> Option<std::ops::Range<usize>> {
-        self.nonzero_bound.0.clone()
+        let (bound, cells) = self.nonzero_bound.0.as_ref()?;
+        (*cells == self.cells_epoch()).then(|| bound.clone())
     }
 
     /// Install a verified conservative nonzero bounding range (caller guarantees every cell
@@ -345,13 +356,12 @@ impl StataVariable {
         if let Some(ref r) = bound {
             debug_assert!(r.start <= r.end && r.end <= self.len());
         }
-        self.nonzero_bound = NonzeroBoundHint(bound);
+        self.nonzero_bound = NonzeroBoundHint(bound.map(|bound| (bound, self.cells_epoch())));
     }
 
     /// Record that rows were added, dropped or reordered.
     fn note_rows_changed(&mut self) {
         self.cells_epoch = ColEpoch::default();
-        self.nonzero_bound = NonzeroBoundHint::default();
     }
 
     /// Consume this variable and extract its uniquely owned `PackedByte` buffer together with its
@@ -359,7 +369,7 @@ impl StataVariable {
     pub(crate) fn into_unique_bounded_byte_buf(
         self,
     ) -> Option<(Vec<PackedByte>, std::ops::Range<usize>)> {
-        let bound = self.nonzero_bound.0?;
+        let bound = self.nonzero_bound()?;
         let col = Arc::try_unwrap(self.data.into_arc()).ok()?;
         match col {
             ColumnData::Byte(packed) => Some((packed.into_vec(), bound)),
@@ -548,7 +558,7 @@ struct NameIndex(Arc<NamePlaces>);
 /// the two small tables of numbers change, so no name has to be hashed and looked up again.
 #[derive(Clone, Default)]
 struct NamePlaces {
-    numbers: HashMap<String, usize>,
+    numbers: HashMap<String, usize, FxBuildHasher>,
     /// The position of the variable with each number.
     places: Vec<usize>,
     /// The number of the variable at each position.
@@ -695,6 +705,7 @@ impl From<StataDatasetSerde> for StataDataset {
             row_order_epoch: RowOrderEpoch::default(),
             verified_sort: VerifiedSortCache::default(),
             prepared_columns: PreparedColumns::default(),
+            lagged_columns: ts_ops::LaggedColumns::default(),
             source_path: SourcePath::default(),
             file_date: SourcePath::default(),
             legacy_sync_wrote_delta: LegacySyncDeltaFlag::default(),
@@ -781,6 +792,9 @@ pub struct StataDataset {
     /// Columns that repeated conditions like `if id == 7` search for a value.
     #[serde(skip)]
     prepared_columns: PreparedColumns,
+    /// Columns like `L.x` that commands ask for again and again.
+    #[serde(skip)]
+    lagged_columns: ts_ops::LaggedColumns,
     /// Last `.dta` filename loaded via `use` or written via `save`/`saveold` (`c(filename)`),
     /// preserved across `preserve`/`restore` and frame switches, ignored by value equality.
     #[serde(skip)]
@@ -927,6 +941,15 @@ impl StataDataset {
         self.variables
     }
 
+    /// Gives back the room that `append` has kept free in the columns. This changes no data.
+    pub(crate) fn release_spare_room(&mut self) {
+        for var in &mut self.variables {
+            if let Some(column) = var.data.only_reference_mut() {
+                column.release_spare_room();
+            }
+        }
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.n_obs == 0 && self.variables.is_empty()
@@ -1017,6 +1040,7 @@ impl StataDataset {
             row_order_epoch: _,
             verified_sort: _,
             prepared_columns: _,
+            lagged_columns: _,
         } = self;
         let columns = || variables.iter().zip(&other.variables);
         let same = *n_obs == other.n_obs
@@ -1059,6 +1083,47 @@ impl StataDataset {
             && self.variables.len() == other.variables.len()
             && self.has_same_value_labels(other)
             && temporary(self) == temporary(other)
+    }
+
+    /// All but the rows: no cells and no samples.
+    pub(crate) fn without_rows(&self) -> Self {
+        let empty = |var: &StataVariable| {
+            var.with_data(Arc::new(ColumnData::empty_of_type(var.storage_type(), 0)).into())
+        };
+        Self {
+            dataset_label: self.dataset_label.clone(),
+            dataset_label_bytes: self.dataset_label_bytes.clone(),
+            variables: self.variables.iter().map(empty).collect(),
+            name_index: self.name_index.clone(),
+            value_labels: self.value_labels.clone(),
+            value_label_bytes: self.value_label_bytes.clone(),
+            characteristics: self.characteristics.clone(),
+            characteristic_bytes: self.characteristic_bytes.clone(),
+            sort_keys: self.sort_keys.clone(),
+            source_path: self.source_path.clone(),
+            file_date: self.file_date.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// Give the variables of [`Self::without_rows`] their cells back. `None`: they do not fit, or
+    /// there are none, which would leave nothing to check `n_obs` against.
+    pub(crate) fn with_cells(mut self, n_obs: usize, cells: Vec<Arc<ColumnData>>) -> Option<Self> {
+        let fits = |(var, data): (&StataVariable, &Arc<ColumnData>)| {
+            data.len() == n_obs && data.storage_type() == var.storage_type()
+        };
+        let same_number = !cells.is_empty() && cells.len() == self.variables.len();
+        if !same_number || !self.variables.iter().zip(&cells).all(fits) {
+            return None;
+        }
+        for (var, data) in self.variables.iter_mut().zip(cells) {
+            var.data = data.into();
+            var.bump_epoch();
+        }
+        self.n_obs = n_obs;
+        self.row_order_epoch.bump();
+        self.mark_structure_changed();
+        Some(self)
     }
 
     /// Record a non-structural change (cell values or metadata). Every `StataDataset` mutator
@@ -1196,9 +1261,10 @@ impl StataDataset {
     }
 
     /// Split variable columns around `index` so bulk `replace` can read every other column
-    /// (plus the current cell of `index`) while mutating column `index` in place via CoW.
-    /// Call [`finalize_column_mutation`](Self::finalize_column_mutation) afterwards iff any row
-    /// was selected/mutated.
+    /// (plus the current cell of `index`) while mutating column `index` in place via CoW. The epoch
+    /// of the column is renewed in any case. Call
+    /// [`finalize_column_mutation`](Self::finalize_column_mutation) afterwards iff any row was
+    /// selected/mutated, or else [`cells_left_alone`](Self::cells_left_alone).
     pub(crate) fn with_column_mut_and_refs<R>(
         &mut self,
         index: usize,
@@ -1207,8 +1273,16 @@ impl StataDataset {
         let active_sample = self.active_sample.as_ref().map(|mask| mask.as_slice());
         let (left, rest) = self.variables.split_at_mut(index);
         let (target_var, right) = rest.split_first_mut().expect("valid variable index");
+        target_var.bump_epoch();
         let col = Arc::make_mut(&mut target_var.data);
         f(left, col, right, active_sample)
+    }
+
+    /// After [`Self::with_column_mut_and_refs`] wrote no cell: what was known of the column `before`
+    /// is still true.
+    pub(crate) fn cells_left_alone(&mut self, index: usize, before: CellsState) {
+        let var = &mut self.variables[index];
+        CellsState(var.col_epoch, var.cells_epoch, var.nonzero_bound) = before;
     }
 
     /// Runs `change`, which leaves the variables in place, without touching the sort order that
@@ -1293,6 +1367,15 @@ impl StataDataset {
         var_name: &str,
         data: ColumnData,
     ) -> Result<(), SessionError> {
+        self.replace_variable_shared(var_name, Arc::new(data))
+    }
+
+    /// Give an existing variable the columnar buffer of a variable of a dataset, without a copy.
+    pub(crate) fn replace_variable_shared(
+        &mut self,
+        var_name: &str,
+        data: Arc<ColumnData>,
+    ) -> Result<(), SessionError> {
         if data.len() != self.n_obs {
             return Err(SessionError::runtime(
                 198,
@@ -1309,7 +1392,7 @@ impl StataDataset {
             .ok_or_else(|| SessionError::runtime(111, format!("variable {var_name} not found")))?;
         let new_type = data.storage_type();
         let old_type = self.variables[idx].data.storage_type();
-        self.variables[idx].data = Arc::new(data).into();
+        self.variables[idx].data = data.into();
         self.variables[idx].bump_epoch();
         // Stata preserves existing numeric display formats across auto-promotions (e.g., byte -> float
         // retains `%8.0g`). A `str#` whose width changes (`replace` widening, `recast`,
@@ -1516,8 +1599,15 @@ impl StataDataset {
     /// construction (e.g., coerced via `StataNum::to_byte/to_int/to_long/to_float/to_double`).
     pub(crate) fn add_variable_unchecked_valid(
         &mut self,
-        mut var: StataVariable,
+        var: StataVariable,
     ) -> Result<(), SessionError> {
+        debug_assert!(var.data.validate().is_ok());
+        self.add_unchecked(var)
+    }
+
+    /// Add a variable that is only there to sort by: its cells may lie outside of the bounds of
+    /// their storage type, as those of [`falling_key`](Self::falling_key) do.
+    pub(crate) fn add_unchecked(&mut self, mut var: StataVariable) -> Result<(), SessionError> {
         if var.name.is_empty() {
             return Err(SessionError::syntax("variable name must not be empty"));
         }
@@ -1538,7 +1628,6 @@ impl StataDataset {
                 ),
             ));
         }
-        debug_assert!(var.data.validate().is_ok());
         // Guarantee every variable inside a dataset has a unique `ColEpoch` even if cloned from
         // another `StataVariable`.
         var.bump_epoch();
@@ -2489,6 +2578,11 @@ impl StataDataset {
         Ok(())
     }
 
+    /// The missing (`.`) rows of a stored `_est_<name>` mask, if it has any.
+    pub(crate) fn stored_sample_missing(&self, name: &str) -> Option<&[bool]> {
+        self.stored_sample_missing.get(name).map(Vec::as_slice)
+    }
+
     /// Tri-state view of a stored `_est_<name>` mask: `Some(true)` (`1`), `Some(false)` (`0`), or
     /// `None` for a missing (`.`) row.
     #[must_use]
@@ -2722,9 +2816,10 @@ impl StataDataset {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let ran_parallel = if threads > 1
-            && n.saturating_mul(self.variables.len())
-                >= crate::parallel::PARALLEL_PERMUTE_CELL_THRESHOLD
-        {
+            && crate::parallel::is_worth_threads(
+                n.saturating_mul(self.variables.len()),
+                crate::parallel::PARALLEL_PERMUTE_CELL_THRESHOLD,
+            ) {
             use rayon::prelude::*;
             if self.variables.len() >= 2 {
                 let plan_ref = l2_plan.as_ref();
@@ -2953,6 +3048,37 @@ impl StataDataset {
         end_excl: usize,
         threads: usize,
     ) -> Option<Vec<usize>> {
+        self.sort_order_noting_changes(key_indices, start..end_excl, threads, None)
+    }
+
+    /// The order in which Stata's `sort` puts `rows`: [`Self::sort_order_for_keys_with_threads`]
+    /// and then [`Self::place_ties`].
+    pub(crate) fn sort_order_with_ties(
+        &self,
+        key_indices: &[usize],
+        rows: std::ops::Range<usize>,
+        stream: &mut SortStream,
+        threads: usize,
+    ) -> Option<Vec<usize>> {
+        let mut changes = Vec::new();
+        let noted = Some(&mut changes);
+        let mut order =
+            self.sort_order_noting_changes(key_indices, rows.clone(), threads, noted)?;
+        let changes = Some(changes).filter(|changes| !changes.is_empty());
+        self.place_ties_knowing(&mut order, key_indices, rows, changes, stream, threads);
+        Some(order)
+    }
+
+    /// [`Self::sort_order_for_keys_with_threads`]. What it learns about equal rows on the way goes
+    /// into `changes`, see [`sort_group::sort_order_for_keys_impl`].
+    fn sort_order_noting_changes(
+        &self,
+        key_indices: &[usize],
+        rows: std::ops::Range<usize>,
+        threads: usize,
+        changes: Option<&mut Vec<u16>>,
+    ) -> Option<Vec<usize>> {
+        let (start, end_excl) = (rows.start, rows.end);
         let n_sort = end_excl.saturating_sub(start);
         if n_sort <= 1 || key_indices.is_empty() {
             return None;
@@ -2967,9 +3093,9 @@ impl StataDataset {
             &self.variables,
             self.n_obs,
             key_indices,
-            start,
-            end_excl,
+            rows,
             threads,
+            changes,
         );
         if perm.is_none() && start == 0 && end_excl == self.n_obs {
             self.record_verified_sort(key_indices);
@@ -3003,12 +3129,24 @@ impl StataDataset {
         stream: &mut SortStream,
         threads: usize,
     ) {
+        self.place_ties_knowing(order, key_indices, rows, None, stream, threads);
+    }
+
+    fn place_ties_knowing(
+        &self,
+        order: &mut [usize],
+        key_indices: &[usize],
+        rows: std::ops::Range<usize>,
+        changes: Option<Vec<u16>>,
+        stream: &mut SortStream,
+        threads: usize,
+    ) {
         let keys: Vec<&ColumnData> = key_indices
             .iter()
             .map(|&i| self.variables[i].data())
             .collect();
         let first = rows.start;
-        tie_order::place_ties(&mut order[rows], first, &keys, stream, threads);
+        tie_order::place_ties(&mut order[rows], first, &keys, changes, stream, threads);
     }
 
     /// Puts rows that are equal in all keys in the order that they have in Stata at the end of a
@@ -3184,53 +3322,7 @@ impl StataDataset {
                 kept_indices.extend_from_slice(&chunk_buf[..w]);
             }
             debug_assert_eq!(kept_indices.len(), kept_count);
-            let write = kept_count;
-
-            let retain_var = |var: &mut StataVariable| {
-                if let Some(col) = var.data.sole_owner_mut() {
-                    col.retain_by_indices_in_place(&kept_indices);
-                } else {
-                    var.data = Arc::new(var.data.retained_copy_by_indices(&kept_indices)).into();
-                }
-                var.note_rows_changed();
-            };
-
-            #[cfg(not(target_arch = "wasm32"))]
-            let ran_parallel = if threads > 1
-                && self.variables.len() >= 2
-                && n.saturating_mul(self.variables.len())
-                    >= crate::parallel::PARALLEL_PERMUTE_CELL_THRESHOLD
-            {
-                use rayon::prelude::*;
-                let vars_mut = self.variables.as_mut_slice();
-                crate::parallel::try_run_in_pool(threads, || {
-                    vars_mut.par_iter_mut().for_each(retain_var);
-                })
-                .is_some()
-            } else {
-                false
-            };
-            #[cfg(target_arch = "wasm32")]
-            let ran_parallel = false;
-
-            if !ran_parallel {
-                for var in &mut self.variables {
-                    retain_var(var);
-                }
-            }
-            if let Some(ref mut mask) = self.active_sample {
-                retain_bool_vec_by_indices(mask, &kept_indices);
-            }
-            for mask in self.stored_samples.values_mut() {
-                retain_bool_vec_by_indices(mask, &kept_indices);
-            }
-            for mask in self.stored_sample_missing.values_mut() {
-                retain_bool_vec_by_indices(mask, &kept_indices);
-            }
-            self.n_obs = write;
-            self.dirty = true;
-            // Structural even when every row is kept: `drop`/`keep` always restructure.
-            self.mark_row_structure_changed();
+            self.retain_indices(&kept_indices, threads);
             return Ok(());
         }
 
@@ -3257,6 +3349,74 @@ impl StataDataset {
         self.mark_row_structure_changed();
         Ok(())
     }
+
+    /// [`Self::retain_rows`] for a short list of rows in ascending order, at least one and not all
+    /// of them.
+    pub(crate) fn retain_few_rows(&mut self, rows: &[usize]) -> Result<(), SessionError> {
+        debug_assert!(!rows.is_empty() && rows.len() < self.n_obs && rows.is_sorted());
+        if u32::try_from(self.n_obs).is_err() {
+            let mut keep = vec![false; self.n_obs];
+            rows.iter().for_each(|&row| keep[row] = true);
+            return self.retain_rows(&keep);
+        }
+        let kept: Vec<u32> = rows.iter().map(|&row| row as u32).collect();
+        self.retain_indices(&kept, 1);
+        Ok(())
+    }
+
+    /// Keeps the rows `kept_indices` of every variable and sample, some but not all.
+    fn retain_indices(
+        &mut self,
+        kept_indices: &[u32],
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] threads: usize,
+    ) {
+        let retain_var = |var: &mut StataVariable| {
+            if let Some(col) = var.data.sole_owner_mut() {
+                col.retain_by_indices_in_place(kept_indices);
+            } else {
+                var.data = Arc::new(var.data.retained_copy_by_indices(kept_indices)).into();
+            }
+            var.note_rows_changed();
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let ran_parallel = if threads > 1
+            && self.variables.len() >= 2
+            && crate::parallel::is_worth_threads(
+                self.n_obs.saturating_mul(self.variables.len()),
+                crate::parallel::PARALLEL_PERMUTE_CELL_THRESHOLD,
+            ) {
+            use rayon::prelude::*;
+            let vars_mut = self.variables.as_mut_slice();
+            crate::parallel::try_run_in_pool(threads, || {
+                vars_mut.par_iter_mut().for_each(retain_var);
+            })
+            .is_some()
+        } else {
+            false
+        };
+        #[cfg(target_arch = "wasm32")]
+        let ran_parallel = false;
+
+        if !ran_parallel {
+            for var in &mut self.variables {
+                retain_var(var);
+            }
+        }
+        if let Some(ref mut mask) = self.active_sample {
+            retain_bool_vec_by_indices(mask, kept_indices);
+        }
+        for mask in self.stored_samples.values_mut() {
+            retain_bool_vec_by_indices(mask, kept_indices);
+        }
+        for mask in self.stored_sample_missing.values_mut() {
+            retain_bool_vec_by_indices(mask, kept_indices);
+        }
+        self.n_obs = kept_indices.len();
+        self.dirty = true;
+        // Structural even when every row is kept: `drop`/`keep` always restructure.
+        self.mark_row_structure_changed();
+    }
 }
 
 impl StataDataset {
@@ -3282,9 +3442,10 @@ impl StataDataset {
         #[cfg(not(target_arch = "wasm32"))]
         let variables: Vec<StataVariable> = if threads > 1
             && vars_slice.len() >= 2
-            && rows.len().saturating_mul(vars_slice.len())
-                >= crate::parallel::PARALLEL_PERMUTE_CELL_THRESHOLD
-        {
+            && crate::parallel::is_worth_threads(
+                rows.len().saturating_mul(vars_slice.len()),
+                crate::parallel::PARALLEL_PERMUTE_CELL_THRESHOLD,
+            ) {
             use rayon::prelude::*;
             crate::parallel::try_run_in_pool(threads, || {
                 vars_slice.par_iter().map(gather_var).collect()
@@ -3356,6 +3517,7 @@ impl StataDataset {
             row_order_epoch: RowOrderEpoch::default(),
             verified_sort: VerifiedSortCache::default(),
             prepared_columns: PreparedColumns::default(),
+            lagged_columns: ts_ops::LaggedColumns::default(),
             source_path: self.source_path.clone(),
             file_date: self.file_date.clone(),
             legacy_sync_wrote_delta: LegacySyncDeltaFlag::default(),
@@ -3395,9 +3557,10 @@ impl StataDataset {
         #[cfg(not(target_arch = "wasm32"))]
         let variables: Vec<StataVariable> = if threads > 1
             && vars_slice.len() >= 2
-            && total.saturating_mul(vars_slice.len())
-                >= crate::parallel::PARALLEL_PERMUTE_CELL_THRESHOLD
-        {
+            && crate::parallel::is_worth_threads(
+                total.saturating_mul(vars_slice.len()),
+                crate::parallel::PARALLEL_PERMUTE_CELL_THRESHOLD,
+            ) {
             use rayon::prelude::*;
             crate::parallel::try_run_in_pool(threads, || {
                 vars_slice.par_iter().map(expand_var).collect()
@@ -3434,6 +3597,7 @@ impl StataDataset {
             row_order_epoch: RowOrderEpoch::default(),
             verified_sort: VerifiedSortCache::default(),
             prepared_columns: PreparedColumns::default(),
+            lagged_columns: ts_ops::LaggedColumns::default(),
             source_path: self.source_path.clone(),
             file_date: self.file_date.clone(),
             legacy_sync_wrote_delta: LegacySyncDeltaFlag::default(),
@@ -3516,8 +3680,10 @@ impl StataDataset {
         #[cfg(not(target_arch = "wasm32"))]
         let ran_parallel = threads > 1
             && variables.len() >= 2
-            && total.saturating_mul(variables.len())
-                >= crate::parallel::PARALLEL_PERMUTE_CELL_THRESHOLD
+            && crate::parallel::is_worth_threads(
+                total.saturating_mul(variables.len()),
+                crate::parallel::PARALLEL_PERMUTE_CELL_THRESHOLD,
+            )
             && {
                 use rayon::prelude::*;
                 let append_all = || variables.par_iter_mut().for_each(append);
@@ -3606,9 +3772,10 @@ impl StataDataset {
         #[cfg(not(target_arch = "wasm32"))]
         let ran_parallel = if threads > 1
             && vars_mut.len() >= 2
-            && total.saturating_mul(vars_mut.len())
-                >= crate::parallel::PARALLEL_PERMUTE_CELL_THRESHOLD
-        {
+            && crate::parallel::is_worth_threads(
+                total.saturating_mul(vars_mut.len()),
+                crate::parallel::PARALLEL_PERMUTE_CELL_THRESHOLD,
+            ) {
             use rayon::prelude::*;
             crate::parallel::try_run_in_pool(threads, || {
                 vars_mut.par_iter_mut().for_each(expand_var);
@@ -3984,7 +4151,7 @@ pub(crate) fn concat_cast_owned_column(
                     } else {
                         0
                     };
-                    owned.reserve_exact_for_concat(
+                    owned.reserve_for_concat(
                         add_rows,
                         total_arena_bytes.saturating_sub(first_bytes),
                     );
@@ -5136,6 +5303,26 @@ mod epoch_tests {
         ))
         .unwrap();
         ds
+    }
+
+    /// Whoever writes cells gives them a new token, also without the calls after a `replace`.
+    #[test]
+    fn written_cells_have_a_new_epoch_at_once() {
+        let mut ds = sample();
+        let epochs = |ds: &StataDataset| -> Vec<u64> {
+            ds.variables()
+                .iter()
+                .map(StataVariable::cells_epoch)
+                .collect()
+        };
+        let before = epochs(&ds);
+        let state = ds.variables[0].cells_state();
+        ds.with_column_mut_and_refs(0, |_, column, _, _| *column = doubles(&[1.0, 2.0, 3.0]));
+        let after = epochs(&ds);
+        assert_ne!(after[0], before[0]);
+        assert_eq!(after[1], before[1]);
+        ds.cells_left_alone(0, state);
+        assert_eq!(epochs(&ds), before);
     }
 
     #[test]

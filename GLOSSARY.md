@@ -42,6 +42,14 @@ The rights statement governing a replication bundle's code or documentation, dis
 
 The conditions governing how a replication bundle or data input may be obtained, distinct from the license governing later use or redistribution.
 
+## Golden
+
+A saved copy of what StataNow/SE 19.5 on Linux produced for one test, in `tests/differential/golden/`. The offline tests compare Rustata with it. A golden is always recorded by running Stata, never written by hand.
+
+## Pending golden
+
+A test whose golden hasn't been recorded yet, listed by name in `tests/differential/pending_goldens.txt`. The test runs in Rustata, but its results aren't compared with Stata. The list is empty on `master`.
+
 ## Flagged ambiguities
 
 - "Package" previously referred both to a research replication bundle and to an add-on Stata dependency; use the distinct terms above.

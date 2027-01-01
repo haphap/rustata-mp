@@ -394,19 +394,21 @@ pub(crate) struct Opts {
 
 impl Opts {
     /// The label that `varlabels()` or `coeflabels()` gives to the coefficient `name` with the
-    /// full name `key`; an empty one is none.
+    /// full name `key`: the first one for either of these names. An empty one is none.
     pub(crate) fn given_label(&self, key: &str, name: &str) -> Option<String> {
         if self.no_varlabels {
             return Some(String::new());
         }
         let labels = self.varlabels.as_ref().unwrap_or(&self.coeflabels);
-        let find = |name: &str| labels.iter().find(|(k, l)| k == name && !l.is_empty());
-        find(key).or_else(|| find(name)).map(|(_, l)| l.clone())
+        let own = |given: &str| given == name || given == term_label(key);
+        let label = labels.iter().find(|(k, _)| own(k));
+        label.map(|(_, l)| l.clone()).filter(|l| !l.is_empty())
     }
 
     /// The label that a `_cons` alone in its equation has with `eqlabels(none)` (black-box estout
-    /// 3.34): the equation, `cut1` for `cut1:_cons`, but not in a table of one row. A label for
-    /// `cut1:_cons` in full counts, but one for `_cons` in front of it comes first.
+    /// 3.34): the equation, `cut1` for `cut1:_cons`, or the title that `eqlabels()` has at its place
+    /// among the headings, but not in a table of one row. A label for `cut1:_cons` in full counts, but
+    /// one for `_cons` in front of it comes first.
     pub(crate) fn lone_constant(&self, rows: &[String], key: &str) -> Option<String> {
         let (eq, name) = split_key(key);
         let is_constant = !eq.is_empty() && term_label(name) == "_cons";
@@ -419,7 +421,13 @@ impl Opts {
         let labels = self.varlabels.as_ref().unwrap_or(&self.coeflabels);
         let is_full = |name: &str| name == term_label(key);
         if !labels.iter().any(|(name, _)| is_full(name)) {
-            return Some(eq.to_string());
+            let mut eqs: Vec<&str> = rows.iter().map(|row| split_key(row).0).collect();
+            eqs.dedup();
+            let place = eqs.iter().position(|own| *own == eq);
+            return match place.and_then(|place| self.eqlabels.get(place)) {
+                Some(title) if title.is_empty() => Some("_cons".to_string()),
+                title => Some(title.map_or(eq, String::as_str).to_string()),
+            };
         }
         let first = labels
             .iter()
@@ -542,6 +550,12 @@ impl StatRow {
 
     pub(crate) fn label(&self) -> &str {
         self.label.as_ref().unwrap_or(&self.name)
+    }
+
+    /// Whether the statistic `name` is in it.
+    pub(crate) fn shows(&self, name: &str) -> bool {
+        let of_layout = self.layout_cells.iter().flat_map(|cell| &cell.stats);
+        self.name == name || of_layout.into_iter().any(|(shown, _)| shown == name)
     }
 
     pub(crate) fn has_star(&self) -> bool {
@@ -2446,7 +2460,12 @@ fn parse_opts(
                 let labels = Labels::parse(arg, &[("merge", 5)], &[])?;
                 o.eqlabels_options = !labels.flags.is_empty() || !labels.texts.is_empty();
                 o.eqlabels_none = labels.none;
-                o.eqlabels = labels.names;
+                // Beside `none` they are titles of lone constants.
+                let titles = split_options(arg).0;
+                o.eqlabels = match titles.trim() {
+                    "none" => labels.names,
+                    titles => words(titles)?,
+                };
             }
             "varlabels" if option.is_given() => {
                 let texts = [("blist", 2), ("elist", 2)];
