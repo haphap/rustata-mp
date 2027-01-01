@@ -13,6 +13,9 @@
 //!   `asis`, `noconstant`, `iterate(#)`, `level(#)`, `or` (`logit`), `vce(oim|robust|cluster var)`,
 //!   `[fw|pw|iw]` weights (`[aw]` -> `_rc = 101`), factor variables, and time-series operators.
 
+mod dense;
+
+use dense::DensePlan;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
@@ -485,7 +488,7 @@ struct RowDesign {
     n: usize,
     p: usize,
     rows: RowStorage,
-    blocked: bool,
+    plan: Option<DensePlan>,
 }
 
 enum RowStorage {
@@ -547,32 +550,27 @@ fn transpose_tile(columns: &[&[f64]], rows: &[usize], x: &mut [f64], stride: usi
 impl RowDesign {
     /// Gather `columns[c][rows[k]]` as entry `(k, c)`.
     fn new(columns: &[&[f64]], rows: &[usize], threads: usize) -> Self {
-        Self::with_limit(columns, rows, threads, None)
+        Self::with_plan(columns, rows, threads, None)
     }
 
-    fn with_limit(
+    fn with_plan(
         columns: &[&[f64]],
         rows: &[usize],
         threads: usize,
-        limit: Option<usize>,
+        plan: Option<DensePlan>,
     ) -> Self {
         let (n, p) = (rows.len(), columns.len());
         // Whole rows if at least half of the entries would be stored.
         let most = (n * p).saturating_sub(1) / 2;
         let storage = NonzeroRows::gather(columns, rows, most, threads)
             .map(RowStorage::Sparse)
-            .or_else(|| Self::dense(columns, rows, limit.unwrap_or(threads), limit.is_some()))
+            .or_else(|| Self::dense(columns, rows, threads, plan))
             .or_else(|| {
                 NonzeroRows::gather(columns, rows, usize::MAX, threads).map(RowStorage::Sparse)
             });
         let rows = storage.expect("the last form takes any number of entries");
-        let blocked = limit.is_some() && matches!(rows, RowStorage::Dense { .. });
-        Self {
-            n,
-            p,
-            rows,
-            blocked,
-        }
+        let plan = plan.filter(|_| matches!(rows, RowStorage::Dense { .. }));
+        Self { n, p, rows, plan }
     }
 
     /// [`RowStorage::Dense`], or `None` if an entry is not finite.
@@ -580,15 +578,17 @@ impl RowDesign {
         columns: &[&[f64]],
         rows: &[usize],
         threads: usize,
-        blocked: bool,
+        plan: Option<DensePlan>,
     ) -> Option<RowStorage> {
         let stride = QuadScoreInfo::stride(columns.len());
         let mut x = vec![0.0; rows.len() * stride];
-        let mut finite = vec![true; rows.len().div_ceil(TASK_ROWS)];
-        let tasks = x.chunks_mut(TASK_ROWS * stride).zip(rows.chunks(TASK_ROWS));
+        let batch = plan.map_or(TASK_ROWS, |p| p.batch);
+        let threads = plan.map_or(threads, |p| p.workers);
+        let mut finite = vec![true; rows.len().div_ceil(batch)];
+        let tasks = x.chunks_mut(batch * stride).zip(rows.chunks(batch));
         let tasks = tasks.zip(&mut finite).collect();
         for_each_task(threads, tasks, |((x, rows), finite)| {
-            if blocked {
+            if plan.is_some() {
                 *finite = transpose_tile(columns, rows, x, stride);
                 return;
             }
@@ -772,6 +772,10 @@ impl BinaryData<'_> {
         self.y.len()
     }
 
+    fn row_batch(&self) -> usize {
+        self.x.plan.map_or(TASK_ROWS, |p| p.batch)
+    }
+
     /// `eta_i = sum_j x_ij b_j + off_i` as a function of the row, each summed left to right.
     #[inline]
     fn eta<'s>(&'s self, b: &'s [f64]) -> impl Fn(usize) -> f64 + 's {
@@ -814,15 +818,16 @@ impl BinaryData<'_> {
         };
         let mut ll = QuadSum::default();
         if self.threads > 1 {
+            let batch = self.row_batch();
             pass.terms.resize(n, 0.0);
-            let z = pass.z.chunks_mut(TASK_ROWS);
-            let passes = z.zip(pass.tail.chunks_mut(TASK_ROWS));
-            let tasks = passes.zip(pass.terms.chunks_mut(TASK_ROWS)).enumerate();
+            let z = pass.z.chunks_mut(batch);
+            let passes = z.zip(pass.tail.chunks_mut(batch));
+            let tasks = passes.zip(pass.terms.chunks_mut(batch)).enumerate();
             for_each_task(
                 self.threads,
                 tasks.collect(),
                 |(task, ((z, tail), terms))| {
-                    rows(task * TASK_ROWS, z, tail, terms);
+                    rows(task * batch, z, tail, terms);
                 },
             );
             pass.terms.iter().for_each(|&term| ll.add(term));
@@ -860,17 +865,17 @@ impl BinaryData<'_> {
             }
         };
         if self.threads > 1 {
-            let z = pass.z.chunks_mut(TASK_ROWS);
-            let tasks = z.zip(pass.tail.chunks_mut(TASK_ROWS)).enumerate();
+            let batch = self.row_batch();
+            let z = pass.z.chunks_mut(batch);
+            let tasks = z.zip(pass.tail.chunks_mut(batch)).enumerate();
             for_each_task(self.threads, tasks.collect(), |(task, (z, tail))| {
-                weigh(task * TASK_ROWS, z, tail);
+                weigh(task * batch, z, tail);
             });
             let (g, h) = (&pass.z[..], &pass.tail[..]);
-            if self.x.blocked {
+            if let Some(plan) = self.x.plan {
                 // All partitions consume the same bounded panel before moving
                 // on. Each cell retains its own sum and compensation throughout.
-                let stride = QuadScoreInfo::stride(self.p);
-                let height = ((16 << 20) / size_of::<f64>() / stride).max(ROW_BLOCK);
+                let height = plan.panel;
                 for start in (0..g.len()).step_by(height) {
                     let end = (start + height).min(g.len());
                     for_each_task(self.threads, parts.iter_mut().collect(), |part| {
@@ -901,10 +906,15 @@ impl BinaryData<'_> {
         let (grad, neg_h) = match &self.x.rows {
             RowStorage::Dense { x, stride } => {
                 let mut acc = QuadScoreInfo::new(p);
-                let ranges = balanced_ranges(&acc.row_costs(), self.threads);
+                let ranges = match self.x.plan {
+                    Some(plan) if self.threads > 1 => {
+                        balanced_ranges(&plan.costs(&acc), plan.partitions)
+                    }
+                    _ => balanced_ranges(&acc.row_costs(), self.threads),
+                };
                 self.add_weighted_rows(pass, acc.parts(ranges), |part, rows, g, h| {
                     let panel = &x[rows.start * stride..rows.end * stride];
-                    if self.x.blocked {
+                    if self.x.plan.is_some() {
                         part.add_rows_blocked(panel, g, h);
                     } else {
                         part.add_rows(panel, g, h);
@@ -941,11 +951,12 @@ impl BinaryData<'_> {
     fn scores(&self, b: &[f64]) -> DesignRows<'static> {
         let (n, p) = (self.n(), self.p);
         let eta = self.eta(b);
+        let batch = self.row_batch();
         let mut lambda = vec![0.0; n];
-        let tasks = lambda.chunks_mut(TASK_ROWS).enumerate().collect();
+        let tasks = lambda.chunks_mut(batch).enumerate().collect();
         for_each_task(self.threads, tasks, |(task, lambda)| {
             for (k, lambda) in lambda.iter_mut().enumerate() {
-                let i = task * TASK_ROWS + k;
+                let i = task * batch + k;
                 let q = if self.y[i] { 1.0 } else { -1.0 };
                 let z = q * eta(i);
                 let tail = self.link.tail(z);
@@ -967,6 +978,47 @@ impl BinaryData<'_> {
                 DesignRows::owned(out, n, p)
             }
         }
+    }
+
+    /// Prediction is independent by row. Only the flags cross the task
+    /// boundary, and frequency weights are added in the original row order.
+    fn determined(&self, b: &[f64], count_fw: bool) -> (f64, f64, bool) {
+        let eta = self.eta(b);
+        let classify = |i: usize| {
+            let value = eta(i);
+            let close = (value.abs() - self.link.det_cutoff()).abs() < 1e-6;
+            (self.link.is_completely_determined(self.y[i], value), close)
+        };
+        let (mut failures, mut successes, mut near) = (0.0, 0.0, false);
+        let mut tally = |i: usize, (determined, close): (bool, bool)| {
+            near |= close;
+            if determined {
+                let inc = if count_fw { self.w[i] } else { 1.0 };
+                if self.y[i] {
+                    successes += inc;
+                } else {
+                    failures += inc;
+                }
+            }
+        };
+        if self.x.plan.is_some() && self.threads > 1 {
+            let batch = self.row_batch();
+            let mut flags = vec![(false, false); self.n()];
+            let tasks = flags.chunks_mut(batch).enumerate().collect();
+            for_each_task(self.threads, tasks, |(task, block)| {
+                for (j, flag) in block.iter_mut().enumerate() {
+                    *flag = classify(task * batch + j);
+                }
+            });
+            for (i, pair) in flags.into_iter().enumerate() {
+                tally(i, pair);
+            }
+        } else {
+            for i in 0..self.n() {
+                tally(i, classify(i));
+            }
+        }
+        (failures, successes, near)
     }
 
     /// Weighted column squared norms `sum_i w_i x_{ij}^2`, used for scale-invariant flat-Hessian
@@ -1233,12 +1285,13 @@ pub(crate) fn probit_as_is(
         let mean_off = w.iter().zip(off).map(|(w, off)| w * off).sum::<f64>() / total;
         b0[p - 1] = link.null_intercept(positive / total) - mean_off;
     }
-    let fit = newton_raphson(&data, b0, 300, tolerances, cancel)?;
+    let fit = newton_raphson(&data, &data.col_norm2(), b0, 300, tolerances, cancel)?;
     Ok((fit.b, fit.derivs.ll))
 }
 
 fn newton_raphson(
     data: &BinaryData<'_>,
+    col_norm2: &[f64],
     b0: Vec<f64>,
     max_iter: usize,
     tolerances: &MlTolerances,
@@ -1265,7 +1318,6 @@ fn newton_raphson(
             ilog,
         });
     }
-    let col_norm2 = data.col_norm2();
     let sum_w: f64 = data.w.iter().sum();
     let mut converged = false;
     let mut iterations = 0usize;
@@ -1274,7 +1326,7 @@ fn newton_raphson(
     for it in 1..=max_iter {
         cancel.check()?;
         let grad_inf = cur.grad.iter().map(|g| g.abs()).fold(0.0f64, f64::max);
-        let inv = inverse.get_or_insert_with(|| StepInverse::of(&cur.neg_h, &col_norm2, p));
+        let inv = inverse.get_or_insert_with(|| StepInverse::of(&cur.neg_h, col_norm2, p));
         let (h_rank, h_active) = inv.ranks(p);
         if h_active == 0 && grad_inf <= 1e-12 {
             iterations = it;
@@ -1368,7 +1420,7 @@ fn newton_raphson(
             .fold(0.0, f64::max);
         let is_small = decisions.is_at_most(gain, tolerances.likelihood)
             || decisions.is_at_most(change, tolerances.coefficients);
-        let inv_next = StepInverse::of(&next.neg_h, &col_norm2, p);
+        let inv_next = StepInverse::of(&next.neg_h, col_norm2, p);
         let (rank_next, active_next) = inv_next.ranks(p);
         let next_grad_inf = next.grad.iter().map(|g| g.abs()).fold(0.0f64, f64::max);
         // Black-box Stata 19.5 `moptimize`:
@@ -1454,7 +1506,14 @@ pub(crate) fn fit_pooled(
         let shift = w.iter().zip(off).map(|(w, off)| w * off).sum::<f64>() / total;
         start[px - 1] = link.null_intercept(ones / total) - shift;
     }
-    let fit = newton_raphson(&data, start, 300, &MlTolerances::DEFAULT, cancel)?;
+    let fit = newton_raphson(
+        &data,
+        &data.col_norm2(),
+        start,
+        300,
+        &MlTolerances::DEFAULT,
+        cancel,
+    )?;
     Ok((fit.b, fit.derivs.ll))
 }
 
@@ -1634,7 +1693,15 @@ fn solve_binary_replicate(
             b0[cpos] = link.null_intercept(sy_r / sw_r) - mean_off_r;
         }
     }
-    let rep_fit = newton_raphson(&rep_data, b0, max_iter, &MlTolerances::DEFAULT, cancel)?;
+    let rep_col_norm2 = rep_data.col_norm2();
+    let rep_fit = newton_raphson(
+        &rep_data,
+        &rep_col_norm2,
+        b0,
+        max_iter,
+        &MlTolerances::DEFAULT,
+        cancel,
+    )?;
     if (!iterate_specified && !rep_fit.converged) || !rep_fit.b.iter().all(|v| v.is_finite()) {
         return Ok(None);
     }
@@ -1642,7 +1709,6 @@ fn solve_binary_replicate(
     // parameter's zero-estimate / zero-variance omitted signature `(b_j == 0 && V_oim[j,j] == 0)`
     // differs from the full-sample fit's signature (`full_omitted[j]`).
     if p > 0 {
-        let rep_col_norm2 = rep_data.col_norm2();
         let (v_oim_rep, _, _) = invert_neg_h(&rep_fit.derivs.neg_h, &rep_col_norm2, p);
         if (0..p).any(|j| (rep_fit.b[j] == 0.0 && v_oim_rep[j * p + j] == 0.0) != full_omitted[j]) {
             return Ok(None);
@@ -3088,26 +3154,24 @@ fn exec_binary_mle(
         .map(|&c| expanded.full_columns[c].as_slice())
         .collect();
     let threads = likelihood_threads(n, session);
-    let limit = if !cfg!(target_arch = "wasm32")
+    let plan = if !cfg!(target_arch = "wasm32")
         && n >= crate::parallel::PARALLEL_OLS_ROW_THRESHOLD
         && p >= 8
         && (session.mp_threads() > 1
             || session.mp_threads_setting() == crate::parallel::MpThreads::Auto)
     {
-        Some(dense_limit(
+        let limit = session.mp_threads();
+        Some(DensePlan::new(
             n,
             p,
-            crate::parallel::physical_limit(session.mp_threads()),
+            limit,
+            crate::parallel::physical_limit(limit),
         ))
     } else {
         None
     };
-    let x = RowDesign::with_limit(&columns, &alive_idx, threads, limit);
-    let threads = if x.blocked {
-        limit.unwrap_or(threads)
-    } else {
-        threads
-    };
+    let x = RowDesign::with_plan(&columns, &alive_idx, threads, plan);
+    let threads = x.plan.map_or(threads, |p| p.workers);
     let mut y = Vec::with_capacity(n);
     let mut w = Vec::with_capacity(n);
     let mut off = Vec::with_capacity(n);
@@ -3165,12 +3229,26 @@ fn exec_binary_mle(
     if is_jackknife {
         reject_blocks();
     }
+    // Reuse the exact same norms for the Newton steps and any final
+    // inversion. Jackknife fits compute their own norms with their own weights.
+    let (col_norm2, column_sums) = if let Some(plan) = x.plan.filter(|p| p.workers > 1) {
+        let (norms, sums) = plan.moments(&columns, &alive_idx, &w);
+        (norms, Some(sums))
+    } else {
+        (data.col_norm2(), None)
+    };
     let mut fit = match &restricted {
         Some(r) => FitOutcome::from(r.maximize(&data, &b0, true, max_iter, &cancel)?),
-        None => newton_raphson(&data, b0, max_iter, &MlTolerances::DEFAULT, &cancel)?,
+        None => newton_raphson(
+            &data,
+            &col_norm2,
+            b0,
+            max_iter,
+            &MlTolerances::DEFAULT,
+            &cancel,
+        )?,
     };
     let ll = fit.derivs.ll;
-    let col_norm2 = data.col_norm2();
     let (v_oim, oim_rank): (Bread, usize) = match (&restricted, fit.inverse.take()) {
         (Some(r), _) => (r.inverse(&fit.derivs.neg_h)?.into(), p),
         (None, Some(inverse)) => {
@@ -3448,22 +3526,8 @@ fn exec_binary_mle(
 
     // Completely determined outcomes: `q * eta > cutoff` (`6.0` for probit, `18.0` for logit).
     // Black-box Stata 19.5: frequency weights count `w[i]` per observation; `[pw]`/`[iw]` count 1.
-    let (mut n_cdf, mut n_cds) = (0.0f64, 0.0f64);
     let count_fw = sample.weight_kind() == Some(WeightKind::Frequency);
-    let eta_at = data.eta(&fit.b);
-    let mut is_close = false;
-    for (i, &yi) in y.iter().enumerate().take(n) {
-        let eta = eta_at(i);
-        is_close |= (eta.abs() - link.det_cutoff()).abs() < 1e-6;
-        if link.is_completely_determined(yi, eta) {
-            let inc = if count_fw { w[i] } else { 1.0 };
-            if yi {
-                n_cds += inc;
-            } else {
-                n_cdf += inc;
-            }
-        }
-    }
+    let (n_cdf, n_cds, is_close) = data.determined(&fit.b, count_fw);
     if is_close {
         doubt();
     }
@@ -3658,7 +3722,8 @@ fn exec_binary_mle(
     // `e(mns)`: 1 x k_total weighted means of active design columns (empty equation stripes).
     let mut mns_full = vec![0.0; k_total];
     if sw > 0.0 {
-        for (total, &ca) in x.weighted_col_sums(&w).into_iter().zip(&solver_cols) {
+        let totals = column_sums.unwrap_or_else(|| x.weighted_col_sums(&w));
+        for (total, &ca) in totals.into_iter().zip(&solver_cols) {
             mns_full[ca] = total / sw;
         }
     }
