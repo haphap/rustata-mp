@@ -5,6 +5,7 @@ import argparse
 import csv
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -47,7 +48,15 @@ def commands(k):
 
 
 def do_file(n, k, models, threads, version):
-    code = ["clear all", 'quietly use "data.dta", clear', f"assert c(processors)=={threads}"]
+    code = ["clear all", 'quietly use "data.dta", clear']
+    if threads is None:
+        code.extend([
+            'assert c(mpthreads_setting)=="auto"',
+            'assert c(mpthreads)==c(processors)',
+            'display "MP_AUTOLIMIT " c(processors)',
+        ])
+    else:
+        code.append(f"assert c(processors)=={threads}")
     if version:
         code.append(f"assert c(stata_version)=={version} & c(SE)==1")
     if "fe" in models:
@@ -78,8 +87,10 @@ def do_file(n, k, models, threads, version):
     return "\n".join(code) + "\n"
 
 
-def measure(binary, data, n, k, args, version=None, limit=None):
-    threads = 1 if version else args.threads
+def measure(binary, data, n, k, args, threads, version, limit):
+    # Automatic detection must see the original affinity and no session override.
+    auto = threads is None
+    pin = args.pin and not auto
     with tempfile.TemporaryDirectory(dir=data.parent) as folder:
         wd = Path(folder)
         (wd / "data.dta").symlink_to(data)
@@ -93,21 +104,28 @@ def measure(binary, data, n, k, args, version=None, limit=None):
             env.update(HOME=folder, RUSTATA_STATE_ROOT=str(wd / "state"))
             for key in ("RUSTATA_THREADS", "RAYON_NUM_THREADS", "RUSTATA_MP_THREADS"):
                 env.pop(key, None)
-            options = ["run", "--offline", "--threads", str(threads)]
+            options = ["run", "--offline"]
+            if not auto:
+                options.extend(["--threads", str(threads)])
             if limit:
                 options.extend(["--mp-threads", limit])
             options.append("bench.do")
-        if args.pin:
+        if pin:
             allowed = os.sched_getaffinity(0)
             os.sched_setaffinity(0, sorted(allowed)[:threads])
         try:
-            subprocess.run(
+            proc = subprocess.run(
                 [binary, *options], cwd=wd, env=env, timeout=2400, check=True,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdout=subprocess.PIPE if auto else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
         finally:
-            if args.pin:
+            if pin:
                 os.sched_setaffinity(0, allowed)
+        if auto:
+            match = re.search(rb"^MP_AUTOLIMIT +([0-9]+)$", proc.stdout, re.M)
+            if not match or int(match[1]) < 1:
+                raise RuntimeError("Missing automatic session thread count")
+            threads = int(match[1])
         if version:
             raw = np.fromfile(wd / "out.bin", dtype="<f8")
         else:
@@ -115,7 +133,7 @@ def measure(binary, data, n, k, args, version=None, limit=None):
         blocks = raw.reshape(len(args.models), k + 2, k + 2)
         if not np.isfinite(blocks).all() or (blocks[:, 0, -1] <= 0).any():
             raise ValueError("Nonfinite result or insufficient timer resolution")
-        return blocks
+        return blocks, threads
 
 
 def main():
@@ -123,7 +141,10 @@ def main():
     parser.add_argument("baseline", help="upstream or previous release binary")
     parser.add_argument("candidate")
     parser.add_argument("--stata-se", nargs=2, metavar=("STATA14", "STATA17"))
-    parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--threads", type=int, nargs="+", default=[8], metavar="N",
+                        help="one or more fixed session limits for both binaries (default 8)")
+    parser.add_argument("--include-auto", action="store_true",
+                        help="also run the candidate with --mp-threads auto and no fixed session limit")
     parser.add_argument("--mp-threads", help="MP work limit for the candidate only")
     parser.add_argument("--pin", action="store_true", help="use the first N allowed CPUs on Linux")
     parser.add_argument("--rows", type=int, nargs="+", default=[100_000, 1_000_000, 10_000_000])
@@ -131,11 +152,11 @@ def main():
     parser.add_argument("--models", nargs="+", choices=list(commands(3)), default=list(commands(3)))
     parser.add_argument("--rounds", type=int, default=1, help="reverse build order on even rounds")
     args = parser.parse_args()
-    if min(args.rounds, args.threads) < 1 or min(args.columns) < 3:
+    if min(args.rounds, *args.threads) < 1 or min(args.columns) < 3:
         parser.error("positive rounds and threads and at least three columns required")
     if any(n <= 0 or n % 20 for n in args.rows):
         parser.error("each row count must be a positive multiple of 20")
-    if args.pin and (not hasattr(os, "sched_getaffinity") or args.threads > len(os.sched_getaffinity(0))):
+    if args.pin and (not hasattr(os, "sched_getaffinity") or max(args.threads) > len(os.sched_getaffinity(0))):
         parser.error("--pin requires sufficient available CPUs and Linux affinity support")
 
     def resolve(name):
@@ -144,13 +165,18 @@ def main():
             parser.error(f"executable not found: {name}")
         return Path(path).absolute()
 
-    builds = [
-        ("baseline", resolve(args.baseline), None, None),
-        ("candidate", resolve(args.candidate), None, args.mp_threads),
-    ]
+    if len(set(args.threads)) != len(args.threads):
+        parser.error("each fixed thread count must be unique")
+    baseline, candidate = resolve(args.baseline), resolve(args.candidate)
+    builds = []
+    for threads in args.threads:
+        builds.append(("baseline", baseline, threads, None, None))
+        builds.append(("candidate", candidate, threads, None, args.mp_threads))
+    if args.include_auto:
+        builds.append(("MP auto", candidate, None, None, "auto"))
     if args.stata_se:
         for name, version in zip(args.stata_se, ["14.2", "17.0"]):
-            builds.append((f"SE{version}", resolve(name), version, None))
+            builds.append((f"SE{version}", resolve(name), 1, version, None))
     writer = csv.writer(sys.stdout)
     writer.writerow(["n", "k", "threads", "round", "build", "model", "ms", "sha256_b_v",
                      "max_abs_b_vs_baseline", "max_abs_v_vs_baseline"])
@@ -161,15 +187,17 @@ def main():
                 panel(data, n, k)
                 for r in range(args.rounds):
                     results = {}
-                    for label, path, version, limit in (reversed(builds) if r % 2 else builds):
-                        results[label] = measure(path, data, n, k, args, version, limit)
-                    for label, _, version, _ in builds:
+                    for label, path, t, version, limit in (reversed(builds) if r % 2 else builds):
+                        results[label, t] = measure(path, data, n, k, args, t, version, limit)
+                    reference = results["baseline", args.threads[0]][0]
+                    for label, _, t, _, _ in builds:
+                        blocks, detected = results[label, t]
                         for i, model in enumerate(args.models):
-                            block = results[label][i]
+                            block = blocks[i]
                             values = block[:, :-1]
-                            diff = abs(values - results["baseline"][i, :, :-1])
+                            diff = abs(values - reference[i, :, :-1])
                             writer.writerow([
-                                n, k, 1 if version else args.threads, r + 1, label, model,
+                                n, k, detected, r + 1, label, model,
                                 f"{block[0, -1] * 1000:.6f}", hashlib.sha256(values.tobytes()).hexdigest(),
                                 diff[0].max(), diff[1:].max(),
                             ])

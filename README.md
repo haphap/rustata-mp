@@ -2,9 +2,61 @@
 
 Rustata/MP runs Stata do-files and uses multiple CPU cores for selected steps in fixed-effects and instrumental-variable regressions, dense Mata matrix products, and selected loops. It tracks the `master` branch of [Rustata](https://github.com/AIEconomist/rustata).
 
-[Regression benchmarks](#regression-benchmarks) · [Four-way comparison](#stata-14-and-17-vs-rustata-and-rustatamp) · [15 more workloads](#15-more-workloads) · [Build and run](#run-rustatamp) · [Thread controls](#thread-controls) · [Numerical checks](#numerical-checks) · [Track upstream](#track-upstream)
+[Regression benchmarks](#regression-benchmarks) · [Matrix and command comparison](#stata-14-and-17-vs-rustata-and-rustatamp) · [15 more workloads](#15-more-workloads) · [Build and run](#run-rustatamp) · [Thread controls](#thread-controls) · [Numerical checks](#numerical-checks) · [Track upstream](#track-upstream)
 
 ## Regression benchmarks
+
+Compare five models on **one million observations with 100 regressors**. Stata/SE 14.2 and 17.0 each used one core. The blue and red columns pair upstream Rustata with Rustata/MP at the same thread limit. The final column shows MP `auto` with no fixed session limit.
+
+<picture>
+  <source media="(max-width: 680px)" srcset="docs/images/mp-estimation-mobile.svg">
+  <img src="docs/images/mp-estimation.svg" width="880" alt="Median milliseconds for OLS, clustered OLS, fixed effects, two-stage least squares and Logit. Stata/SE 14.2 and 17.0, Rustata and Rustata/MP at 1, 8 and 32 threads, and MP auto. The text table follows.">
+</picture>
+
+**Shorter bars are faster.** Each row has its own scale. The chart shows medians of three runs on a Ryzen 9 7950X. MP `auto` detected 32 logical processors on this machine. Its timings and the fixed 32-thread timings come from separate runs.
+
+MP `auto` took less time than eight-thread MP on four of the five models. **Logit was faster with eight threads** on this panel (1.36 s vs. 1.53 s with `auto`).
+
+<details>
+<summary><strong>All nine timings per model and the automatic settings</strong></summary>
+
+The fixed columns show **Rustata → Rustata/MP** in milliseconds. The last column is a separate MP run with no fixed session limit.
+
+| Model | SE 14 | SE 17 | 1 thread | 8 threads | 32 threads | MP auto |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| OLS | 3,822.00 | 3,274.00 | 913.73 → 912.18 | 369.96 → 377.11 | 344.06 → 338.76 | 348.50 |
+| Clustered OLS | 4,624.00 | 3,980.00 | 940.57 → 911.35 | 424.38 → 425.35 | 389.28 → 391.16 | 382.22 |
+| Fixed effects | 18,290.00 | 15,971.00 | 2,125.26 → 2,119.57 | 719.16 → 623.76 | 674.88 → 577.11 | 579.67 |
+| IV / 2SLS | 28,951.00 | 24,695.00 | 1,706.60 → 1,697.04 | 1,612.55 → 751.54 | 1,603.53 → 719.69 | 721.98 |
+| Logit | 15,649.00 | 14,599.00 | 5,421.16 → 5,374.70 | 1,327.66 → 1,358.45 | 1,439.45 → 1,458.63 | 1,531.37 |
+
+For the last column we used `--mp-threads auto`, omitted `--threads` and cleared thread overrides. Individual operations can use fewer threads. Fixed-effects timings varied between rounds. [All three runs at 32 threads and auto](docs/mp-estimation.md#fixed-32-and-automatic-runs) · [Reproduce the chart](docs/mp-estimation.md#reproduction)
+
+</details>
+
+<details>
+<summary><strong>All 45 cases · 100,000 to 10 million observations · 10, 50 and 100 regressors</strong></summary>
+
+These charts show single runs across nine synthetic panels. The panel used in the main chart was timed separately for its three-run medians. [Timing tables](docs/mp-estimation.md#workload-grid) · [Numerical checks](docs/mp-estimation.md#numerical-checks)
+
+<picture>
+  <source media="(max-width: 680px)" srcset="docs/images/mp-estimation-100k-mobile.svg">
+  <img src="docs/images/mp-estimation-100k.svg" width="880" alt="100,000 observations, five models at 10, 50 and 100 regressors. Single-run milliseconds for all four programs including MP auto.">
+</picture>
+
+<picture>
+  <source media="(max-width: 680px)" srcset="docs/images/mp-estimation-1m-mobile.svg">
+  <img src="docs/images/mp-estimation-1m.svg" width="880" alt="1,000,000 observations, five models at 10, 50 and 100 regressors. Single-run milliseconds for all four programs including MP auto.">
+</picture>
+
+<picture>
+  <source media="(max-width: 680px)" srcset="docs/images/mp-estimation-10m-mobile.svg">
+  <img src="docs/images/mp-estimation-10m.svg" width="880" alt="10,000,000 observations, five models at 10, 50 and 100 regressors. Single-run milliseconds for all four programs including MP auto.">
+</picture>
+
+</details>
+
+### Speedup over the previous MP build
 
 On one million observations with 100 regressors and eight threads, **2SLS ran 2.17× as fast** and **fixed effects ran 1.15× as fast** as the previous MP build. Each cell compares the two medians from six paired runs with alternating build order.
 
@@ -13,7 +65,7 @@ On one million observations with 100 regressors and eight threads, **2SLS ran 2.
 | IV / 2SLS | 1.90× | 1.99× | 2.17× |
 | Fixed effects | 1.12× | 1.16× | 1.15× |
 
-The MP limit controls additional column checks and fitted values in `xtreg, fe` and additional screening, matrix packing and cross products in `ivregress`. The coefficients and covariance matrices matched upstream bit for bit across all 45 model and size combinations.
+The MP limit controls additional column checks and fitted values in `xtreg, fe` and additional screening, matrix packing and cross products in `ivregress`. Across all 45 cases, the coefficients and covariance matrices matched upstream bit for bit at 1, 8 and 32 threads and with MP `auto`.
 
 [Five models, Stata comparisons and numerical differences](docs/mp-estimation.md) · [Benchmark script](scripts/bench-mp-estimation.py)
 
@@ -292,7 +344,9 @@ For loops with increasing iteration costs, MP supplements the initial timing wit
 
 ## Numerical checks
 
-**Four-way comparison.** We checked 25,039,883 output values per configuration separately from the timings. Rustata and Rustata/MP matched bit for bit at 1, 8 and 32 threads and in the separate MP `auto` run. Against each Stata/SE version, **15 of 16 workloads matched bit for bit and all 16 passed the tolerance below**. Both new sizes also matched an independent integer calculation in every cell. Only the three OLS coefficients differed. The maximum normalized error was 4.27 × 10⁻¹⁴.
+**Regression benchmarks.** All 196,290 coefficients and covariance entries matched upstream Rustata bit for bit per configuration. Against each Stata/SE version, **24 of 45 fits** met a maximum scaled difference of `1e-12`. The largest absolute differences were `3.90e-11` for coefficients and `2.50e-16` for covariance entries. Upstream had the same differences. [Checks by model](docs/mp-estimation.md#numerical-checks)
+
+**Matrix and command comparison.** We checked 25,039,883 output values per configuration separately from the timings. Rustata and Rustata/MP matched bit for bit at 1, 8 and 32 threads and in the separate MP `auto` run. Against each Stata/SE version, **15 of 16 workloads matched bit for bit and all 16 passed the tolerance below**. Both new sizes also matched an independent integer calculation in every cell. Only the three OLS coefficients differed. The maximum normalized error was 4.27 × 10⁻¹⁴.
 
 **Additional workloads.** In separate checks of the [15 additional workloads](#15-more-workloads), upstream and MP produced identical output bits at all three thread limits. We checked 23,991,307 values per configuration, including full result matrices, loop totals, sorted IDs and keys, and all three OLS coefficients. Against both Stata 14 and Stata 17, 14 of 15 workloads matched bit for bit. Only the OLS coefficients differed, with a maximum normalized error below 4.28 × 10⁻¹⁴.
 

@@ -1,0 +1,243 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="734" viewBox="0 0 390 734" role="img" aria-labelledby="title desc">
+<title id="title">Median of 3 runs · 1,000,000 observations · 100 regressors</title>
+<desc id="desc">Milliseconds per model, shorter bars are faster. Stata/SE 14.2 and 17.0 used one processor. Each row compares upstream Rustata and Rustata/MP at 1, 8 and 32 threads. The final MP auto run detected a 32-thread limit. All nine timings in each row share a linear scale.</desc>
+<style>
+    text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #1b1b19 }
+    .paper { fill: #fbfaf6 }
+    .group { fill: #eeece4 }
+    .track { fill: #e6e3da }
+    .shade { fill: #f4f2ec }
+    .tint { fill: #fbece4 }
+    .head { font-size: 15px; font-weight: 700 }
+    .name { font-size: 15px; font-weight: 600 }
+    .label { font-size: 13px; font-weight: 600 }
+    .note { font-size: 13px; fill: #575752 }
+    .ms { font-family: "JetBrains Mono", ui-monospace, Consolas, "Liberation Mono", monospace; font-size: 15px; font-weight: 600 }
+    .s14 { fill: #745487 }
+    .s17 { fill: #08705e }
+    .rust { fill: #1e4696 }
+    .mp, .auto { fill: #b43218 }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #f4f1eb }
+      .paper { fill: #191e25 }
+      .group { fill: #2d3540 }
+      .track { fill: #3a424d }
+      .shade { fill: #232933 }
+      .tint { fill: #392824 }
+      .note { fill: #c8cccf }
+      .s14 { fill: #d4a9eb }
+      .s17 { fill: #6ad5b6 }
+      .rust { fill: #96bcff }
+      .mp, .auto { fill: #ff967a }
+    }
+    .title { font-size: 18px; font-weight: 700 }
+    .minor { font-size: 12px }
+    .num { font-family: "JetBrains Mono", ui-monospace, Consolas, "Liberation Mono", monospace; font-size: 14px; font-weight: 600 }
+    .bold { font-weight: 700 }
+  </style>
+<rect class="paper" width="390" height="734" rx="9"/>
+<text x="12" y="25" class="head" text-anchor="start">1,000,000 observations · 100 regressors</text>
+<text x="12" y="47" class="note" text-anchor="start">Median of 3 runs  ·  ms per fit  ·  Stata/SE uses one core</text>
+<rect class="shade" x="0" y="60" width="390.000" height="36" rx="0"/>
+<text x="12" y="83" class="label" text-anchor="start">OLS</text>
+<text x="143" y="83" class="label s14" text-anchor="middle">SE 14.2</text>
+<text x="206" y="77" class="num s14" text-anchor="middle">3,822</text>
+<rect class="track" x="177" y="83" width="58.000" height="5" rx="0"/>
+<rect class="s14" x="177" y="83" width="58.000" height="5" rx="0"/>
+<text x="273" y="83" class="label s17" text-anchor="middle">SE 17.0</text>
+<text x="339" y="77" class="num s17" text-anchor="middle">3,274</text>
+<rect class="track" x="310" y="83" width="58.000" height="5" rx="0"/>
+<rect class="s17" x="310" y="83" width="49.684" height="5" rx="0"/>
+<rect class="tint" x="316" y="97" width="70.000" height="81" rx="4"/>
+<text x="12" y="114" class="note" text-anchor="start">Threads</text>
+<text x="129" y="114" class="label" text-anchor="middle">1</text>
+<text x="129" y="134" class="num rust" text-anchor="middle">913.7</text>
+<rect class="track" x="100" y="140" width="58.000" height="5" rx="0"/>
+<rect class="rust" x="100" y="140" width="13.866" height="5" rx="0"/>
+<text x="129" y="163" class="num mp" text-anchor="middle">912.2</text>
+<rect class="track" x="100" y="169" width="58.000" height="5" rx="0"/>
+<rect class="mp" x="100" y="169" width="13.843" height="5" rx="0"/>
+<text x="203" y="114" class="label" text-anchor="middle">8</text>
+<text x="203" y="134" class="num rust" text-anchor="middle">370.0</text>
+<rect class="track" x="174" y="140" width="58.000" height="5" rx="0"/>
+<rect class="rust" x="174" y="140" width="5.614" height="5" rx="0"/>
+<text x="203" y="163" class="num mp" text-anchor="middle">377.1</text>
+<rect class="track" x="174" y="169" width="58.000" height="5" rx="0"/>
+<rect class="mp" x="174" y="169" width="5.723" height="5" rx="0"/>
+<text x="277" y="114" class="label" text-anchor="middle">32</text>
+<text x="277" y="134" class="num rust" text-anchor="middle">344.1</text>
+<rect class="track" x="248" y="140" width="58.000" height="5" rx="0"/>
+<rect class="rust" x="248" y="140" width="5.221" height="5" rx="0"/>
+<text x="277" y="163" class="num mp" text-anchor="middle">338.8</text>
+<rect class="track" x="248" y="169" width="58.000" height="5" rx="0"/>
+<rect class="mp" x="248" y="169" width="5.141" height="5" rx="0"/>
+<text x="351" y="114" class="label auto" text-anchor="middle">auto</text>
+<text x="351" y="136" class="note" text-anchor="middle">—</text>
+<text x="351" y="163" class="num auto" text-anchor="middle">348.5</text>
+<rect class="track" x="322" y="169" width="58.000" height="5" rx="0"/>
+<rect class="auto" x="322" y="169" width="5.289" height="5" rx="0"/>
+<text x="12" y="138" class="label rust" text-anchor="start">Rustata</text>
+<text x="12" y="167" class="label mp" text-anchor="start">Rustata/MP</text>
+<rect class="shade" x="0" y="184" width="390.000" height="36" rx="0"/>
+<text x="12" y="207" class="label" text-anchor="start">Clustered OLS</text>
+<text x="143" y="207" class="label s14" text-anchor="middle">SE 14.2</text>
+<text x="206" y="201" class="num s14" text-anchor="middle">4,624</text>
+<rect class="track" x="177" y="207" width="58.000" height="5" rx="0"/>
+<rect class="s14" x="177" y="207" width="58.000" height="5" rx="0"/>
+<text x="273" y="207" class="label s17" text-anchor="middle">SE 17.0</text>
+<text x="339" y="201" class="num s17" text-anchor="middle">3,980</text>
+<rect class="track" x="310" y="207" width="58.000" height="5" rx="0"/>
+<rect class="s17" x="310" y="207" width="49.922" height="5" rx="0"/>
+<rect class="tint" x="316" y="221" width="70.000" height="81" rx="4"/>
+<text x="12" y="238" class="note" text-anchor="start">Threads</text>
+<text x="129" y="238" class="label" text-anchor="middle">1</text>
+<text x="129" y="258" class="num rust" text-anchor="middle">940.6</text>
+<rect class="track" x="100" y="264" width="58.000" height="5" rx="0"/>
+<rect class="rust" x="100" y="264" width="11.798" height="5" rx="0"/>
+<text x="129" y="287" class="num mp" text-anchor="middle">911.3</text>
+<rect class="track" x="100" y="293" width="58.000" height="5" rx="0"/>
+<rect class="mp" x="100" y="293" width="11.431" height="5" rx="0"/>
+<text x="203" y="238" class="label" text-anchor="middle">8</text>
+<text x="203" y="258" class="num rust" text-anchor="middle">424.4</text>
+<rect class="track" x="174" y="264" width="58.000" height="5" rx="0"/>
+<rect class="rust" x="174" y="264" width="5.323" height="5" rx="0"/>
+<text x="203" y="287" class="num mp" text-anchor="middle">425.4</text>
+<rect class="track" x="174" y="293" width="58.000" height="5" rx="0"/>
+<rect class="mp" x="174" y="293" width="5.335" height="5" rx="0"/>
+<text x="277" y="238" class="label" text-anchor="middle">32</text>
+<text x="277" y="258" class="num rust" text-anchor="middle">389.3</text>
+<rect class="track" x="248" y="264" width="58.000" height="5" rx="0"/>
+<rect class="rust" x="248" y="264" width="4.883" height="5" rx="0"/>
+<text x="277" y="287" class="num mp" text-anchor="middle">391.2</text>
+<rect class="track" x="248" y="293" width="58.000" height="5" rx="0"/>
+<rect class="mp" x="248" y="293" width="4.906" height="5" rx="0"/>
+<text x="351" y="238" class="label auto" text-anchor="middle">auto</text>
+<text x="351" y="260" class="note" text-anchor="middle">—</text>
+<text x="351" y="287" class="num auto" text-anchor="middle">382.2</text>
+<rect class="track" x="322" y="293" width="58.000" height="5" rx="0"/>
+<rect class="auto" x="322" y="293" width="4.794" height="5" rx="0"/>
+<text x="12" y="262" class="label rust" text-anchor="start">Rustata</text>
+<text x="12" y="291" class="label mp" text-anchor="start">Rustata/MP</text>
+<rect class="shade" x="0" y="308" width="390.000" height="36" rx="0"/>
+<text x="12" y="331" class="label" text-anchor="start">Fixed effects</text>
+<text x="143" y="331" class="label s14" text-anchor="middle">SE 14.2</text>
+<text x="206" y="325" class="num s14" text-anchor="middle">18,290</text>
+<rect class="track" x="177" y="331" width="58.000" height="5" rx="0"/>
+<rect class="s14" x="177" y="331" width="58.000" height="5" rx="0"/>
+<text x="273" y="331" class="label s17" text-anchor="middle">SE 17.0</text>
+<text x="339" y="325" class="num s17" text-anchor="middle">15,971</text>
+<rect class="track" x="310" y="331" width="58.000" height="5" rx="0"/>
+<rect class="s17" x="310" y="331" width="50.646" height="5" rx="0"/>
+<rect class="tint" x="316" y="345" width="70.000" height="81" rx="4"/>
+<text x="12" y="362" class="note" text-anchor="start">Threads</text>
+<text x="129" y="362" class="label" text-anchor="middle">1</text>
+<text x="129" y="382" class="num rust" text-anchor="middle">2,125</text>
+<rect class="track" x="100" y="388" width="58.000" height="5" rx="0"/>
+<rect class="rust" x="100" y="388" width="6.739" height="5" rx="0"/>
+<text x="129" y="411" class="num mp" text-anchor="middle">2,120</text>
+<rect class="track" x="100" y="417" width="58.000" height="5" rx="0"/>
+<rect class="mp" x="100" y="417" width="6.721" height="5" rx="0"/>
+<text x="203" y="362" class="label" text-anchor="middle">8</text>
+<text x="203" y="382" class="num rust" text-anchor="middle">719.2</text>
+<rect class="track" x="174" y="388" width="58.000" height="5" rx="0"/>
+<rect class="rust" x="174" y="388" width="2.281" height="5" rx="0"/>
+<text x="203" y="411" class="num mp" text-anchor="middle">623.8</text>
+<rect class="track" x="174" y="417" width="58.000" height="5" rx="0"/>
+<rect class="mp" x="174" y="417" width="1.978" height="5" rx="0"/>
+<text x="277" y="362" class="label" text-anchor="middle">32</text>
+<text x="277" y="382" class="num rust" text-anchor="middle">674.9</text>
+<rect class="track" x="248" y="388" width="58.000" height="5" rx="0"/>
+<rect class="rust" x="248" y="388" width="2.140" height="5" rx="0"/>
+<text x="277" y="411" class="num mp" text-anchor="middle">577.1</text>
+<rect class="track" x="248" y="417" width="58.000" height="5" rx="0"/>
+<rect class="mp" x="248" y="417" width="1.830" height="5" rx="0"/>
+<text x="351" y="362" class="label auto" text-anchor="middle">auto</text>
+<text x="351" y="384" class="note" text-anchor="middle">—</text>
+<text x="351" y="411" class="num auto" text-anchor="middle">579.7</text>
+<rect class="track" x="322" y="417" width="58.000" height="5" rx="0"/>
+<rect class="auto" x="322" y="417" width="1.838" height="5" rx="0"/>
+<text x="12" y="386" class="label rust" text-anchor="start">Rustata</text>
+<text x="12" y="415" class="label mp" text-anchor="start">Rustata/MP</text>
+<rect class="shade" x="0" y="432" width="390.000" height="36" rx="0"/>
+<text x="12" y="455" class="label" text-anchor="start">IV / 2SLS</text>
+<text x="143" y="455" class="label s14" text-anchor="middle">SE 14.2</text>
+<text x="206" y="449" class="num s14" text-anchor="middle">28,951</text>
+<rect class="track" x="177" y="455" width="58.000" height="5" rx="0"/>
+<rect class="s14" x="177" y="455" width="58.000" height="5" rx="0"/>
+<text x="273" y="455" class="label s17" text-anchor="middle">SE 17.0</text>
+<text x="339" y="449" class="num s17" text-anchor="middle">24,695</text>
+<rect class="track" x="310" y="455" width="58.000" height="5" rx="0"/>
+<rect class="s17" x="310" y="455" width="49.474" height="5" rx="0"/>
+<rect class="tint" x="316" y="469" width="70.000" height="81" rx="4"/>
+<text x="12" y="486" class="note" text-anchor="start">Threads</text>
+<text x="129" y="486" class="label" text-anchor="middle">1</text>
+<text x="129" y="506" class="num rust" text-anchor="middle">1,707</text>
+<rect class="track" x="100" y="512" width="58.000" height="5" rx="0"/>
+<rect class="rust" x="100" y="512" width="3.419" height="5" rx="0"/>
+<text x="129" y="535" class="num mp" text-anchor="middle">1,697</text>
+<rect class="track" x="100" y="541" width="58.000" height="5" rx="0"/>
+<rect class="mp" x="100" y="541" width="3.400" height="5" rx="0"/>
+<text x="203" y="486" class="label" text-anchor="middle">8</text>
+<text x="203" y="506" class="num rust" text-anchor="middle">1,613</text>
+<rect class="track" x="174" y="512" width="58.000" height="5" rx="0"/>
+<rect class="rust" x="174" y="512" width="3.231" height="5" rx="0"/>
+<text x="203" y="535" class="num mp" text-anchor="middle">751.5</text>
+<rect class="track" x="174" y="541" width="58.000" height="5" rx="0"/>
+<rect class="mp" x="174" y="541" width="1.506" height="5" rx="0"/>
+<text x="277" y="486" class="label" text-anchor="middle">32</text>
+<text x="277" y="506" class="num rust" text-anchor="middle">1,604</text>
+<rect class="track" x="248" y="512" width="58.000" height="5" rx="0"/>
+<rect class="rust" x="248" y="512" width="3.212" height="5" rx="0"/>
+<text x="277" y="535" class="num mp" text-anchor="middle">719.7</text>
+<rect class="track" x="248" y="541" width="58.000" height="5" rx="0"/>
+<rect class="mp" x="248" y="541" width="1.442" height="5" rx="0"/>
+<text x="351" y="486" class="label auto" text-anchor="middle">auto</text>
+<text x="351" y="508" class="note" text-anchor="middle">—</text>
+<text x="351" y="535" class="num auto" text-anchor="middle">722.0</text>
+<rect class="track" x="322" y="541" width="58.000" height="5" rx="0"/>
+<rect class="auto" x="322" y="541" width="1.446" height="5" rx="0"/>
+<text x="12" y="510" class="label rust" text-anchor="start">Rustata</text>
+<text x="12" y="539" class="label mp" text-anchor="start">Rustata/MP</text>
+<rect class="shade" x="0" y="556" width="390.000" height="36" rx="0"/>
+<text x="12" y="579" class="label" text-anchor="start">Logit</text>
+<text x="143" y="579" class="label s14" text-anchor="middle">SE 14.2</text>
+<text x="206" y="573" class="num s14" text-anchor="middle">15,649</text>
+<rect class="track" x="177" y="579" width="58.000" height="5" rx="0"/>
+<rect class="s14" x="177" y="579" width="58.000" height="5" rx="0"/>
+<text x="273" y="579" class="label s17" text-anchor="middle">SE 17.0</text>
+<text x="339" y="573" class="num s17" text-anchor="middle">14,599</text>
+<rect class="track" x="310" y="579" width="58.000" height="5" rx="0"/>
+<rect class="s17" x="310" y="579" width="54.108" height="5" rx="0"/>
+<rect class="tint" x="316" y="593" width="70.000" height="81" rx="4"/>
+<text x="12" y="610" class="note" text-anchor="start">Threads</text>
+<text x="129" y="610" class="label" text-anchor="middle">1</text>
+<text x="129" y="630" class="num rust" text-anchor="middle">5,421</text>
+<rect class="track" x="100" y="636" width="58.000" height="5" rx="0"/>
+<rect class="rust" x="100" y="636" width="20.092" height="5" rx="0"/>
+<text x="129" y="659" class="num mp" text-anchor="middle">5,375</text>
+<rect class="track" x="100" y="665" width="58.000" height="5" rx="0"/>
+<rect class="mp" x="100" y="665" width="19.920" height="5" rx="0"/>
+<text x="203" y="610" class="label" text-anchor="middle">8</text>
+<text x="203" y="630" class="num rust" text-anchor="middle">1,328</text>
+<rect class="track" x="174" y="636" width="58.000" height="5" rx="0"/>
+<rect class="rust" x="174" y="636" width="4.921" height="5" rx="0"/>
+<text x="203" y="659" class="num mp" text-anchor="middle">1,358</text>
+<rect class="track" x="174" y="665" width="58.000" height="5" rx="0"/>
+<rect class="mp" x="174" y="665" width="5.035" height="5" rx="0"/>
+<text x="277" y="610" class="label" text-anchor="middle">32</text>
+<text x="277" y="630" class="num rust" text-anchor="middle">1,439</text>
+<rect class="track" x="248" y="636" width="58.000" height="5" rx="0"/>
+<rect class="rust" x="248" y="636" width="5.335" height="5" rx="0"/>
+<text x="277" y="659" class="num mp" text-anchor="middle">1,459</text>
+<rect class="track" x="248" y="665" width="58.000" height="5" rx="0"/>
+<rect class="mp" x="248" y="665" width="5.406" height="5" rx="0"/>
+<text x="351" y="610" class="label auto" text-anchor="middle">auto</text>
+<text x="351" y="632" class="note" text-anchor="middle">—</text>
+<text x="351" y="659" class="num auto" text-anchor="middle">1,531</text>
+<rect class="track" x="322" y="665" width="58.000" height="5" rx="0"/>
+<rect class="auto" x="322" y="665" width="5.676" height="5" rx="0"/>
+<text x="12" y="634" class="label rust" text-anchor="start">Rustata</text>
+<text x="12" y="663" class="label mp" text-anchor="start">Rustata/MP</text>
+<text x="12" y="701" class="note" text-anchor="start">MP = Rustata/MP  ·  auto detected 32 threads</text>
+<text x="12" y="720" class="note" text-anchor="start">Shorter is faster. Each model has its own scale.</text>
+</svg>
