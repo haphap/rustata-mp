@@ -224,6 +224,7 @@ pub(crate) fn exec_set_option(
             session.set_community_dispatch_policy(policy);
             return Ok(true);
         }
+        // Deprecated compatibility command. New do-files use set processors.
         "mpthreads" => {
             if let Some(opt) = parsed_opts.first() {
                 return Err(SessionError::option_not_allowed(&opt.name));

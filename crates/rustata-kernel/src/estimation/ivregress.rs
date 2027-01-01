@@ -26,7 +26,7 @@ use crate::estimation::factor::{
 use crate::estimation::hac::LagPairs;
 pub(crate) use crate::estimation::hac::hac_meat;
 use crate::estimation::ml_common::{
-    ModelDataSpec, VceSpec, abbrev, build_model_data, cluster_groups, cross, cross_vec,
+    ModelDataSpec, VceSpec, abbrev, build_model_data_with_work, cluster_groups, cross, cross_vec,
     cross_with_threads, embed, invert_sym, matmul, put, put_macros, put_weight_macros,
     screen_class, screen_collinear_with_threads, sym_eigen, sym_ginv, transpose, wald, wald_invsym,
 };
@@ -531,7 +531,7 @@ pub(crate) fn moment_sum(
 
 /// Parse `estimator depvar [exog] (endog = excluded) ...` and build the IV design.
 pub(crate) fn prepare_iv(session: &mut StataSession, rest: &str) -> Result<IvSetup, SessionError> {
-    prepare_iv_as(session, rest, false)
+    prepare_iv_as(session, rest, false, None)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -539,6 +539,7 @@ fn prepare_iv_as(
     session: &mut StataSession,
     rest: &str,
     legacy_ivreg: bool,
+    work: Option<&mut super::design_scratch::Work>,
 ) -> Result<IvSetup, SessionError> {
     let rest = rest.trim();
     let (est_tok, body) = match rest.split_once(char::is_whitespace) {
@@ -581,7 +582,7 @@ fn prepare_iv_as(
             extra_any.push(cv.clone());
         }
     }
-    let mut md = build_model_data(
+    let mut md = build_model_data_with_work(
         session,
         &rebuilt,
         &ModelDataSpec {
@@ -598,6 +599,7 @@ fn prepare_iv_as(
             deferred_weights: &[],
             has_depvar: true,
         },
+        work,
     )?;
     let weight_kind = md.sample.weight_kind();
     let n = md.sample.n_kept();
@@ -934,7 +936,10 @@ fn exec_ivregress_with_mode(
     } else {
         rest.to_string()
     };
-    let setup = prepare_iv_as(session, &effective_rest, legacy_ivreg)?;
+    // The actual kept sample is checked again during expansion. The packed
+    // regressor design lives through the fit, separate from row-major X and Z.
+    let mut work = super::design_scratch::Work::take(session, session.dataset().n_obs());
+    let mut setup = prepare_iv_as(session, &effective_rest, legacy_ivreg, work.as_mut())?;
     let cmd_name = if legacy_ivreg { "ivreg" } else { "ivregress" };
     let rest = rest.trim();
     // The tests after the fit (`estat`) don't center.
@@ -1464,7 +1469,11 @@ fn exec_ivregress_with_mode(
         ml_model: None,
         anova_state: None,
     };
-    result.publish_to_session_at_level(session, opts.level)
+    let level = opts.level;
+    if let Some(work) = work {
+        session.design_scratch = work.recycle_owned(&mut setup.md.expanded.full_columns);
+    }
+    result.publish_to_session_at_level(session, level)
 }
 
 fn kernel_title(kernel: &str) -> &'static str {

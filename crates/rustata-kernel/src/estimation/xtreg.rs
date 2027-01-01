@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use rustata_mata::linalg::{QrMatrix, QrMatrixRef, QrPinInput, QuadSum, hqrdp};
-use rustata_mata::within::{Distances, Groups, LANES};
+use rustata_mata::within::{Distances, Groups, LANES, Within};
 use rustata_mata::{MataReal, Matrix};
 use statrs::distribution::{ChiSquared, ContinuousCDF, FisherSnedecor};
 
@@ -18,10 +18,11 @@ use crate::commands::{extract_if_in, split_options};
 use crate::dataset::ts_ops::{materialize_ts_columns, with_ts_columns};
 use crate::dataset::{ColumnData, StataDataset, StataNum, StataValue};
 use crate::estimation::design_column::{ColumnRef, DesignColumn, for_each_listed};
+use crate::estimation::design_scratch::Packed;
 use crate::estimation::factor::{
-    DesignColumnView, FactorAtom, FittedDesignSpec, InteractionTerm, ParsedTermList,
-    expand_design_matrix_borrowed, expand_plain_wildcards, parse_factor_varlist,
-    strip_depvar_continuous_ops,
+    BorrowedDesignMatrix, DesignColumnView, FactorAtom, FittedComponent, FittedDesignSpec,
+    InteractionTerm, ParsedTermList, expand_design_matrix_borrowed, expand_plain_wildcards,
+    parse_factor_varlist, strip_depvar_continuous_ops,
 };
 use crate::estimation::fixreg_bridge::extract_numeric_cow;
 use crate::estimation::gram::{
@@ -753,6 +754,68 @@ pub(crate) fn number_clusters(col: &ColumnData, rows: &[usize]) -> (Vec<Option<u
     (of_row.collect(), n_cl)
 }
 
+/// Full-sample packed slopes can be read a second time without undoing
+/// demeaning (which would round). Other designs keep their original columns.
+fn packed_slopes<'a>(
+    ds: &'a StataDataset,
+    design: &BorrowedDesignMatrix<'_>,
+    slots: &[usize],
+) -> Option<Vec<Packed<'a>>> {
+    slots
+        .iter()
+        .map(|&i| {
+            let [
+                FittedComponent::Continuous {
+                    var,
+                    omitted_tag: false,
+                },
+            ] = design.spec.columns[i].components.as_slice()
+            else {
+                return None;
+            };
+            if !matches!(design.full_columns[i], DesignColumnView::Owned(_)) {
+                return None;
+            }
+            Packed::finite(ds.variable(var)?.data())
+        })
+        .collect()
+}
+
+fn raw_slopes<'a>(columns: &'a [DesignColumnView<'_>], slots: &[usize]) -> Vec<&'a [f64]> {
+    slots
+        .iter()
+        .map(|&i| columns[i].as_slice().expect("active regressor slice"))
+        .collect()
+}
+
+/// One batch at a time in the same lane order as side_by_side. Release each
+/// batch of widened inputs for the next batch's output instead of keeping a
+/// second n-by-p matrix until xtreg returns.
+fn serial_within(
+    groups: &Groups<'_>,
+    y: &[f64],
+    columns: &mut [DesignColumnView<'_>],
+    slots: &[usize],
+) -> Vec<Within> {
+    let mut out = Vec::with_capacity(slots.len() + 1);
+    let mut offset = 0;
+    while offset < slots.len() {
+        let first = offset == 0;
+        let end = (offset + LANES - usize::from(first)).min(slots.len());
+        let batch = &slots[offset..end];
+        let mut input = raw_slopes(columns, batch);
+        if first {
+            input.insert(0, y);
+        }
+        out.extend(groups.within(&input));
+        for &slot in batch {
+            columns[slot] = DesignColumnView::Zero;
+        }
+        offset = end;
+    }
+    out
+}
+
 /// What `transform` makes of up to [`LANES`] of the `columns` of `n` rows, one after the other. There
 /// has to be a column.
 fn side_by_side<T: Send>(
@@ -1133,6 +1196,9 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     if varlist.is_empty() {
         return Err(SessionError::runtime(100, "varlist required"));
     }
+    if model != XtModel::Fe {
+        session.design_scratch = Default::default();
+    }
     if model == XtModel::Mle {
         return crate::estimation::xtreg_mle::exec_xtreg_mle(
             session, rest, varlist, if_expr, in_range, weight, &panel, &vce, noconstant, iterate,
@@ -1192,6 +1258,8 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     let threads = session.processors();
     let mp_threads = session.mp_threads();
     let cancel = session.cancel_token().clone();
+    let mut work = super::design_scratch::Work::take(session, n);
+    let spare;
 
     let result = {
         let ds = session.dataset();
@@ -1239,7 +1307,14 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         };
         let w_opt: Option<&[f64]> = w_owned.as_deref();
 
-        let mut expanded = expand_design_matrix_borrowed(ds, &sample, &parsed_rhs, "", true)?;
+        let mut expanded = super::factor::expand_design_with_work(
+            ds,
+            &sample,
+            &parsed_rhs,
+            "",
+            true,
+            work.as_mut(),
+        )?;
         let cons_idx = expanded.spec.n_cols() - 1;
         let mut candidate_cols: Vec<usize> = expanded
             .spec
@@ -1267,14 +1342,26 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             weight: sw,
         };
 
-        let raw_cols: Vec<&[f64]> = std::iter::once(y.as_ref())
-            .chain(candidate_cols.iter().map(|&c| {
-                expanded.full_columns[c]
-                    .as_slice()
-                    .expect("active regressor slice")
-            }))
-            .collect();
-        let mut transformed = side_by_side(n, &raw_cols, threads, |columns| groups.within(columns));
+        // Only this path finishes using the within slopes before it needs
+        // raw values again. Cluster scores and legacy screening need both.
+        let reload = if threads == 1
+            && own_panels
+            && matches!(vce, XtVce::Conventional)
+            && n == ds.n_obs()
+            && n >= crate::parallel::PARALLEL_OLS_ROW_THRESHOLD
+            && candidate_cols.len() > LANES
+        {
+            packed_slopes(ds, &expanded, &candidate_cols)
+        } else {
+            None
+        };
+        let mut transformed = if reload.is_some() {
+            serial_within(&groups, &y, &mut expanded.full_columns, &candidate_cols)
+        } else {
+            let mut raw = raw_slopes(&expanded.full_columns, &candidate_cols);
+            raw.insert(0, y.as_ref());
+            side_by_side(n, &raw, threads, |columns| groups.within(columns))
+        };
         let y_within = transformed.remove(0);
         let (y_gmean, y_c) = (y_within.group_means, y_within.values);
         let (y_grand, y_tmean) = (y_within.mean, y_within.centre);
@@ -1312,14 +1399,15 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             let kept = screen(&within, false, FE_COLLINEAR_TOL)?.kept_slots;
             kept.into_iter().map(|at| slots[at]).collect()
         } else {
+            let raw_cols = raw_slopes(&expanded.full_columns, &candidate_cols);
             // The other routines pick the within columns by largest norm. Clustering first drops, in
             // varlist order, the terms that are collinear before the within transformation. Then it
             // sweeps like `areg`, so regressors stay that hardly differ within the panels.
             let mut slots: Vec<usize> = if legacy {
                 (0..candidate_cols.len()).collect()
             } else {
-                let slots = sweep_slots(&raw_cols[1..], w_opt, mp_threads);
-                let raw: Vec<&[f64]> = slots.iter().map(|&slot| raw_cols[slot + 1]).collect();
+                let slots = sweep_slots(&raw_cols, w_opt, mp_threads);
+                let raw: Vec<&[f64]> = slots.iter().map(|&slot| raw_cols[slot]).collect();
                 let kept = screen(&raw, true, COLLINEAR_TOL)?.kept_slots;
                 kept.into_iter().map(|at| slots[at]).collect()
             };
@@ -1339,7 +1427,7 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                 let mut swept =
                     sweep_largest_first(&within, w_opt, sw, SWEEP_SHARE, threads, &cancel)?;
                 if swept.tied && swept.order.len() < slots.len() {
-                    let raw: Vec<&[f64]> = slots.iter().map(|&slot| raw_cols[slot + 1]).collect();
+                    let raw: Vec<&[f64]> = slots.iter().map(|&slot| raw_cols[slot]).collect();
                     let to_n = wkind != Some(WeightKind::Frequency);
                     let rows = by_panel_and_time();
                     let rows = rows.iter().copied();
@@ -1428,6 +1516,14 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         let mut beta = beta_slopes.clone();
         beta.push(cons);
 
+        if let Some(inputs) = reload {
+            for ((&slot, input), t) in candidate_cols.iter().zip(inputs).zip(&mut transformed) {
+                let mut values = std::mem::take(&mut t.values);
+                input.write(&mut values);
+                expanded.full_columns[slot] = DesignColumnView::Owned(values);
+            }
+        }
+
         // Residuals, fixed effects and RSS follow Stata's evaluation on the *original* data
         // (black-box derived; bit-identical to Stata 19.5 on exact fixtures): the fit is
         // `r_it = y_it - (x_it'b + _cons)` in double (slopes summed in coefficient order, then
@@ -1451,8 +1547,13 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             .zip(&panel_n)
             .map(|(s, &m)| s / m as f64)
             .collect();
-        let resid: Vec<f64> =
-            basis_resid.unwrap_or_else(|| (0..n).map(|i| fit_r[i] - u_g[group_of[i]]).collect());
+        let resid = basis_resid.unwrap_or_else(|| {
+            let mut values = fit_r;
+            for (r, &g) in values.iter_mut().zip(&group_of) {
+                *r -= u_g[g];
+            }
+            values
+        });
         let (rss, within_tss, tss): (f64, f64, f64) = match w_opt {
             Some(ws) => {
                 let mut rss_acc = 0.0;
@@ -1496,7 +1597,11 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                     .sum()
             })
             .collect();
-        let u_obs: Vec<f64> = (0..n).map(|i| u_g[group_of[i]]).collect();
+        // The within outcome has had its last reader (exact_rss).
+        let mut u_obs = y_c;
+        for (value, &g) in u_obs.iter_mut().zip(&group_of) {
+            *value = u_g[g];
+        }
         let sigma_u = {
             let mean = u_g.iter().sum::<f64>() / n_g as f64;
             let ss: f64 = u_g.iter().map(|u| (u - mean).powi(2)).sum();
@@ -1597,7 +1702,14 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                     let dof_denom = if dfadj { df_r_conv } else { big_n - p as f64 };
                     let factor = (g / (g - 1.0)) * ((big_n - 1.0) / dof_denom);
                     let ones = vec![1.0; n];
-                    let mut cols = fit_cols.clone();
+                    let mut cols: Vec<&[f64]> = if basis.is_some() {
+                        on_basis.iter().map(Vec::as_slice).collect()
+                    } else {
+                        kept_slots
+                            .iter()
+                            .map(|&slot| transformed[slot].values.as_slice())
+                            .collect()
+                    };
                     cols.push(&ones);
                     cluster_sandwich(&bread, &cols, w_opt, &resid, (&cl_of, n_cl), factor)
                 };
@@ -1784,10 +1896,18 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                 // `nonest` and `dfadj` it takes back every regressor that varies within panels, even
                 // one that is collinear there.
                 let raw = |slots: &[usize]| -> Vec<&[f64]> {
-                    slots.iter().map(|&slot| raw_cols[slot + 1]).collect()
+                    slots
+                        .iter()
+                        .map(|&slot| {
+                            expanded.full_columns[candidate_cols[slot]]
+                                .as_slice()
+                                .expect("active regressor slice")
+                        })
+                        .collect()
                 };
                 let pooled_slots: Vec<usize> = if legacy {
-                    let varying = sweep_slots(&cand_xc_slices, w_opt, mp_threads);
+                    let within: Vec<_> = transformed.iter().map(|t| t.values.as_slice()).collect();
+                    let varying = sweep_slots(&within, w_opt, mp_threads);
                     let kept = screen(&raw(&varying), true, COLLINEAR_TOL)?.kept_slots;
                     kept.into_iter().map(|at| varying[at]).collect()
                 } else {
@@ -1897,6 +2017,7 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         if legacy {
             mark_zero_terms(&mut expanded.spec, &b_full, &v_full);
         }
+        spare = work.map(|w| w.recycle(&mut expanded.full_columns));
         EstimationResult {
             cmd: "xtreg".to_string(),
             depvar,
@@ -1918,6 +2039,9 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             anova_state: None,
         }
     };
+    if let Some(spare) = spare {
+        session.design_scratch = spare;
+    }
     publish(result, &sample, session, level, display)
 }
 

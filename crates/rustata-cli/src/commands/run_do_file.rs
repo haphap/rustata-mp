@@ -47,13 +47,8 @@ pub struct RunDoFileArgs {
     #[arg(long, conflicts_with = "prefer_ado")]
     pub prefer_native: bool,
 
-    /// Number of CPU worker threads (`c(processors)`, clamped to host CPU count; overrides
-    /// `RUSTATA_THREADS` and `RAYON_NUM_THREADS`). Pass `--threads 1` for deterministic serial parity.
-    #[arg(long, value_name = "N")]
-    pub threads: Option<usize>,
-
     #[command(flatten)]
-    pub mp: super::MpOptions,
+    pub cpu: super::ThreadOptions,
 
     /// Disable live network package fetches (`ssc` / `net` over HTTPS); only local mirrors and
     /// built-in native companions are permitted.
@@ -154,12 +149,12 @@ pub fn run(args: RunDoFileArgs, mode: OutputMode) -> CliResult {
     }
 
     let mut session = StataSession::with_id(&session_id, &args.working_directory);
-    if let Some(n) = args.threads
+    if let Some(n) = args.cpu.threads
         && let Err(err) = session.set_processors(n)
     {
         return emit_error("run", err.rc(), err.to_string(), mode);
     }
-    session.set_mp_threads(args.mp.mp_threads);
+    session.set_mp_threads(args.cpu.mp_threads);
     let policy = if args.prefer_ado {
         CommunityDispatchPolicy::PreferAdo
     } else if args.prefer_native {

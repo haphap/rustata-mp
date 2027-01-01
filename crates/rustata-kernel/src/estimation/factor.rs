@@ -3799,15 +3799,27 @@ pub fn expand_design_matrix_borrowed<'a>(
     equation: &str,
     include_constant: bool,
 ) -> Result<BorrowedDesignMatrix<'a>, SessionError> {
-    let caller = Caller::Other;
+    expand_design_with_work(dataset, sample, parsed, equation, include_constant, None)
+}
+
+/// Use the ordinary factor rules even when reusing storage from a prior
+/// regress command. Only the continuous-column fast path can use the pool.
+pub(super) fn expand_design_with_work<'a>(
+    dataset: &'a StataDataset,
+    sample: &SampleIndexMap,
+    parsed: &ParsedTermList,
+    equation: &str,
+    include_constant: bool,
+    work: Option<&mut super::design_scratch::Work>,
+) -> Result<BorrowedDesignMatrix<'a>, SessionError> {
     expand_terms(
         dataset,
         sample,
         parsed,
         equation,
         include_constant,
-        caller,
-        None,
+        Caller::Other,
+        work,
     )
 }
 
@@ -3858,7 +3870,7 @@ pub(super) fn expand_ols_design<'a>(
     sample: &SampleIndexMap,
     parsed: &ParsedTermList,
     include_constant: bool,
-    work: Option<&mut super::ols_design::Work>,
+    work: Option<&mut super::design_scratch::Work>,
 ) -> Result<BorrowedDesignMatrix<'a>, SessionError> {
     expand_terms(
         dataset,
@@ -3878,7 +3890,7 @@ fn expand_terms<'a>(
     equation: &str,
     include_constant: bool,
     caller: Caller,
-    work: Option<&mut super::ols_design::Work>,
+    work: Option<&mut super::design_scratch::Work>,
 ) -> Result<BorrowedDesignMatrix<'a>, SessionError> {
     let n_rows = sample.n_kept();
     let kept_rows = sample.kept_rows();
@@ -3893,6 +3905,15 @@ fn expand_terms<'a>(
                 FactorAtom::Continuous { omitted: false, .. }
             )
     });
+    // IV learns the kept sample only after parsing and listwise deletion.
+    // Free incompatible buffers before the scalar/factor path allocates.
+    let work = match work {
+        Some(w) if !all_plain_cont || !all_rows => {
+            w.discard();
+            None
+        }
+        other => other,
+    };
     if all_plain_cont {
         let cap = parsed.terms.len() + usize::from(include_constant);
         let mut columns = Vec::with_capacity(cap);
@@ -3935,7 +3956,7 @@ fn expand_terms<'a>(
             } else if work.is_some()
                 && all_rows
                 && let Some(var) = dataset.variable(var_name)
-                && let Some(input) = super::ols_design::Packed::finite(var.data())
+                && let Some(input) = super::design_scratch::Packed::finite(var.data())
             {
                 // Reserve the original stripe position until all workers finish.
                 pending.push((full_columns.len(), input));

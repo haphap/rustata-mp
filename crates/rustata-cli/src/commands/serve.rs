@@ -164,13 +164,8 @@ pub struct ServeArgs {
     #[arg(long)]
     pub allow_network: bool,
 
-    /// Number of CPU worker threads (`c(processors)`, clamped to host CPU count; overrides
-    /// `RUSTATA_THREADS` and `RAYON_NUM_THREADS`).
-    #[arg(long, value_name = "N")]
-    pub threads: Option<usize>,
-
     #[command(flatten)]
-    pub mp: super::MpOptions,
+    pub cpu: super::ThreadOptions,
 }
 
 /// Run `rustata-cli serve` until the process is terminated.
@@ -270,7 +265,7 @@ impl ServeConfig {
         } else {
             CommunityDispatchPolicy::Auto
         };
-        if args.threads == Some(0) {
+        if args.cpu.threads == Some(0) {
             return Err(StartupError::new(
                 RC_INVALID,
                 "--threads must be a positive integer",
@@ -296,8 +291,8 @@ impl ServeConfig {
             community_dispatch_policy,
             shell_policy,
             network_policy,
-            threads: args.threads,
-            mp_threads: args.mp.mp_threads,
+            threads: args.cpu.threads,
+            mp_threads: args.cpu.mp_threads,
         })
     }
 }

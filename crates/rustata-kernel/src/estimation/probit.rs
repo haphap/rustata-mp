@@ -27,7 +27,7 @@ use crate::estimation::design_rows::{
     DesignRows, NonzeroRows, TASK_ROWS, balanced_ranges, likelihood_threads,
 };
 use crate::estimation::factor::{
-    ExpandedDesignMatrix, FittedColumnSpec, FittedComponent, LevelTag, expand_design_matrix,
+    ExpandedDesignMatrix, FittedColumnSpec, FittedComponent, LevelTag, expand_design_with_work,
 };
 use crate::estimation::fixreg_bridge::{extract_numeric_vec, scale_invariant_rank_row_major};
 use crate::estimation::ml_common::{
@@ -2887,13 +2887,18 @@ fn exec_binary_mle(
         Some(ov) => extract_numeric_vec(session.dataset(), ov, sample.kept_rows())?,
         None => vec![0.0; n_kept],
     };
-    let mut expanded = expand_design_matrix(
+    // A binary model following a linear fit can consume its empty buffers.
+    // Standalone fits keep their original allocation and execution path.
+    let mut work = super::design_scratch::Work::take_existing(session, n_kept);
+    let mut expanded = expand_design_with_work(
         session.dataset(),
         &sample,
         &parsed_rhs,
         &depvar,
         !noconstant,
-    )?;
+        work.as_mut(),
+    )?
+    .into_owned();
     let cons_idx = (!noconstant).then(|| expanded.spec.n_cols() - 1);
     let mut weights_kept: Vec<f64> = sample
         .weights()

@@ -1,10 +1,14 @@
 # Rustata/MP
 
-Rustata/MP runs Stata do-files and uses multiple CPU cores for design matrix preparation in OLS, selected steps in fixed-effects and instrumental-variable regressions, dense Mata matrix products, and selected loops. It tracks the `master` branch of [Rustata](https://github.com/AIEconomist/rustata).
+Rustata/MP runs Stata do-files and uses multiple CPU cores for design matrix preparation in OLS, fixed-effects and instrumental-variable regressions, dense Mata matrix products, and selected loops. It tracks the `master` branch of [Rustata](https://github.com/AIEconomist/rustata).
 
 [Regression benchmarks](#regression-benchmarks) · [Matrix and command comparison](#stata-14-and-17-vs-rustata-and-rustatamp) · [15 more workloads](#15-more-workloads) · [Build and run](#run-rustatamp) · [Thread controls](#thread-controls) · [Numerical checks](#numerical-checks) · [Track upstream](#track-upstream)
 
 ## Regression benchmarks
+
+**Current workflow test.** With `--threads auto`, the five-model session ran at 1.61× upstream speed. Peak resident memory changed by -0.3%. The [workflow tables](docs/mp-workflows.md) compare release builds at 1, 8, 16 and 32 threads and on auto, including independent fits and the Stata/SE 14.2 and 17.0 numerical checks.
+
+### Earlier four-way measurements
 
 **OLS ran 2.84× as fast on auto** with one million observations and 100 regressors. Median time fell from **344.31 ms in Rustata to 121.32 ms in Rustata/MP**. At 16 threads the same fit took 341.48 ms and 128.87 ms respectively.
 
@@ -20,7 +24,7 @@ On `auto`, MP was **2.37× as fast for clustered OLS** and **2.07× as fast for 
 <details>
 <summary><strong>All 12 timings per model, including 16 threads and auto</strong></summary>
 
-Each thread column gives **Rustata → Rustata/MP** in milliseconds. For `auto`, both programs ran without `--threads`. Only MP accepts `--mp-threads auto`.
+Each thread column gives **Rustata → Rustata/MP** in milliseconds. In this earlier comparison both programs used automatic detection without a fixed thread count.
 
 | Model | SE 14.2 | SE 17.0 | 1 thread | 8 threads | 16 threads | 32 threads | Auto |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -60,6 +64,8 @@ MP prepares independent columns in parallel, converts packed numeric values to d
 
 In a separate comparison with the **previous MP build**, ordinary OLS on ten million observations and 100 regressors took **3.48 s → 1.41 s at 16 threads** and **3.50 s → 1.43 s on auto**. These are medians of four paired runs. [Before and after at all five settings](docs/mp-estimation.md#ols-version-comparison)
 
+These charts predate the shared buffers and single-thread memory changes. See [workflow benchmarks](docs/mp-workflows.md) for timings and peak memory against upstream with the current thread controls.
+
 The two Rust builds returned identical coefficient and covariance bits across the 45 cases. [Stata comparisons](docs/mp-estimation.md#numerical-checks) · [Reproduce the charts](docs/mp-estimation.md#reproduction) · [Benchmark script](scripts/bench-mp-estimation.py)
 
 ## Mata matrix multiplication benchmarks
@@ -80,7 +86,7 @@ Each pair uses the same thread limit. All bars share one scale. We timed `C = A 
 <details>
 <summary><strong>Compare all four builds and reproduce the chart</strong></summary>
 
-Times are milliseconds per product with `--mp-threads` omitted. The paired bars follow the [Rustata homepage](https://rustata.org/) layout and compare the first and last rows below. Speedup uses the unrounded medians.
+Times are milliseconds per product with default MP scheduling. The paired bars follow the [Rustata homepage](https://rustata.org/) layout and compare the first and last rows below. Speedup uses the unrounded medians.
 
 | Release build | 1 thread | 8 threads | 32 threads |
 | --- | ---: | ---: | ---: |
@@ -144,7 +150,7 @@ The [other products](#matrix-shapes) use 128, 128 and 8192 terms per output cell
 <details>
 <summary><strong>All nine timings and repeat counts for each workload</strong></summary>
 
-The 1-, 8- and 32-thread columns show **Rustata → Rustata/MP** in milliseconds. The last timing column shows MP with `--mp-threads auto` and no explicit session limit. Every configuration used the same repeat count within a row. Sorting includes both the sort by key and the return to the original order.
+The 1-, 8- and 32-thread columns show **Rustata → Rustata/MP** in milliseconds. The last timing column shows automatic detection in MP. Every configuration used the same repeat count within a row. Sorting includes both the sort by key and the return to the original order.
 
 | Workload | SE 14.2 | SE 17.0 | 1 thread | 8 threads | 32 threads | MP auto | Repeats |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -186,7 +192,7 @@ python3 scripts/bench-mp-workloads.py ./upstream/rustata-cli ./target/release/ru
   --stata-workloads --threads 8 32 --pin > multi-core.csv
 ```
 
-For **MP auto**, the script passes `--mp-threads auto`, leaves `--threads` unset and clears thread overrides from the environment. It verifies the MP setting and records the detected thread limit. All 230 runs reported 32 here.
+For **MP auto**, the current script passes `--threads auto` and clears thread overrides from the environment. It verifies the MP setting and records the detected thread limit. All 230 runs reported 32 here.
 
 ```sh
 python3 scripts/bench-mp-workloads.py --mp-auto-only ./target/release/rustata-cli > mp-auto.csv
@@ -298,46 +304,41 @@ Replace `scripts/bench-mp.do` with your own do-file to run an analysis. [Coming 
 
 ### Thread controls
 
-**`--threads` sets the session limit.** Use `--threads 1` or `set processors 1` for a single-threaded run.
+Use **`--threads`** with `run`, `eval` or `serve`. The session limit covers both upstream work and MP optimizations. Individual operations may use fewer workers.
 
-**`--mp-threads` limits only the extra parallel work in Rustata/MP.** The times below use the aligned build, the same 1024 × 1024 product and an eight-thread session.
-
-| MP setting | What it does | Time |
-| --- | --- | ---: |
-| Omitted | Select `auto` | 7.40 ms |
-| `auto` | Choose how to split the work within the session limit | 7.49 ms |
-| `3` | Use at most three workers for extra MP work | 18.21 ms |
-| `1` | Keep upstream scheduling and aligned storage | 52.30 ms |
-
-You can set any positive worker count. If you change `set processors`, the effective MP limit stays at or below the new session limit. Upstream parallel operations keep their usual behavior.
-
-<details>
-<summary><strong>Command-line and do-file examples</strong></summary>
-
-Use `--mp-threads` with `run`, `eval` or `serve`.
+| Option | Behavior |
+| --- | --- |
+| `--threads 1` | Run serially, with the same aligned storage and floating-point order. |
+| `--threads N` | Request a positive number of workers, for example 8, 16 or 32. |
+| `--threads auto` or omitted | Use the first valid limit from `RUSTATA_THREADS`, then `RAYON_NUM_THREADS`, then the available logical CPUs. |
 
 ```sh
-./target/release/rustata-cli run --threads 8 --mp-threads 3 analysis.do
+./target/release/rustata-cli run --threads auto analysis.do
+./target/release/rustata-cli run --threads 8 analysis.do
 ```
 
-In a Rustata/MP do-file or the workbench command window, change the limit during the session.
+Within a session, use `set processors` to change the limit and `c(processors)` to read it.
 
 ```stata
 set processors 8
-set mpthreads 3
-display c(processors)          // session limit
-display c(mpthreads_setting)   // requested MP setting
-display c(mpthreads)           // effective MP limit
-set mpthreads auto
+display c(processors)
+set processors 1
 ```
+
+Older scripts can still set a lower MP-only cap with the deprecated `--mp-threads` or `set mpthreads`. To migrate, remove the old cap and set the desired session limit. An old MP-only cap of 1 left upstream work parallel. Use `--threads 1` for a fully serial session.
+
+<details>
+<summary><strong>Scheduling and memory use</strong></summary>
+
+Dense regression products use 64-byte-aligned temporary panels and reuse the same space across row stripes. For a large, full-sample single-threaded fixed-effects fit with conventional errors and packed predictors, MP releases each batch of widened inputs after demeaning. It reloads the original values into the same storage used for the within estimates, preserving rounding and column order.
 
 For large dense real products, workers compute independent blocks of rows. Each dot product uses the upstream SIMD kernel and summation order. Sparse products, missing values and the browser build keep their upstream computation paths. The browser also keeps its original allocation size.
 
-For native `regress` with at least 32,768 rows, a full sample and plain continuous predictors, MP can prepare several columns at once. It widens complete `byte`, `int`, `long` and `float` columns to doubles using AVX2 on supported x86-64 CPUs and scalar conversion elsewhere. Existing `double` columns remain borrowed. The solver keeps its original summation order.
+On native builds, `regress`, `xtreg, fe` and `ivregress` can prepare several columns at once for full samples of at least 32,768 rows with plain continuous predictors. It widens complete `byte`, `int`, `long` and `float` columns to doubles using AVX2 on supported x86-64 CPUs and scalar conversion elsewhere. OLS and fixed effects can borrow complete `double` columns. The solvers keep their original summation order.
 
-The session can retain up to 1 GiB of empty column buffers across fits. Each regression reads the current data again. Replacing the dataset or setting either thread limit to 1 releases these buffers. An MP limit of 1 disables this preparation step while the upstream solver still follows `set processors`.
+A session shares up to 1 GiB of empty column buffers across these fits. Each fit rereads the current data. A narrower design releases excess buffers, and a filtered sample or a factor expansion discards incompatible storage. A subsequent Logit or Probit fit can use the spare columns and releases them after fitting. Replacing the dataset or setting the session limit to 1 releases these buffers.
 
-For loops with increasing iteration costs, MP supplements the initial timing with a sample three quarters of the way through the remaining iterations. The MP limit applies only to loops newly selected by this estimate.
+For loops with increasing iteration costs, MP supplements the initial timing with a sample three quarters of the way through the remaining iterations. The session limit also applies to these loops.
 
 </details>
 

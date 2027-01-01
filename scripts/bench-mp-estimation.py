@@ -47,14 +47,9 @@ def commands(k):
     }
 
 
-def do_file(n, k, models, threads, version, mp_auto):
+def do_file(n, k, models, threads, version):
     code = ["clear all", 'quietly use "data.dta", clear']
     if threads is None:
-        if mp_auto:
-            code.extend([
-                'assert c(mpthreads_setting)=="auto"',
-                'assert c(mpthreads)==c(processors)',
-            ])
         code.append('display "AUTO_LIMIT " c(processors)')
     else:
         code.append(f"assert c(processors)=={threads}")
@@ -88,14 +83,14 @@ def do_file(n, k, models, threads, version, mp_auto):
     return "\n".join(code) + "\n"
 
 
-def measure(binary, data, n, k, args, threads, version, limit):
+def measure(binary, data, n, k, args, threads, version, limit, *, runner=subprocess.run):
     # Automatic detection must see the original affinity and no session override.
     auto = threads is None
     pin = args.pin and not auto
     with tempfile.TemporaryDirectory(dir=data.parent) as folder:
         wd = Path(folder)
         (wd / "data.dta").symlink_to(data)
-        code = do_file(n, k, args.models, threads, version, auto and limit == "auto")
+        code = do_file(n, k, args.models, threads, version)
         (wd / "bench.do").write_text(code, encoding="utf-8")
         env = os.environ.copy()
         if version:
@@ -108,14 +103,16 @@ def measure(binary, data, n, k, args, threads, version, limit):
             options = ["run", "--offline"]
             if not auto:
                 options.extend(["--threads", str(threads)])
-            if limit:
+            elif limit == "auto":
+                options.extend(["--threads", "auto"])
+            if limit and limit != "auto":
                 options.extend(["--mp-threads", limit])
             options.append("bench.do")
         if pin:
             allowed = os.sched_getaffinity(0)
             os.sched_setaffinity(0, sorted(allowed)[:threads])
         try:
-            proc = subprocess.run(
+            proc = runner(
                 [binary, *options], cwd=wd, env=env, timeout=2400, check=True,
                 stdout=subprocess.PIPE if auto else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
@@ -145,12 +142,14 @@ def main():
     parser.add_argument("--threads", type=int, nargs="+", default=[8], metavar="N",
                         help="one or more fixed session limits for both binaries (default 8)")
     parser.add_argument("--include-auto", action="store_true",
-                        help="also run the candidate with --mp-threads auto and no fixed session limit")
+                        help="also run the candidate with --threads auto")
     parser.add_argument("--include-upstream-auto", action="store_true",
                         help="also run the baseline with no thread options")
     parser.add_argument("--check-bits", action="store_true",
                         help="require identical coefficient and covariance bits across Rust runs")
-    parser.add_argument("--mp-threads", help="MP work limit for the candidate only")
+    parser.add_argument("--mp-threads", help=argparse.SUPPRESS)
+    parser.add_argument("--upstream-scheduling", dest="mp_threads", action="store_const", const="1",
+                        help="use upstream scheduling in the candidate for fixed-count diagnostics")
     parser.add_argument("--pin", action="store_true", help="use the first N allowed CPUs on Linux")
     parser.add_argument("--rows", type=int, nargs="+", default=[100_000, 1_000_000, 10_000_000])
     parser.add_argument("--columns", type=int, nargs="+", default=[10, 50, 100])

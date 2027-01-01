@@ -135,7 +135,7 @@ def run(binary, threads, case, stata_version=None):
             env = dict(os.environ, HOME=tmp, RUSTATA_STATE_ROOT=str(path / "state"))
             for key in ("RUSTATA_THREADS", "RAYON_NUM_THREADS", "RUSTATA_MP_THREADS"):
                 env.pop(key, None)
-            options = ["--mp-threads", "auto"] if threads is None else ["--threads", str(threads)]
+            options = ["--threads", "auto"] if threads is None else ["--threads", str(threads)]
             result = subprocess.run(
                 [str(binary), "run", "--offline", *options, "bench.do"],
                 cwd=path, env=env, capture_output=True, text=True, timeout=600,
@@ -167,7 +167,7 @@ def main():
     )
     mode.add_argument(
         "--mp-auto-only", action="store_true",
-        help="run just Rustata/MP on the 16 Stata workloads with --mp-threads auto and no --threads",
+        help="run just Rustata/MP on the 16 Stata workloads with --threads auto",
     )
     parser.add_argument("--threads", type=int, nargs="+")
     mode.add_argument(

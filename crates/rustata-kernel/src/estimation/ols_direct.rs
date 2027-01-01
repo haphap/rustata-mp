@@ -1552,18 +1552,20 @@ fn exec_regress_from_parts(
         return Err(SessionError::runtime(2000, "no observations"));
     }
 
-    let mut work = if only.is_none() {
-        super::ols_design::Work::take(session, n_rows)
-    } else {
-        None
-    };
-    let data = only.as_ref().map_or(session.dataset(), |only| only.data);
     let include_constant = !noconstant;
     // Black-box Stata 19.5: `2b.g##i.h` keeps its cells, as with other commands, under `by` from
     // version 15 of the user, and in the option forms of `jackknife` and `bootstrap`.
     let is_by = session.in_by_group && session.user_version_num() >= 15.0;
     let is_jackknife = matches!(effective_vce, RegressVce::Jackknife(_));
-    let mut expanded = if is_by || is_jackknife || session.in_vce_bootstrap {
+    let other_rules = is_by || is_jackknife || session.in_vce_bootstrap;
+    let mut work = if only.is_none() && !other_rules {
+        super::design_scratch::Work::take(session, n_rows)
+    } else {
+        session.design_scratch = Default::default();
+        None
+    };
+    let data = only.as_ref().map_or(session.dataset(), |only| only.data);
+    let mut expanded = if other_rules {
         expand_design_matrix_borrowed(data, sample, parsed_rhs, "", include_constant)?
     } else {
         expand_ols_design(data, sample, parsed_rhs, include_constant, work.as_mut())?
@@ -3106,7 +3108,7 @@ fn exec_regress_from_parts(
     drop(expanded.full_columns);
     drop(y_vals);
     if let Some(spare) = spare {
-        session.ols_scratch = spare;
+        session.design_scratch = spare;
     }
 
     if cancel.is_cancelled() {

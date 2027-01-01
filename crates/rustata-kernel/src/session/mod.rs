@@ -1179,7 +1179,7 @@ pub struct StataSession {
     /// Active CPU processor count (`c(processors)`, controlled by `set processors` / `--threads` / `RUSTATA_THREADS`).
     processors: usize,
     mp_threads: crate::parallel::MpThreads,
-    pub(crate) ols_scratch: crate::estimation::ols_design::Scratch,
+    pub(crate) design_scratch: crate::estimation::design_scratch::Scratch,
 }
 
 /// Most graphs a session retains; older ones are dropped first.
@@ -1389,7 +1389,7 @@ impl StataSession {
             processors_max,
             processors,
             mp_threads: crate::parallel::MpThreads::Auto,
-            ols_scratch: Default::default(),
+            design_scratch: Default::default(),
         }
     }
 
@@ -2104,7 +2104,7 @@ impl StataSession {
 
     /// Install `dataset` and count the replacement as one structural change.
     fn replace_dataset(&mut self, dataset: StataDataset) {
-        self.ols_scratch = Default::default();
+        self.design_scratch = Default::default();
         self.keep_saved_columns();
         self.note_replaced(watch::DATA | watch::SHAPE);
         self.dataset = dataset;
@@ -2918,7 +2918,7 @@ impl StataSession {
     pub fn set_mp_threads(&mut self, mode: crate::parallel::MpThreads) {
         self.mp_threads = mode;
         if self.mp_threads() <= 1 {
-            self.ols_scratch = Default::default();
+            self.design_scratch = Default::default();
         }
     }
 
@@ -2973,7 +2973,7 @@ impl StataSession {
         let clamped = requested.clamp(1, self.processors_max);
         self.processors = clamped;
         if clamped == 1 {
-            self.ols_scratch = Default::default();
+            self.design_scratch = Default::default();
             crate::parallel::clear_cached_pool();
         }
         Ok(clamped)

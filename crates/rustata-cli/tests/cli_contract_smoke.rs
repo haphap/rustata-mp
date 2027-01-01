@@ -663,3 +663,64 @@ fn a_reader_that_goes_away_does_not_disturb_the_run() {
         assert!(dir.path().join("done.txt").exists());
     }
 }
+
+#[test]
+fn unified_threads_auto_matches_omission_and_processors_controls_both() {
+    let dir = tempdir().unwrap();
+    let show = r#"display c(processors) "/" c(mpthreads)"#;
+    fs::write(
+        dir.path().join("threads.do"),
+        format!("{show}\nset processors 1\n{show}\nset processors 8\n{show}\n"),
+    )
+    .unwrap();
+    for flag in [
+        &[][..],
+        &["--threads", "auto"],
+        &["--threads", "AuTo"],
+        &["--threads", "1"],
+    ] {
+        let n = rustata_kernel::parallel::host_processors_max().min(8);
+        for (cmd, input, expected) in [
+            ("eval", show, "1/1\n".to_string()),
+            ("run", "threads.do", format!("1/1\n1/1\n{n}/{n}\n")),
+        ] {
+            let out = Command::new(cli_bin())
+                .current_dir(dir.path())
+                .env("RUSTATA_STATE_ROOT", dir.path().join("state"))
+                .env("RUSTATA_THREADS", "1")
+                .env("RAYON_NUM_THREADS", "8")
+                .args(["--json", cmd])
+                .args(flag)
+                .arg(input)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(j["payload"]["output"], expected);
+        }
+    }
+    for cmd in ["run", "eval", "serve"] {
+        let help = Command::new(cli_bin())
+            .args([cmd, "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success());
+        let text = String::from_utf8(help.stdout).unwrap();
+        assert!(text.contains("--threads <auto|N>"), "{text}");
+        assert!(!text.contains("--mp-threads"));
+    }
+    for value in ["-1", "automatic", "1.5"] {
+        assert!(
+            !Command::new(cli_bin())
+                .args(["eval", "--threads", value, show])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}

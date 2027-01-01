@@ -211,7 +211,7 @@ mod tests {
         // Of a vector.
         ("mata_host.rs", "fn gather_real(", ".set_len("),
         (
-            "estimation/ols_design.rs",
+            "estimation/design_scratch.rs",
             "fn write_avx2(",
             "out.set_len(n)",
         ),

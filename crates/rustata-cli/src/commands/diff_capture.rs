@@ -34,12 +34,8 @@ pub struct DiffCaptureArgs {
     #[arg(long, value_name = "RESPONSE_JSON")]
     pub response: PathBuf,
 
-    /// Optional explicit CPU thread limit overriding `RUSTATA_THREADS` / `RAYON_NUM_THREADS`.
-    #[arg(long, value_name = "N")]
-    pub threads: Option<usize>,
-
     #[command(flatten)]
-    pub mp: super::MpOptions,
+    pub cpu: super::ThreadOptions,
 }
 
 /// Typed request written by the harness.
@@ -212,12 +208,12 @@ pub fn run(args: DiffCaptureArgs) -> CliResult {
         return Err(CliError::ExecutionFailed);
     }
 
-    if args.threads == Some(0) {
+    if args.cpu.threads == Some(0) {
         eprintln!("__diff-capture: --threads must be a positive integer");
         return Err(CliError::ExecutionFailed);
     }
 
-    let response = execute(&request, args.threads, args.mp.mp_threads);
+    let response = execute(&request, args.cpu.threads, args.cpu.mp_threads);
     let json = serde_json::to_vec(&response)?;
     if let Err(err) = fs::write(&args.response, json) {
         eprintln!(

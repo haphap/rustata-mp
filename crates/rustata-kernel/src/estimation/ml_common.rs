@@ -17,8 +17,8 @@ use crate::dataset::StataNum;
 use crate::dataset::ts_ops::{is_ts_column_name, materialize_ts_columns};
 use crate::estimation::design_rows::DesignRows;
 use crate::estimation::factor::{
-    ExpandedDesignMatrix, FittedColumnSpec, FittedComponent, ParsedTermList, expand_design_matrix,
-    expand_plain_wildcards, parse_factor_varlist,
+    ExpandedDesignMatrix, FittedColumnSpec, FittedComponent, ParsedTermList,
+    expand_design_with_work, expand_plain_wildcards, parse_factor_varlist,
 };
 use crate::estimation::fixreg_bridge::extract_numeric_vec;
 use crate::estimation::glm_count::parse_stata_float;
@@ -320,6 +320,16 @@ pub(crate) fn build_model_data(
     main_raw: &str,
     spec: &ModelDataSpec<'_>,
 ) -> Result<ModelData, SessionError> {
+    session.design_scratch = Default::default();
+    build_model_data_with_work(session, main_raw, spec, None)
+}
+
+pub(super) fn build_model_data_with_work(
+    session: &mut StataSession,
+    main_raw: &str,
+    spec: &ModelDataSpec<'_>,
+    work: Option<&mut super::design_scratch::Work>,
+) -> Result<ModelData, SessionError> {
     let default_weight = spec
         .allowed_weights
         .first()
@@ -404,13 +414,15 @@ pub(crate) fn build_model_data(
     } else {
         ""
     };
-    let expanded = expand_design_matrix(
+    let expanded = expand_design_with_work(
         session.dataset(),
         &sample,
         &parsed_rhs,
         eq,
         spec.include_constant,
-    )?;
+        work,
+    )?
+    .into_owned();
     let y = if spec.has_depvar {
         extract_numeric_vec(session.dataset(), &depvar, sample.kept_rows())?
     } else {

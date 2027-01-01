@@ -615,12 +615,14 @@ impl<'d, 'a, C: DesignColumn<'a>> Design<'d, 'a, C> {
             vec![0.0; self.few.len() * self.dense.len()],
             vec![0.0; self.few.len() * self.dense.len()],
         );
+        // One private window per part. Every stripe overwrites the inputs, including its tail.
+        let mut storage = Vec::new();
         for from in (lo..hi).step_by(STRIPE) {
             if cancel.is_cancelled() {
                 return None;
             }
             let to = (from + STRIPE).min(hi);
-            self.add_dense(&mut sums, from, to);
+            self.add_dense(&mut sums, from, to, &mut storage);
             if !self.few.is_empty() {
                 Arch::new().dispatch(AddListed(self, &mut sums, &mut side, from, to));
             }
@@ -633,14 +635,17 @@ impl<'d, 'a, C: DesignColumn<'a>> Design<'d, 'a, C> {
     }
 
     /// The products of the dense columns with each other.
-    fn add_dense(&self, sums: &mut Sums, lo: usize, hi: usize) {
+    fn add_dense(&self, sums: &mut Sums, lo: usize, hi: usize, storage: &mut Vec<f64>) {
         let arch = Arch::new();
         let q = self.dense.len();
         let depth = if q <= PANEL { 1 } else { DEPTH };
         let weighted = self.weights.is_some();
-        let blocks = |used: bool| vec![[0.0; ROWS]; if used { q * depth } else { 0 }];
-        let (mut left, mut right) = (blocks(true), blocks(weighted));
-        let mut rest = blocks(weighted && self.double);
+        let count = q * depth;
+        let rhs = if weighted { count } else { 0 };
+        let extra = if self.double { rhs } else { 0 };
+        let blocks = aligned_blocks(storage, count + rhs + extra);
+        let (left, more) = blocks.split_at_mut(count);
+        let (right, rest) = more.split_at_mut(rhs);
         let mut weights = [0.0; ROWS * DEPTH];
         let mut buffer = Vec::new();
         for from in (lo..hi).step_by(ROWS * depth) {
@@ -666,9 +671,9 @@ impl<'d, 'a, C: DesignColumn<'a>> Design<'d, 'a, C> {
                 });
             }
             arch.dispatch(AddBlocks {
-                left: &left,
-                right: if weighted { &right } else { &left },
-                rest: &rest,
+                left,
+                right: if weighted { right } else { left },
+                rest,
                 double: self.double,
                 depth,
                 blocks: len.div_ceil(ROWS),
@@ -1075,6 +1080,21 @@ impl WithSimd for Weigh<'_> {
     }
 }
 
+/// Keep paired 32-byte loads inside cache lines. All subsequent rows and
+/// panels have the same alignment. The Vec still owns its original allocation.
+fn aligned_blocks(storage: &mut Vec<f64>, count: usize) -> &mut [[f64; ROWS]] {
+    const LINE: usize = 64;
+    const PAD: usize = LINE / size_of::<f64>() - 1;
+    const { assert!(size_of::<[f64; ROWS]>().is_multiple_of(LINE)) };
+    if count == 0 {
+        return &mut [];
+    }
+    let len = count.checked_mul(ROWS).expect("dense block size overflow");
+    storage.resize(len + PAD, 0.0);
+    let start = storage.as_ptr().align_offset(LINE);
+    storage[start..start + len].as_chunks_mut::<ROWS>().0
+}
+
 /// Adds the products of all pairs of `columns` in some blocks of rows.
 struct AddBlocks<'a> {
     /// `[column * depth + block]`
@@ -1360,6 +1380,19 @@ impl WithSimd for Scale<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn product_panels_share_an_aligned_window_across_stripes() {
+        let mut storage = Vec::new();
+        assert!(aligned_blocks(&mut storage, 0).is_empty());
+        for count in [1, PANEL, 102 * DEPTH, 3 * 102 * DEPTH] {
+            let blocks = aligned_blocks(&mut storage, count);
+            assert_eq!(blocks.len(), count);
+            assert!(blocks.iter().all(|b| b.as_ptr().align_offset(64) == 0));
+            let ptr = blocks.as_ptr();
+            assert_eq!(aligned_blocks(&mut storage, count).as_ptr(), ptr);
+        }
+    }
 
     /// Uneven groups, some with one or two rows, with a dummy and a slope each, a second factor, and
     /// regressors that are constant within groups or almost collinear.

@@ -2908,3 +2908,27 @@ fn million_row_viewport_over_live_serve_meets_latency_targets_without_rescans() 
         );
     }
 }
+
+#[test]
+fn served_session_unified_threads_follow_processors() {
+    let _shared = shared();
+    let workspace = tempfile::tempdir().unwrap();
+    let server = Server::launch_with(
+        workspace.path(),
+        Launch {
+            extra: vec!["--threads".to_string(), "auto".to_string()],
+            ..Launch::default()
+        },
+    );
+    let cookie = server.login();
+    let show = r#"display c(processors) "/" c(mpthreads)"#;
+    for n in [1, 8] {
+        let cmd = format!("set processors {n}");
+        assert_eq!(server.eval(&cookie, &format!("set-{n}"), &cmd)["rc"], 0);
+        let effective = rustata_kernel::parallel::host_processors_max().min(n);
+        assert_eq!(
+            server.eval(&cookie, &format!("show-{n}"), show)["output"],
+            format!("{effective}/{effective}\n")
+        );
+    }
+}

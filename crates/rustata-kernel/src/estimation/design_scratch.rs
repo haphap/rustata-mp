@@ -1,4 +1,5 @@
-//! Rustata/MP workspace for dense regressors. Only allocations survive a fit.
+//! One bounded pool of dense regressor buffers per session, shared across estimators.
+//! A fit owns the pool until it returns empty vectors. Errors drop the buffers naturally.
 //! All observations are converted again, even when the variable name is unchanged.
 use super::factor::DesignColumnView;
 use crate::dataset::ColumnData;
@@ -27,6 +28,9 @@ pub(super) struct Work {
 
 impl Work {
     pub(super) fn take(session: &mut StataSession, rows: usize) -> Option<Self> {
+        // Take first: a smaller or incomplete sample must not strand an entire
+        // previous design in the session while building a different one.
+        let spare = std::mem::take(&mut session.design_scratch);
         let limit = session.mp_threads();
         if cfg!(target_arch = "wasm32")
             || limit <= 1
@@ -38,9 +42,22 @@ impl Work {
         Some(Self {
             pool: session.processors(),
             limit,
-            spare: std::mem::take(&mut session.ols_scratch),
+            spare,
             slots: Vec::new(),
         })
+    }
+
+    /// Consumers with their own working matrices may drain an existing pool
+    /// without starting a new one or retaining columns after the fit.
+    pub(super) fn take_existing(session: &mut StataSession, rows: usize) -> Option<Self> {
+        if session.design_scratch.0.is_empty() {
+            return None;
+        }
+        Self::take(session, rows)
+    }
+
+    pub(super) fn discard(&mut self) {
+        self.spare = Scratch::default();
     }
 
     pub(super) fn fill(
@@ -52,6 +69,7 @@ impl Work {
         // Do not keep a large old matrix alive alongside a smaller or wider fit.
         let mut spare = std::mem::take(&mut self.spare.0);
         spare.retain(|v| (rows..=rows.saturating_mul(2)).contains(&v.capacity()));
+        spare.truncate(pending.len());
         let mut jobs = Vec::with_capacity(pending.len());
         for (slot, input) in pending {
             let mut dst = spare.pop().unwrap_or_default();
@@ -82,15 +100,27 @@ impl Work {
     }
 
     pub(super) fn recycle(self, columns: &mut [DesignColumnView<'_>]) -> Scratch {
+        self.collect(|slot| match &mut columns[slot] {
+            DesignColumnView::Owned(v) => std::mem::take(v),
+            _ => Vec::new(),
+        })
+    }
+
+    /// IV materializes a fully owned design. Reclaim only columns we filled,
+    /// never an omitted term, the intercept or a copy of a borrowed double.
+    pub(super) fn recycle_owned(self, columns: &mut [Vec<f64>]) -> Scratch {
+        self.collect(|slot| std::mem::take(&mut columns[slot]))
+    }
+
+    fn collect(self, mut take: impl FnMut(usize) -> Vec<f64>) -> Scratch {
         let mut left = MAX_SPARE_BYTES / size_of::<f64>();
         let mut spare = Vec::new();
         for slot in self.slots {
-            if let DesignColumnView::Owned(v) = &mut columns[slot]
-                && v.capacity() <= left
-            {
+            let mut v = take(slot);
+            if v.capacity() != 0 && v.capacity() <= left {
                 left -= v.capacity();
                 v.clear();
-                spare.push(std::mem::take(v));
+                spare.push(v);
             }
         }
         Scratch(spare)
@@ -117,7 +147,7 @@ impl<'a> Packed<'a> {
         }
     }
 
-    fn write(self, out: &mut Vec<f64>) {
+    pub(super) fn write(self, out: &mut Vec<f64>) {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: the runtime check includes support for AVX register state.
@@ -270,21 +300,21 @@ mod tests {
             original.eval(command).unwrap();
             s.eval(command).unwrap();
             assert_eq!(bits(&s), bits(&original));
-            assert!(original.ols_scratch.0.is_empty());
+            assert!(original.design_scratch.0.is_empty());
             if threads > 1 {
-                assert_eq!(s.ols_scratch.0.len(), 4);
-                assert!(s.ols_scratch.0.iter().all(Vec::is_empty));
-                let mut ptrs: Vec<_> = s.ols_scratch.0.iter().map(Vec::as_ptr).collect();
+                assert_eq!(s.design_scratch.0.len(), 4);
+                assert!(s.design_scratch.0.iter().all(Vec::is_empty));
+                let mut ptrs: Vec<_> = s.design_scratch.0.iter().map(Vec::as_ptr).collect();
                 ptrs.sort_unstable();
                 if !last.is_empty() {
                     assert_eq!(ptrs, last);
                 }
                 last = ptrs;
-                assert!(s.clone().ols_scratch.0.is_empty());
+                assert!(s.clone().design_scratch.0.is_empty());
             }
         }
         s.set_mp_threads("1".parse().unwrap());
-        assert!(s.ols_scratch.0.is_empty());
+        assert!(s.design_scratch.0.is_empty());
         s.set_mp_threads("auto".parse().unwrap());
         for command in [
             "regress y a b c d if a > 0",
@@ -294,9 +324,9 @@ mod tests {
             s.eval(command).unwrap();
             original.eval(command).unwrap();
             assert_eq!(bits(&s), bits(&original));
-            assert!(s.ols_scratch.0.is_empty());
+            assert!(s.design_scratch.0.is_empty());
         }
         s.eval("regress y b c d\nclear").unwrap();
-        assert!(s.ols_scratch.0.is_empty());
+        assert!(s.design_scratch.0.is_empty());
     }
 }

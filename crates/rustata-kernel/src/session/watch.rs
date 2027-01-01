@@ -962,7 +962,7 @@ impl StataSession {
             revisions: _,
             histogram_build_count: _,
             column_summary_cache: _,
-            ols_scratch: _,
+            design_scratch: _,
             kept_files: _,
             known_design: _,
             panel_memory: _,
