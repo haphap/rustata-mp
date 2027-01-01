@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="398" height="621" viewBox="0 0 398 621" role="img" aria-labelledby="title desc">
+<title id="title">Regressions</title>
+<desc id="desc">Median milliseconds for Stata/SE 17 on one CPU and both Rust builds on auto. The two speedup columns divide each reference time by MP time. Each column has a labeled linear scale.</desc>
+<style>
+text { font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #202a3a }
+.paper { fill: #ffffff }
+.header { fill: #eef2f6 }
+.band { fill: #f6f8fa }
+.tint { fill: #fff0e9 }
+.line { fill: #dce3eb }
+.caption { fill: #566377; font-size: 13px; font-weight: 600 }
+.name { font-weight: 600 }
+.value { font: 14px "Liberation Mono", "Courier New", monospace }
+.bold { font-weight: 700 }
+.mp { fill: #b03711 }
+.se { fill: #007567 }
+.rust { fill: #2458ac }
+@media (prefers-color-scheme: dark) {
+  text { fill: #edf1f6 }
+  .paper { fill: #151b23 }
+  .header { fill: #28323f }
+  .band { fill: #1c242e }
+  .tint { fill: #3b2925 }
+  .line { fill: #354151 }
+  .caption { fill: #c8d1dc }
+  .mp { fill: #ffac85 }
+  .se { fill: #6cdbbd }
+  .rust { fill: #95bfff }
+}
+.value { font-size: 12px } .name, .caption { font-size: 12px }</style>
+<rect x="0" y="0" width="398.000" height="621" rx="10" class="paper"/>
+<rect x="0" y="0" width="398.000" height="79" rx="9" class="header"/>
+<rect x="0" y="69" width="398.000" height="10" rx="0" class="header"/>
+<text x="10" y="22" class="caption" text-anchor="start">Median time · ms</text>
+<text x="244" y="22" class="caption" text-anchor="start">Rustata/MP speedup</text>
+<text x="77" y="50" class="name se" text-anchor="end">Stata/SE 17</text>
+<text x="151" y="50" class="name rust" text-anchor="end">Rustata</text>
+<text x="225" y="50" class="name mp" text-anchor="end">MP</text>
+<text x="314" y="50" class="name se" text-anchor="end">vs. Stata</text>
+<text x="314" y="68" class="caption" text-anchor="end">0–50×</text>
+<text x="389" y="50" class="name rust" text-anchor="end">vs. Rustata</text>
+<text x="389" y="68" class="caption" text-anchor="end">0–4×</text>
+<rect x="0" y="79" width="398.000" height="25" rx="0" class="band"/>
+<rect x="157" y="104" width="76.000" height="42" rx="0" class="tint"/>
+<text x="10" y="96" class="name" text-anchor="start">OLS</text>
+<text x="77" y="125" class="value" text-anchor="end">3,302.00</text>
+<text x="151" y="125" class="value" text-anchor="end">349.25</text>
+<text x="225" y="125" class="value mp bold" text-anchor="end">114.18</text>
+<rect x="249" y="132" width="65.000" height="5" rx="2" class="line"/>
+<rect x="249" y="132" width="37.594" height="5" rx="2" class="se"/>
+<text x="314" y="125" class="value bold se" text-anchor="end">28.92×</text>
+<rect x="324" y="132" width="65.000" height="5" rx="2" class="line"/>
+<rect x="324" y="132" width="49.704" height="5" rx="2" class="rust"/>
+<text x="389" y="125" class="value bold rust" text-anchor="end">3.06×</text>
+<rect x="0" y="146" width="398.000" height="25" rx="0" class="band"/>
+<rect x="157" y="171" width="76.000" height="42" rx="0" class="tint"/>
+<text x="10" y="163" class="name" text-anchor="start">Clustered OLS</text>
+<text x="77" y="192" class="value" text-anchor="end">4,012.00</text>
+<text x="151" y="192" class="value" text-anchor="end">341.97</text>
+<text x="225" y="192" class="value mp bold" text-anchor="end">142.44</text>
+<rect x="249" y="199" width="65.000" height="5" rx="2" class="line"/>
+<rect x="249" y="199" width="36.615" height="5" rx="2" class="se"/>
+<text x="314" y="192" class="value bold se" text-anchor="end">28.17×</text>
+<rect x="324" y="199" width="65.000" height="5" rx="2" class="line"/>
+<rect x="324" y="199" width="39.012" height="5" rx="2" class="rust"/>
+<text x="389" y="192" class="value bold rust" text-anchor="end">2.40×</text>
+<rect x="0" y="213" width="398.000" height="25" rx="0" class="band"/>
+<rect x="157" y="238" width="76.000" height="42" rx="0" class="tint"/>
+<text x="10" y="230" class="name" text-anchor="start">Fixed effects</text>
+<text x="77" y="259" class="value" text-anchor="end">16,136.00</text>
+<text x="151" y="259" class="value" text-anchor="end">435.52</text>
+<text x="225" y="259" class="value mp bold" text-anchor="end">333.61</text>
+<rect x="249" y="266" width="65.000" height="5" rx="2" class="line"/>
+<rect x="249" y="266" width="62.879" height="5" rx="2" class="se"/>
+<text x="314" y="259" class="value bold se" text-anchor="end">48.37×</text>
+<rect x="324" y="266" width="65.000" height="5" rx="2" class="line"/>
+<rect x="324" y="266" width="21.214" height="5" rx="2" class="rust"/>
+<text x="389" y="259" class="value bold rust" text-anchor="end">1.31×</text>
+<rect x="0" y="280" width="398.000" height="25" rx="0" class="band"/>
+<rect x="157" y="305" width="76.000" height="42" rx="0" class="tint"/>
+<text x="10" y="297" class="name" text-anchor="start">2SLS</text>
+<text x="77" y="326" class="value" text-anchor="end">24,998.00</text>
+<text x="151" y="326" class="value" text-anchor="end">1,498.82</text>
+<text x="225" y="326" class="value mp bold" text-anchor="end">693.09</text>
+<rect x="249" y="333" width="65.000" height="5" rx="2" class="line"/>
+<rect x="249" y="333" width="46.888" height="5" rx="2" class="se"/>
+<text x="314" y="326" class="value bold se" text-anchor="end">36.07×</text>
+<rect x="324" y="333" width="65.000" height="5" rx="2" class="line"/>
+<rect x="324" y="333" width="35.141" height="5" rx="2" class="rust"/>
+<text x="389" y="326" class="value bold rust" text-anchor="end">2.16×</text>
+<rect x="0" y="347" width="398.000" height="25" rx="0" class="band"/>
+<rect x="157" y="372" width="76.000" height="42" rx="0" class="tint"/>
+<text x="10" y="364" class="name" text-anchor="start">Logit</text>
+<text x="77" y="393" class="value" text-anchor="end">14,597.00</text>
+<text x="151" y="393" class="value" text-anchor="end">1,492.95</text>
+<text x="225" y="393" class="value mp bold" text-anchor="end">752.30</text>
+<rect x="249" y="400" width="65.000" height="5" rx="2" class="line"/>
+<rect x="249" y="400" width="25.224" height="5" rx="2" class="se"/>
+<text x="314" y="393" class="value bold se" text-anchor="end">19.40×</text>
+<rect x="324" y="400" width="65.000" height="5" rx="2" class="line"/>
+<rect x="324" y="400" width="32.249" height="5" rx="2" class="rust"/>
+<text x="389" y="393" class="value bold rust" text-anchor="end">1.98×</text>
+<rect x="0" y="414" width="398.000" height="25" rx="0" class="band"/>
+<rect x="157" y="439" width="76.000" height="42" rx="0" class="tint"/>
+<text x="10" y="431" class="name" text-anchor="start">Probit</text>
+<text x="77" y="460" class="value" text-anchor="end">11,639.50</text>
+<text x="151" y="460" class="value" text-anchor="end">1,464.20</text>
+<text x="225" y="460" class="value mp bold" text-anchor="end">760.09</text>
+<rect x="249" y="467" width="65.000" height="5" rx="2" class="line"/>
+<rect x="249" y="467" width="19.907" height="5" rx="2" class="se"/>
+<text x="314" y="460" class="value bold se" text-anchor="end">15.31×</text>
+<rect x="324" y="467" width="65.000" height="5" rx="2" class="line"/>
+<rect x="324" y="467" width="31.303" height="5" rx="2" class="rust"/>
+<text x="389" y="460" class="value bold rust" text-anchor="end">1.93×</text>
+<rect x="0" y="481" width="398.000" height="25" rx="0" class="band"/>
+<rect x="157" y="506" width="76.000" height="42" rx="0" class="tint"/>
+<text x="10" y="498" class="name" text-anchor="start">Logit + Probit</text>
+<text x="77" y="527" class="value" text-anchor="end">26,088.00</text>
+<text x="151" y="527" class="value" text-anchor="end">2,738.06</text>
+<text x="225" y="527" class="value mp bold" text-anchor="end">1,490.02</text>
+<rect x="249" y="534" width="65.000" height="5" rx="2" class="line"/>
+<rect x="249" y="534" width="22.761" height="5" rx="2" class="se"/>
+<text x="314" y="527" class="value bold se" text-anchor="end">17.51×</text>
+<rect x="324" y="534" width="65.000" height="5" rx="2" class="line"/>
+<rect x="324" y="534" width="29.861" height="5" rx="2" class="rust"/>
+<text x="389" y="527" class="value bold rust" text-anchor="end">1.84×</text>
+<rect x="0" y="548" width="398.000" height="25" rx="0" class="band"/>
+<rect x="157" y="573" width="76.000" height="42" rx="0" class="tint"/>
+<text x="10" y="565" class="name" text-anchor="start">Six models</text>
+<text x="77" y="594" class="value" text-anchor="end">74,766.00</text>
+<text x="151" y="594" class="value" text-anchor="end">5,230.96</text>
+<text x="225" y="594" class="value mp bold" text-anchor="end">2,720.43</text>
+<rect x="249" y="601" width="65.000" height="5" rx="2" class="line"/>
+<rect x="249" y="601" width="35.728" height="5" rx="2" class="se"/>
+<text x="314" y="594" class="value bold se" text-anchor="end">27.48×</text>
+<rect x="324" y="601" width="65.000" height="5" rx="2" class="line"/>
+<rect x="324" y="601" width="31.246" height="5" rx="2" class="rust"/>
+<text x="389" y="594" class="value bold rust" text-anchor="end">1.92×</text>
+<rect x="234" y="9" width="1.000" height="603" rx="0" class="line"/>
+</svg>

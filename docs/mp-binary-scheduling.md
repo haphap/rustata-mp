@@ -2,7 +2,7 @@
 
 On one core, Logit took 14,597.00 ms in Stata/SE 17.0, 5,879.09 ms in Rustata and 5,266.91 ms in Rustata/MP. Probit took 11,639.50 ms, 5,838.36 ms and 5,312.25 ms respectively. With automatic thread selection, MP completed both models in one session in 1,490.02 ms. Stata/SE used the least peak memory in every workload.
 
-[README chart](../README.md#logit-and-probit) · [Individual runs](#individual-runs) · [Numerical checks](#numerical-checks) · [Reproduce](#reproduce)
+[README chart](../README.md#regressions) · [Individual runs](#individual-runs) · [Numerical checks](#numerical-checks) · [Reproduce](#reproduce)
 
 ## Comparison
 

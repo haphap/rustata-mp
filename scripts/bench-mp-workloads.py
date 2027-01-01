@@ -111,7 +111,7 @@ def run_stata(binary, version, path):
     return struct.unpack("<dd", output.read_bytes())
 
 
-def run(binary, threads, case, stata_version=None):
+def run(binary, threads, case, stata_version=None, *, upstream_auto=False):
     name, setup, op, reps, capture = case
     source = (
         setup + op + "timer clear 1\ntimer on 1\n" + op * reps + "timer off 1\n"
@@ -124,7 +124,7 @@ def run(binary, threads, case, stata_version=None):
             'display "TIME " %21.12f scalar(seconds)\n'
             'display "CHECK " %24.16g scalar(check)\n'
         )
-        if threads is None:
+        if threads is None and not upstream_auto:
             source += 'display "MODE " c(mpthreads_setting)\ndisplay "LIMIT " c(mpthreads)\n'
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
@@ -135,7 +135,8 @@ def run(binary, threads, case, stata_version=None):
             env = dict(os.environ, HOME=tmp, RUSTATA_STATE_ROOT=str(path / "state"))
             for key in ("RUSTATA_THREADS", "RAYON_NUM_THREADS", "RUSTATA_MP_THREADS"):
                 env.pop(key, None)
-            options = ["--threads", "auto"] if threads is None else ["--threads", str(threads)]
+            limit = "auto" if threads is None else str(threads)
+            options = [] if upstream_auto else ["--threads", limit]
             result = subprocess.run(
                 [str(binary), "run", "--offline", *options, "bench.do"],
                 cwd=path, env=env, capture_output=True, text=True, timeout=600,
@@ -145,8 +146,9 @@ def run(binary, threads, case, stata_version=None):
                 raise RuntimeError(f"{binary} {name}: {result.stderr} {result.stdout[-500:]}")
             if threads is None:
                 threads = int(fields["THREADS"])
-                if threads < 1 or fields.get("MODE") != "auto" or fields.get("LIMIT") != str(threads):
-                    raise RuntimeError(f"{name}: unexpected MP auto settings {fields}")
+                mp_auto = fields.get("MODE") == "auto" and fields.get("LIMIT") == str(threads)
+                if threads < 1 or not (upstream_auto or mp_auto):
+                    raise RuntimeError(f"{name}: unexpected automatic settings {fields}")
             elif fields["THREADS"] != str(threads):
                 raise RuntimeError(f"{name}: expected {threads} threads, got {fields['THREADS']}")
             seconds, check = float(fields["TIME"]), float(fields["CHECK"])
@@ -174,6 +176,8 @@ def main():
         "--stata-se", nargs=2, metavar=("STATA14", "STATA17"),
         help="compare all four builds at one thread using local Stata/SE 14.2 and 17.0",
     )
+    mode.add_argument("--stata17", metavar="PATH",
+                      help="include Stata/SE 17 on one CPU and both Rust builds on auto")
     parser.add_argument(
         "--square-sizes", type=int, nargs="+", metavar="N",
         help="run only the selected square products, e.g. 2048 4096 or 1023 1024 1025",
@@ -191,6 +195,12 @@ def main():
         parser.error("provide both the upstream and MP binaries")
     if args.threads is None:
         args.threads = [1] if args.stata_se else [1, 8, 32]
+        if args.stata17:
+            args.threads = [1, 8, 16, 32]
+    if len(args.threads) != len(set(args.threads)):
+        parser.error("thread limits must be distinct")
+    if args.stata17 and 1 not in args.threads:
+        parser.error("--stata17 needs 1 in the thread list for the Stata reference")
     if args.stata_se and args.threads != [1]:
         parser.error("--stata-se requires a single thread for all engines")
     if args.square_sizes:
@@ -210,15 +220,17 @@ def main():
             ("Rustata", args.upstream.resolve(), None),
             ("Rustata/MP", args.mp.resolve(), None),
         ]
-    if args.stata_se:
-        for command, version in zip(args.stata_se, ("14.2", "17.0")):
-            exe = shutil.which(command)
-            if exe is None:
-                parser.error(f"Stata executable not found: {command}")
-            builds.append((f"Stata/SE {version}", Path(exe).absolute(), version))
-    use_stata_cases = args.stata_se or args.stata_workloads or args.mp_auto_only
+    stata = [(args.stata17, "17.0")] if args.stata17 else zip(args.stata_se or (), ("14.2", "17.0"))
+    for command, version in stata:
+        exe = shutil.which(command)
+        if exe is None:
+            parser.error(f"Stata executable not found: {command}")
+        builds.append((f"Stata/SE {version}", Path(exe).absolute(), version))
+    use_stata_cases = args.stata_se or args.stata_workloads or args.mp_auto_only or args.stata17
     cases = (stata_workloads if use_stata_cases else workloads)(args.square_sizes)
     limits = [None] if args.mp_auto_only else args.threads
+    if args.stata17:
+        limits = [*limits, None]
     pairs = []
     for case in cases:
         count = args.rounds or (5 if case[0] == "square4096" else 15)
@@ -234,14 +246,22 @@ def main():
             if rd > count:
                 continue
             if args.pin:
-                os.sched_setaffinity(0, cpus[:n])
+                os.sched_setaffinity(0, cpus if n is None else cpus[:n])
             rng.shuffle(builds)
             for label, binary, version in builds:
-                ms, check, actual = run(binary, n, case, version)
+                if version and n != 1:
+                    continue
+                if args.stata17 and n is None:
+                    ms, check, actual = run(binary, n, case, upstream_auto=label == "Rustata")
+                    label += " auto"
+                else:
+                    ms, check, actual = run(binary, n, case, version)
                 reference = checks.setdefault(case[0], check)
                 if not math.isclose(check, reference, rel_tol=1e-12, abs_tol=1e-12):
                     raise ValueError(f"{case[0]}: {check} differs from {reference}")
                 writer.writerow([rd, case[0], actual, label, case[3], f"{ms:.9f}", check])
+                if args.stata17:
+                    sys.stdout.flush()
         sys.stdout.flush()
         print(f"Completed round {rd}/{rounds}", file=sys.stderr)
 

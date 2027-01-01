@@ -2,7 +2,7 @@
 
 ## Four-way comparison
 
-The [README chart](../README.md#regression-benchmarks) compares Stata/SE 14.2 and 17.0 with release builds of [Rustata `263bde6`](https://github.com/AIEconomist/rustata/commit/263bde6a485c85d5d3aa09f1098be95f08e8b825) and [Rustata/MP `0972619`](https://github.com/haphap/rustata-mp/commit/09726194a2d4762ff87607687e0e78db03ea2998). Each entry is the median of three timings in milliseconds on one million observations with 100 regressors. Every thread column lists **Rustata → Rustata/MP**. The Stata columns show single-core timings.
+The [archived four-way chart](https://github.com/haphap/rustata-mp/blob/059d7585d4154bb755b8e15a3489adf6e2cd5f7e/README.md#earlier-four-way-measurements) compares Stata/SE 14.2 and 17.0 with release builds of [Rustata `263bde6`](https://github.com/AIEconomist/rustata/commit/263bde6a485c85d5d3aa09f1098be95f08e8b825) and [Rustata/MP `0972619`](https://github.com/haphap/rustata-mp/commit/09726194a2d4762ff87607687e0e78db03ea2998). Each entry is the median of three timings in milliseconds on one million observations with 100 regressors. Every thread column lists **Rustata → Rustata/MP**. The Stata columns show single-core timings.
 
 | Model | SE 14.2 | SE 17.0 | 1 thread | 8 threads | 16 threads | 32 threads | Auto |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
