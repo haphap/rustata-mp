@@ -3800,7 +3800,15 @@ pub fn expand_design_matrix_borrowed<'a>(
     include_constant: bool,
 ) -> Result<BorrowedDesignMatrix<'a>, SessionError> {
     let caller = Caller::Other;
-    expand_terms(dataset, sample, parsed, equation, include_constant, caller)
+    expand_terms(
+        dataset,
+        sample,
+        parsed,
+        equation,
+        include_constant,
+        caller,
+        None,
+    )
 }
 
 /// Which command expands its terms, where that changes the bases beside single levels.
@@ -3821,8 +3829,16 @@ pub(crate) fn expand_design_matrix_with_bases(
     include_constant: bool,
 ) -> Result<ExpandedDesignMatrix, SessionError> {
     let caller = Caller::ZeroInflated;
-    expand_terms(dataset, sample, parsed, equation, include_constant, caller)
-        .map(BorrowedDesignMatrix::into_owned)
+    expand_terms(
+        dataset,
+        sample,
+        parsed,
+        equation,
+        include_constant,
+        caller,
+        None,
+    )
+    .map(BorrowedDesignMatrix::into_owned)
 }
 
 /// [`expand_design_matrix_borrowed`] for `regress`, which tells `2b.g##i.h` from
@@ -3834,6 +3850,16 @@ pub(crate) fn expand_design_matrix_of_regress<'a>(
     parsed: &ParsedTermList,
     include_constant: bool,
 ) -> Result<BorrowedDesignMatrix<'a>, SessionError> {
+    expand_ols_design(dataset, sample, parsed, include_constant, None)
+}
+
+pub(super) fn expand_ols_design<'a>(
+    dataset: &'a StataDataset,
+    sample: &SampleIndexMap,
+    parsed: &ParsedTermList,
+    include_constant: bool,
+    work: Option<&mut super::ols_design::Work>,
+) -> Result<BorrowedDesignMatrix<'a>, SessionError> {
     expand_terms(
         dataset,
         sample,
@@ -3841,6 +3867,7 @@ pub(crate) fn expand_design_matrix_of_regress<'a>(
         "",
         include_constant,
         Caller::Regress,
+        work,
     )
 }
 
@@ -3851,6 +3878,7 @@ fn expand_terms<'a>(
     equation: &str,
     include_constant: bool,
     caller: Caller,
+    work: Option<&mut super::ols_design::Work>,
 ) -> Result<BorrowedDesignMatrix<'a>, SessionError> {
     let n_rows = sample.n_kept();
     let kept_rows = sample.kept_rows();
@@ -3869,6 +3897,7 @@ fn expand_terms<'a>(
         let cap = parsed.terms.len() + usize::from(include_constant);
         let mut columns = Vec::with_capacity(cap);
         let mut full_columns = Vec::with_capacity(cap);
+        let mut pending = Vec::new();
         let mut seen: HashSet<&str> = HashSet::with_capacity(parsed.terms.len());
         for term in &parsed.terms {
             let FactorAtom::Continuous { var: var_name, .. } = &term.atoms[0] else {
@@ -3902,6 +3931,14 @@ fn expand_terms<'a>(
             };
             let is_duplicate = !seen.insert(var_name.as_str());
             let values = if is_duplicate {
+                DesignColumnView::Zero
+            } else if work.is_some()
+                && all_rows
+                && let Some(var) = dataset.variable(var_name)
+                && let Some(input) = super::ols_design::Packed::finite(var.data())
+            {
+                // Reserve the original stripe position until all workers finish.
+                pending.push((full_columns.len(), input));
                 DesignColumnView::Zero
             } else if let Some(var) = dataset.variable(var_name) {
                 DesignColumnView::from_cow(borrow_finite_column(
@@ -3944,6 +3981,9 @@ fn expand_terms<'a>(
                 perfect_pred_kept_value: 0.0,
             });
             full_columns.push(DesignColumnView::Constant);
+        }
+        if let Some(work) = work {
+            work.fill(&mut full_columns, pending, n_rows)?;
         }
         return Ok(BorrowedDesignMatrix {
             spec: FittedDesignSpec {

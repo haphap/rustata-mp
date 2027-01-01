@@ -19,7 +19,7 @@ use crate::dataset::ts_ops::{is_ts_column_name, with_ts_columns};
 use crate::estimation::design_column::{ColumnRef, DesignColumn, write_centered};
 use crate::estimation::factor::{
     BorrowedDesignMatrix, DesignColumnView, FactorAtom, ParsedTermList, borrow_finite_column,
-    expand_design_matrix_borrowed, expand_design_matrix_of_regress,
+    expand_design_matrix_borrowed, expand_ols_design,
 };
 use crate::estimation::gram::{self, RegressScreen, solve_ols_by_class};
 use crate::estimation::group_numbers::number_rows;
@@ -1552,6 +1552,11 @@ fn exec_regress_from_parts(
         return Err(SessionError::runtime(2000, "no observations"));
     }
 
+    let mut work = if only.is_none() {
+        super::ols_design::Work::take(session, n_rows)
+    } else {
+        None
+    };
     let data = only.as_ref().map_or(session.dataset(), |only| only.data);
     let include_constant = !noconstant;
     // Black-box Stata 19.5: `2b.g##i.h` keeps its cells, as with other commands, under `by` from
@@ -1561,7 +1566,7 @@ fn exec_regress_from_parts(
     let mut expanded = if is_by || is_jackknife || session.in_vce_bootstrap {
         expand_design_matrix_borrowed(data, sample, parsed_rhs, "", include_constant)?
     } else {
-        expand_design_matrix_of_regress(data, sample, parsed_rhs, include_constant)?
+        expand_ols_design(data, sample, parsed_rhs, include_constant, work.as_mut())?
     };
 
     // Borrow dependent variable zero-copy for missing-free `Double` when `all_rows == true`.
@@ -3097,8 +3102,12 @@ fn exec_regress_from_parts(
     }
 
     let design = expanded.spec;
+    let spare = work.map(|work| work.recycle(&mut expanded.full_columns));
     drop(expanded.full_columns);
     drop(y_vals);
+    if let Some(spare) = spare {
+        session.ols_scratch = spare;
+    }
 
     if cancel.is_cancelled() {
         return Err(SessionError::interrupted());

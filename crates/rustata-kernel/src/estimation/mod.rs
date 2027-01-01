@@ -67,6 +67,7 @@ pub mod newey;
 mod nl;
 pub mod nlcom;
 mod normal_rows;
+pub(crate) mod ols_design;
 pub mod ols_direct;
 mod ordered_products;
 pub(crate) use rustata_mata::ordered_sums;

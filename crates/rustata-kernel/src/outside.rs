@@ -197,7 +197,7 @@ mod tests {
     const NEW_FOLDERS: [&str; 3] = ["fs::create_dir", "DirBuilder::new(", "mkdirat("];
 
     /// Functions that change nothing out there, or not for a command that a repetition can run.
-    const OTHERS: [(&str, &str, &str); 5] = [
+    const OTHERS: [(&str, &str, &str); 6] = [
         // The host of a session keeps its transcript when a do-file has ended.
         ("session/transcript.rs", "", ""),
         // The folder goes with the last copy of its session.
@@ -210,6 +210,11 @@ mod tests {
         ("commands/pkg_mirror.rs", "fn open_url(", ".send()"),
         // Of a vector.
         ("mata_host.rs", "fn gather_real(", ".set_len("),
+        (
+            "estimation/ols_design.rs",
+            "fn write_avx2(",
+            "out.set_len(n)",
+        ),
         // `open_plain` asks for them.
         (
             "session/workspace.rs",

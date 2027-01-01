@@ -340,6 +340,10 @@ set mpthreads auto
 
 For large dense real products, workers compute independent blocks of rows. Each dot product uses the upstream SIMD kernel and summation order. Sparse products, missing values and the browser build keep their upstream computation paths. The browser also keeps its original allocation size.
 
+For native `regress` with at least 32,768 rows, a full sample and plain continuous predictors, MP can prepare several columns at once. It widens complete `byte`, `int`, `long` and `float` columns to doubles using AVX2 on supported x86-64 CPUs and scalar conversion elsewhere. Existing `double` columns remain borrowed. The solver keeps its original summation order.
+
+The session can retain up to 1 GiB of empty column buffers across fits. Each regression reads the current data again. Replacing the dataset or setting either thread limit to 1 releases these buffers. An MP limit of 1 disables this preparation step while the upstream solver still follows `set processors`.
+
 For loops with increasing iteration costs, MP supplements the initial timing with a sample three quarters of the way through the remaining iterations. The MP limit applies only to loops newly selected by this estimate.
 
 </details>
