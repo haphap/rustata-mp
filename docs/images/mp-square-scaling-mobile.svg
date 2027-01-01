@@ -32,6 +32,7 @@
     .mid {fill: #f3c6b5}
     .strong {fill: #bd492a}
     .high {fill: #aa2e17}
+    .peak {fill: #781f13}
     .on-red {fill: #fff}
     .on-peach {fill: #662511}
     @media (prefers-color-scheme: dark) {
@@ -73,25 +74,25 @@
   <text class="value on-red" x="246" y="185" text-anchor="middle">6.73×</text>
   <rect class="strong" x="290" y="162" width="80" height="36"/>
   <text class="value on-red" x="330" y="185" text-anchor="middle">7.05×</text>
-  <text class="size" x="15" y="224" text-anchor="start">1023 × 1023</text>
-  <rect class="low" x="122" y="202" width="80" height="36"/>
-  <text class="value" x="162" y="225" text-anchor="middle">0.99×</text>
-  <rect class="strong" x="206" y="202" width="80" height="36"/>
-  <text class="value on-red" x="246" y="225" text-anchor="middle">6.34×</text>
+  <text class="size" x="15" y="224" text-anchor="start">1024 × 1024</text>
+  <rect class="mid" x="122" y="202" width="80" height="36"/>
+  <text class="value on-peach" x="162" y="225" text-anchor="middle">1.21×</text>
+  <rect class="high" x="206" y="202" width="80" height="36"/>
+  <text class="value on-red" x="246" y="225" text-anchor="middle">8.43×</text>
   <rect class="high" x="290" y="202" width="80" height="36"/>
-  <text class="value on-red" x="330" y="225" text-anchor="middle">9.99×</text>
-  <text class="size" x="15" y="264" text-anchor="start">1024 × 1024</text>
+  <text class="value on-red" x="330" y="225" text-anchor="middle">11.83×</text>
+  <text class="size" x="15" y="264" text-anchor="start">2048 × 2048</text>
   <rect class="mid" x="122" y="242" width="80" height="36"/>
-  <text class="value on-peach" x="162" y="265" text-anchor="middle">1.21×</text>
+  <text class="value on-peach" x="162" y="265" text-anchor="middle">1.20×</text>
   <rect class="high" x="206" y="242" width="80" height="36"/>
-  <text class="value on-red" x="246" y="265" text-anchor="middle">8.43×</text>
-  <rect class="high" x="290" y="242" width="80" height="36"/>
-  <text class="value on-red" x="330" y="265" text-anchor="middle">11.83×</text>
-  <text class="size" x="15" y="304" text-anchor="start">1025 × 1025</text>
-  <rect class="low" x="122" y="282" width="80" height="36"/>
-  <text class="value" x="162" y="305" text-anchor="middle">1.00×</text>
-  <rect class="strong" x="206" y="282" width="80" height="36"/>
-  <text class="value on-red" x="246" y="305" text-anchor="middle">5.95×</text>
-  <rect class="high" x="290" y="282" width="80" height="36"/>
-  <text class="value on-red" x="330" y="305" text-anchor="middle">10.03×</text>
+  <text class="value on-red" x="246" y="265" text-anchor="middle">8.61×</text>
+  <rect class="peak" x="290" y="242" width="80" height="36"/>
+  <text class="value on-red" x="330" y="265" text-anchor="middle">16.78×</text>
+  <text class="size" x="15" y="304" text-anchor="start">4096 × 4096</text>
+  <rect class="mid" x="122" y="282" width="80" height="36"/>
+  <text class="value on-peach" x="162" y="305" text-anchor="middle">1.34×</text>
+  <rect class="high" x="206" y="282" width="80" height="36"/>
+  <text class="value on-red" x="246" y="305" text-anchor="middle">9.88×</text>
+  <rect class="peak" x="290" y="282" width="80" height="36"/>
+  <text class="value on-red" x="330" y="305" text-anchor="middle">22.48×</text>
 </svg>

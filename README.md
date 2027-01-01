@@ -40,18 +40,21 @@ The script warms up once, times five products, then checks the sum. Each of 15 r
 </details>
 
 <details>
-<summary><strong>Why did omitting <code>--mp-threads auto</code> change the timing?</strong></summary>
+<summary><strong>Alignment check at 1023, 1024 and 1025 columns</strong></summary>
 
-Both forms select the same scheduling policy. In earlier builds the command line could change where the allocator placed the right-hand matrix. When a row spans a whole number of cache lines, the same starting offset repeats on every row.
+Earlier builds sometimes gave different timings with `--mp-threads auto` and with the option omitted. Both forms select the same policy, but the command line could change the starting address of the right-hand matrix.
 
-A separate eight-thread experiment measured the effect on a 1024 × 1024 product.
+A row of 1024 doubles occupies 8192 bytes, exactly 128 cache lines of 64 bytes each. When the first row starts on a cache line, every row does. Removing or adding one column shifts each successive row by −8 or +8 bytes relative to that boundary. These three widths test sensitivity to alignment with almost the same arithmetic cost.
 
-| Matrix storage | Option omitted | Explicit `auto` |
-| --- | ---: | ---: |
-| Before alignment | 8.80 ms | 7.46 ms |
-| 64-byte alignment | 7.40 ms | 7.43 ms |
+We timed five square products per run at eight threads. The table shows median milliseconds per product across 15 runs.
 
-A longer follow-up with 48 balanced groups and 32 timed products per run measured a **0.33%** difference (95% bootstrap interval −0.40% to +0.83%).
+| Columns | Bytes per row | Before · omitted | Before · `auto` | Aligned · omitted | Aligned · `auto` |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1023 | 8184 | 8.42 | 8.41 | 8.44 | 8.42 |
+| 1024 | 8192 | 8.80 | 7.46 | 7.40 | 7.43 |
+| 1025 | 8200 | 9.11 | 9.05 | 9.11 | 9.13 |
+
+A longer follow-up at 1024 columns with 48 balanced groups and 32 timed products per run measured a **0.33%** difference (95% bootstrap interval −0.40% to +0.83%).
 
 On native builds, dense real matrices with at least 512 elements reserve up to seven extra doubles to align the first element to 64 bytes when space permits. Rows remain contiguous. Widths of 1023 and 1025 doubles saw little benefit. Constructing the inputs alone took about 3–5% longer. Including construction and one 1024 × 1024 product, the eight-thread default went from 15.12 to 13.85 ms.
 
@@ -65,14 +68,14 @@ On native builds, dense real matrices with at least 512 elements reserve up to s
 
 Compare **Rustata** (blue) and **Rustata/MP** (red) at the same limit of **1, 8 or 32 threads**. Both Stata/SE versions used one processor. The separate MP `auto` run allowed up to 32 threads.
 
-For a 1024 × 1024 product, Rustata took **52.22 ms** and MP took **7.93 ms** at 8 threads. At 32 threads they took **53.08 ms** and **5.71 ms**, respectively. The two builds had similar OLS times at 8 threads (0.323 and 0.325 ms).
+Square sizes double from **64 × 64 to 4096 × 4096**. For the largest product at 32 threads, Rustata took **8.45 s** and MP took **0.376 s**. The two builds had similar OLS times at 8 threads (0.323 and 0.325 ms).
 
 <picture>
   <source media="(max-width: 680px)" srcset="docs/images/stata-rustata-threads-mobile.svg">
-  <img src="docs/images/stata-rustata-threads.svg" width="880" alt="Median milliseconds for 16 workloads. Stata/SE 14.2 and 17.0 appear alongside three pairs of Rustata and Rustata/MP timings at 1, 8 and 32 threads, plus a separate Rustata/MP auto run. The full table follows.">
+  <img src="docs/images/stata-rustata-threads.svg" width="880" alt="Median milliseconds for 16 workloads including seven square products from 64 to 4096 per side. Stata/SE 14.2 and 17.0 appear alongside three pairs of Rustata and Rustata/MP timings at 1, 8 and 32 threads, plus a separate Rustata/MP auto run. The full table follows.">
 </picture>
 
-AMD Ryzen 9 7950X · Linux x86-64 · Median milliseconds per operation over 15 rounds · Synthetic data
+AMD Ryzen 9 7950X · Linux x86-64 · Synthetic data · Median milliseconds per operation · 15 rounds, except 5 for 4096 × 4096
 
 **Shorter bars are faster. Each workload has its own scale.** Among single-threaded runs, Stata/SE 17.0 led on square products from 256 × 256 up. MP `auto` beat single-threaded MP on 12 of 16 workloads. The 64 × 64 product, cross-product, prediction and 400-iteration loop took longer with `auto`.
 
@@ -89,9 +92,9 @@ The 1-, 8- and 32-thread columns show **Rustata → Rustata/MP** in milliseconds
 | 128 × 128 | 0.521 | 0.0957 | 0.0760 → 0.0748 | 0.0772 → 0.0191 | 0.0775 → 0.0699 | 0.0695 | 512 |
 | 256 × 256 | 4.031 | 0.625 | 0.665 → 0.658 | 0.686 → 0.112 | 0.694 → 0.207 | 0.204 | 64 |
 | 512 × 512 | 33.08 | 4.667 | 5.777 → 5.644 | 5.951 → 0.849 | 5.957 → 0.823 | 0.812 | 12 |
-| 1023 × 1023 | 255.33 | 30.33 | 56.02 → 56.26 | 56.14 → 8.921 | 56.29 → 5.594 | 5.759 | 3 |
 | 1024 × 1024 | 258.67 | 34.67 | 52.77 → 52.15 | 52.22 → 7.930 | 53.08 → 5.707 | 5.693 | 3 |
-| 1025 × 1025 | 257.67 | 31.33 | 57.29 → 57.05 | 57.48 → 9.590 | 57.81 → 5.648 | 5.806 | 3 |
+| 2048 × 2048 | 2399.0 | 240.00 | 864.94 → 721.44 | 867.04 → 100.68 | 869.13 → 51.79 | 51.54 | 1 |
+| 4096 × 4096 | 23586 | 1779.0 | 8415.7 → 6303.1 | 8450.8 → 855.28 | 8451.7 → 375.96 | 380.53 | 1 |
 | 4096 × 256 · 128 terms | 32.67 | 5.333 | 5.906 → 5.903 | 6.053 → 0.946 | 6.137 → 1.147 | 1.133 | 12 |
 | 256 × 4096 · 128 terms | 33.92 | 5.917 | 9.222 → 7.029 | 9.442 → 1.137 | 9.437 → 1.235 | 1.173 | 12 |
 | 128 × 128 · 8192 terms | 32.75 | 5.750 | 8.506 → 7.352 | 8.586 → 1.237 | 8.621 → 0.782 | 0.778 | 12 |
@@ -111,7 +114,7 @@ Use the [benchmark script](scripts/bench-mp-workloads.py) with the same [Rustata
 
 ```sh
 python3 scripts/bench-mp-workloads.py ./upstream/rustata-cli ./target/release/rustata-cli \
-  --stata-se stata14 stata17 --pin --rounds 15 > one-core.csv
+  --stata-se stata14 stata17 --pin > one-core.csv
 ```
 
 `--stata-se` sets both Rustata builds to one thread and checks the Stata versions, editions and processor counts. On Linux, `--pin` selects the first allowed logical CPU (CPU 0 here). The comparison covers Stata/SE only.
@@ -120,19 +123,20 @@ For the **8- and 32-thread pairs**, `--stata-workloads` selects the same 16 inpu
 
 ```sh
 python3 scripts/bench-mp-workloads.py ./upstream/rustata-cli ./target/release/rustata-cli \
-  --stata-workloads --threads 8 32 --pin --rounds 15 > multi-core.csv
+  --stata-workloads --threads 8 32 --pin > multi-core.csv
 ```
 
-For **MP auto**, the script passes `--mp-threads auto`, leaves `--threads` unset and clears thread overrides from the environment. It verifies the MP setting and records the detected thread limit. All 240 runs reported 32 here.
+For **MP auto**, the script passes `--mp-threads auto`, leaves `--threads` unset and clears thread overrides from the environment. It verifies the MP setting and records the detected thread limit. All 230 runs reported 32 here.
 
 ```sh
-python3 scripts/bench-mp-workloads.py --mp-auto-only ./target/release/rustata-cli \
-  --rounds 15 > mp-auto.csv
+python3 scripts/bench-mp-workloads.py --mp-auto-only ./target/release/rustata-cli > mp-auto.csv
 ```
 
-The **2,160 measurements** came from three separate batches using the same inputs and repeat counts. We kept the 960 single-thread and 240 MP auto measurements and added 960 at 8 and 32 threads. Each round shuffled workload and thread combinations. For each pair, the two Rustata builds ran back to back in random order.
+The **2,070 measurements** cover nine configurations. We kept the original runs for the 14 unchanged workloads. We measured 2048 and 4096 separately, shuffling the order of thread limits and programs within each round. The 4096 case uses five rounds because a single product can take tens of seconds. All others use 15. Use `--rounds N` to override the count for every workload.
 
-Each measurement used a fresh process and one warm-up. We timed repeated commands, excluding startup, input generation, warm-up and checksums. We divided elapsed time by the repeat count and took the median across 15 rounds. Batching reduces the effect of Stata's millisecond timer resolution. This comparison times three 1024 × 1024 products per run. The [first chart](#mata-matrix-multiplication-benchmarks) times five in a separate experiment.
+Each fresh process warmed up once. The timer covered only the repeated commands. We divided by the repeat count and took the median across rounds. The 2048 and 4096 cases time one product per run. The 1024 case times three, compared with five in the [first chart](#mata-matrix-multiplication-benchmarks).
+
+To run just the two largest sizes, append `--square-sizes 2048 4096` before the output redirection. Use `--square-sizes 1023 1024 1025` to examine neighboring widths.
 
 </details>
 
@@ -144,14 +148,16 @@ We compared upstream Rustata with the aligned MP build at the same thread limit.
 
 ### Square matrices
 
-Increasing the thread limit helped larger products. At 256 × 256, MP took **0.117 ms with 8 threads** and **0.212 ms with 32**. At 1025 × 1025, the order reversed. MP took **9.62 ms with 8 threads** and **5.72 ms with 32**.
+Doubling the side length quadruples the number of output cells and doubles the terms per cell. At 256 × 256, MP took **0.117 ms with 8 threads** and **0.212 ms with 32**. At 4096 × 4096, MP took **855.3 ms with 8 threads** and **376.0 ms with 32**.
 
 <picture>
   <source media="(max-width: 600px)" srcset="docs/images/mp-square-scaling-mobile.svg">
-  <img src="docs/images/mp-square-scaling.svg" width="880" alt="Speedup over upstream at 1, 8 and 32 threads. The 64 × 64 case stayed near 1×. At 256 × 256 the ratios were 1.02×, 5.93× and 3.31×. At 1024 × 1024 they were 1.21×, 8.43× and 11.83×.">
+  <img src="docs/images/mp-square-scaling.svg" width="880" alt="Speedup over upstream at 1, 8 and 32 threads. The 64 × 64 case stayed near 1×. At 256 × 256 the ratios were 1.02×, 5.93× and 3.31×. At 4096 × 4096 they were 1.34×, 9.88× and 22.48×.">
 </picture>
 
-The 1024 × 1024 row repeats the [original benchmark](#mata-matrix-multiplication-benchmarks). Each cell compares two builds at the thread limit shown above it.
+The 1024 row uses the [original five-product benchmark](#mata-matrix-multiplication-benchmarks). The 2048 and 4096 rows use the same measurements as the [four-way comparison](#stata-14-and-17-vs-rustata-and-rustatamp). Medians cover 15 rounds for each size except 4096, which uses five.
+
+All seven row widths here are multiples of 64 bytes. The alignment check above shows how nearby widths can change timings even when the arithmetic count barely changes.
 
 ### Matrix shapes
 
@@ -186,8 +192,8 @@ Median milliseconds per operation, **Rustata → Rustata/MP**. Ratios in the fig
 | 128 × 128 | 0.0782 → 0.0769 | 0.0776 → 0.0201 | 0.0789 → 0.0741 |
 | 256 × 256 | 0.691 → 0.675 | 0.696 → 0.117 | 0.700 → 0.212 |
 | 512 × 512 | 5.833 → 5.791 | 5.996 → 0.890 | 6.000 → 0.851 |
-| 1023 × 1023 | 55.904 → 56.191 | 56.333 → 8.888 | 56.422 → 5.645 |
-| 1025 × 1025 | 57.377 → 57.614 | 57.234 → 9.623 | 57.326 → 5.716 |
+| 2048 × 2048 | 864.94 → 721.44 | 867.04 → 100.68 | 869.13 → 51.79 |
+| 4096 × 4096 | 8415.7 → 6303.1 | 8450.8 → 855.28 | 8451.7 → 375.96 |
 | 4096 × 256 · 128 terms | 6.049 → 5.948 | 6.275 → 1.033 | 6.241 → 1.235 |
 | 256 × 4096 · 128 terms | 9.217 → 7.220 | 9.569 → 1.211 | 9.458 → 1.347 |
 | 128 × 128 · 8192 terms | 8.513 → 7.386 | 8.605 → 1.231 | 8.705 → 0.791 |
@@ -207,12 +213,12 @@ Use the [Python 3 benchmark script](scripts/bench-mp-workloads.py) with the [ups
 
 ```sh
 python3 scripts/bench-mp-workloads.py ./upstream/rustata-cli ./target/release/rustata-cli \
-  --threads 1 8 32 --rounds 15 --pin > timings.csv
+  --threads 1 8 32 --pin > timings.csv
 ```
 
 Use thread counts available on your machine. On Linux, `--pin` selects the first N allowed logical CPUs. Omit it on other systems. We used the same Ryzen 9 7950X and CPU placement as the first chart. MP used its default automatic scheduling.
 
-The 15 workloads, three thread limits, two builds and 15 rounds produced **1,350 timings**. Each round shuffled the workload and thread combinations. The two builds ran back to back in random order, each in a fresh process. The script warmed up once and timed repeated operations. Setup, warm-up and checksum checks were outside the timer. The script writes the repeat count, mean milliseconds per operation and checksum for every run to the output CSV.
+The 15 workloads, three thread limits and two builds produced **1,290 timings**, including the shared 2048 and 4096 results. We shuffled workload and thread combinations and ran the two builds in random order. The CSV records the repeat count, mean milliseconds per operation and checksum for each fresh process. Setup, warm-up and checksum checks were outside the timer.
 
 </details>
 
@@ -273,9 +279,9 @@ For loops with increasing iteration costs, MP supplements the initial timing wit
 
 ## Numerical checks
 
-**Four-way comparison.** We checked 6,165,517 output values per configuration separately from the timings. Rustata and Rustata/MP matched bit for bit at 1, 8 and 32 threads and in the separate MP `auto` run. Against each Stata/SE version, **15 of 16 workloads matched bit for bit and all 16 passed the tolerance below**. Only the three OLS coefficients differed. The maximum normalized error was 4.27 × 10⁻¹⁴.
+**Four-way comparison.** We checked 25,039,883 output values per configuration separately from the timings. Rustata and Rustata/MP matched bit for bit at 1, 8 and 32 threads and in the separate MP `auto` run. Against each Stata/SE version, **15 of 16 workloads matched bit for bit and all 16 passed the tolerance below**. Both new sizes also matched an independent integer calculation in every cell. Only the three OLS coefficients differed. The maximum normalized error was 4.27 × 10⁻¹⁴.
 
-**Additional workloads.** In separate checks of the [15 additional workloads](#15-more-workloads), upstream and MP produced identical output bits at all three thread limits. We checked 5,116,941 values per configuration, including full result matrices, loop totals, sorted IDs and keys, and all three OLS coefficients. Against both Stata 14 and Stata 17, 14 of 15 workloads matched bit for bit. Only the OLS coefficients differed, with a maximum normalized error below 4.28 × 10⁻¹⁴.
+**Additional workloads.** In separate checks of the [15 additional workloads](#15-more-workloads), upstream and MP produced identical output bits at all three thread limits. We checked 23,991,307 values per configuration, including full result matrices, loop totals, sorted IDs and keys, and all three OLS coefficients. Against both Stata 14 and Stata 17, 14 of 15 workloads matched bit for bit. Only the OLS coefficients differed, with a maximum normalized error below 4.28 × 10⁻¹⁴.
 
 **Matrix test suite.** The two MP builds immediately before and after alignment produced **bit-for-bit identical results** across 43 synthetic cases. We compared 5,899,418 output values per configuration at 1, 8 and 32 threads, with the MP option omitted and with explicit `auto`.
 

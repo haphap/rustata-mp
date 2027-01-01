@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 1905" width="390" height="1905" role="img" aria-labelledby="title desc">
   <title id="title">Stata/SE, Rustata and Rustata/MP · median milliseconds per operation</title>
-  <desc id="desc">Stata/SE 14.2 and 17.0 each use one processor. Compare Rustata and Rustata/MP with limits of 1, 8 and 32 threads. Only Rustata/MP has the extra auto result, with up to 32 threads. Each workload uses its own scale. Shorter bars mean less time. A text table follows in the README.</desc>
+  <desc id="desc">Stata/SE 14.2 and 17.0 each use one processor. Compare Rustata and Rustata/MP with limits of 1, 8 and 32 threads. Only Rustata/MP has the extra auto result, with up to 32 threads. Matrix sides double from 64 to 4096. Each workload uses its own scale. The 4096 square uses five rounds and other workloads use fifteen. Shorter bars mean less time. A text table follows in the README.</desc>
   <style>
     text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #1b1b19 }
     .paper { fill: #fbfaf6 }
@@ -35,7 +35,7 @@
   <text class="head" x="11" y="21" text-anchor="start">Median milliseconds per operation</text>
   <text class="note" x="11" y="41" text-anchor="start">Stata/SE uses one processor. MP auto allows up to 32.</text>
   <rect class="group" x="0" y="55" width="390" height="33"/>
-  <text class="head" x="11" y="77" text-anchor="start">Square products</text>
+  <text class="head" x="11" y="77" text-anchor="start">Square products · 64 to 4096</text>
   <rect class="shade" x="0" y="88" width="390" height="30"/>
   <text class="name" x="11" y="107" text-anchor="start">64 × 64</text>
   <text class="label s14" x="155" y="106" text-anchor="middle">SE 14.2</text>
@@ -193,122 +193,122 @@
   <rect class="track" x="321" y="510" width="53" height="4"/>
   <rect class="auto" x="321" y="510" width="1.3" height="4"/>
   <rect class="shade" x="0" y="524" width="390" height="30"/>
-  <text class="name" x="11" y="543" text-anchor="start">1023 × 1023</text>
+  <text class="name" x="11" y="543" text-anchor="start">1024 × 1024</text>
   <text class="label s14" x="155" y="542" text-anchor="middle">SE 14.2</text>
-  <text class="ms s14" x="216" y="539" text-anchor="middle">255.33</text>
+  <text class="ms s14" x="216" y="539" text-anchor="middle">258.67</text>
   <rect class="track" x="190" y="544" width="53" height="4"/>
   <rect class="s14" x="190" y="544" width="53.0" height="4"/>
   <text class="label s17" x="283" y="542" text-anchor="middle">SE 17.0</text>
-  <text class="ms s17" x="344" y="539" text-anchor="middle">30.33</text>
+  <text class="ms s17" x="344" y="539" text-anchor="middle">34.67</text>
   <rect class="track" x="318" y="544" width="53" height="4"/>
-  <rect class="s17" x="318" y="544" width="6.296" height="4"/>
+  <rect class="s17" x="318" y="544" width="7.103" height="4"/>
   <text class="note" x="11" y="571" text-anchor="start">Threads</text>
   <text class="label rust" x="11" y="592" text-anchor="start">Rustata</text>
   <text class="label mp" x="11" y="617" text-anchor="start">Rustata/MP</text>
   <text class="label" x="131" y="571" text-anchor="middle">1</text>
-  <text class="ms rust" x="131" y="589" text-anchor="middle">56.02</text>
+  <text class="ms rust" x="131" y="589" text-anchor="middle">52.77</text>
   <rect class="track" x="105" y="594" width="53" height="4"/>
-  <rect class="rust" x="105" y="594" width="11.628" height="4"/>
-  <text class="ms mp" x="131" y="614" text-anchor="middle">56.26</text>
+  <rect class="rust" x="105" y="594" width="10.813" height="4"/>
+  <text class="ms mp" x="131" y="614" text-anchor="middle">52.15</text>
   <rect class="track" x="105" y="619" width="53" height="4"/>
-  <rect class="mp" x="105" y="619" width="11.678" height="4"/>
+  <rect class="mp" x="105" y="619" width="10.685" height="4"/>
   <text class="label" x="203" y="571" text-anchor="middle">8</text>
-  <text class="ms rust" x="203" y="589" text-anchor="middle">56.14</text>
+  <text class="ms rust" x="203" y="589" text-anchor="middle">52.22</text>
   <rect class="track" x="177" y="594" width="53" height="4"/>
-  <rect class="rust" x="177" y="594" width="11.652" height="4"/>
-  <text class="ms mp" x="203" y="614" text-anchor="middle">8.921</text>
+  <rect class="rust" x="177" y="594" width="10.7" height="4"/>
+  <text class="ms mp" x="203" y="614" text-anchor="middle">7.930</text>
   <rect class="track" x="177" y="619" width="53" height="4"/>
-  <rect class="mp" x="177" y="619" width="1.852" height="4"/>
+  <rect class="mp" x="177" y="619" width="1.625" height="4"/>
   <text class="label" x="275" y="571" text-anchor="middle">32</text>
-  <text class="ms rust" x="275" y="589" text-anchor="middle">56.29</text>
+  <text class="ms rust" x="275" y="589" text-anchor="middle">53.08</text>
   <rect class="track" x="249" y="594" width="53" height="4"/>
-  <rect class="rust" x="249" y="594" width="11.683" height="4"/>
-  <text class="ms mp" x="275" y="614" text-anchor="middle">5.594</text>
+  <rect class="rust" x="249" y="594" width="10.876" height="4"/>
+  <text class="ms mp" x="275" y="614" text-anchor="middle">5.707</text>
   <rect class="track" x="249" y="619" width="53" height="4"/>
-  <rect class="mp" x="249" y="619" width="1.161" height="4"/>
+  <rect class="mp" x="249" y="619" width="1.169" height="4"/>
   <text class="label" x="347" y="571" text-anchor="middle">auto</text>
   <text class="note" x="347" y="591" text-anchor="middle">—</text>
-  <text class="ms auto" x="347" y="614" text-anchor="middle">5.759</text>
+  <text class="ms auto" x="347" y="614" text-anchor="middle">5.693</text>
   <rect class="track" x="321" y="619" width="53" height="4"/>
-  <rect class="auto" x="321" y="619" width="1.195" height="4"/>
+  <rect class="auto" x="321" y="619" width="1.167" height="4"/>
   <rect class="shade" x="0" y="633" width="390" height="30"/>
-  <text class="name" x="11" y="652" text-anchor="start">1024 × 1024</text>
+  <text class="name" x="11" y="652" text-anchor="start">2048 × 2048</text>
   <text class="label s14" x="155" y="651" text-anchor="middle">SE 14.2</text>
-  <text class="ms s14" x="216" y="648" text-anchor="middle">258.67</text>
+  <text class="ms s14" x="216" y="648" text-anchor="middle">2399.0</text>
   <rect class="track" x="190" y="653" width="53" height="4"/>
   <rect class="s14" x="190" y="653" width="53.0" height="4"/>
   <text class="label s17" x="283" y="651" text-anchor="middle">SE 17.0</text>
-  <text class="ms s17" x="344" y="648" text-anchor="middle">34.67</text>
+  <text class="ms s17" x="344" y="648" text-anchor="middle">240.00</text>
   <rect class="track" x="318" y="653" width="53" height="4"/>
-  <rect class="s17" x="318" y="653" width="7.103" height="4"/>
+  <rect class="s17" x="318" y="653" width="5.302" height="4"/>
   <text class="note" x="11" y="680" text-anchor="start">Threads</text>
   <text class="label rust" x="11" y="701" text-anchor="start">Rustata</text>
   <text class="label mp" x="11" y="726" text-anchor="start">Rustata/MP</text>
   <text class="label" x="131" y="680" text-anchor="middle">1</text>
-  <text class="ms rust" x="131" y="698" text-anchor="middle">52.77</text>
+  <text class="ms rust" x="131" y="698" text-anchor="middle">864.94</text>
   <rect class="track" x="105" y="703" width="53" height="4"/>
-  <rect class="rust" x="105" y="703" width="10.813" height="4"/>
-  <text class="ms mp" x="131" y="723" text-anchor="middle">52.15</text>
+  <rect class="rust" x="105" y="703" width="19.109" height="4"/>
+  <text class="ms mp" x="131" y="723" text-anchor="middle">721.44</text>
   <rect class="track" x="105" y="728" width="53" height="4"/>
-  <rect class="mp" x="105" y="728" width="10.685" height="4"/>
+  <rect class="mp" x="105" y="728" width="15.939" height="4"/>
   <text class="label" x="203" y="680" text-anchor="middle">8</text>
-  <text class="ms rust" x="203" y="698" text-anchor="middle">52.22</text>
+  <text class="ms rust" x="203" y="698" text-anchor="middle">867.04</text>
   <rect class="track" x="177" y="703" width="53" height="4"/>
-  <rect class="rust" x="177" y="703" width="10.7" height="4"/>
-  <text class="ms mp" x="203" y="723" text-anchor="middle">7.930</text>
+  <rect class="rust" x="177" y="703" width="19.155" height="4"/>
+  <text class="ms mp" x="203" y="723" text-anchor="middle">100.68</text>
   <rect class="track" x="177" y="728" width="53" height="4"/>
-  <rect class="mp" x="177" y="728" width="1.625" height="4"/>
+  <rect class="mp" x="177" y="728" width="2.224" height="4"/>
   <text class="label" x="275" y="680" text-anchor="middle">32</text>
-  <text class="ms rust" x="275" y="698" text-anchor="middle">53.08</text>
+  <text class="ms rust" x="275" y="698" text-anchor="middle">869.13</text>
   <rect class="track" x="249" y="703" width="53" height="4"/>
-  <rect class="rust" x="249" y="703" width="10.876" height="4"/>
-  <text class="ms mp" x="275" y="723" text-anchor="middle">5.707</text>
+  <rect class="rust" x="249" y="703" width="19.201" height="4"/>
+  <text class="ms mp" x="275" y="723" text-anchor="middle">51.79</text>
   <rect class="track" x="249" y="728" width="53" height="4"/>
-  <rect class="mp" x="249" y="728" width="1.169" height="4"/>
+  <rect class="mp" x="249" y="728" width="1.144" height="4"/>
   <text class="label" x="347" y="680" text-anchor="middle">auto</text>
   <text class="note" x="347" y="700" text-anchor="middle">—</text>
-  <text class="ms auto" x="347" y="723" text-anchor="middle">5.693</text>
+  <text class="ms auto" x="347" y="723" text-anchor="middle">51.54</text>
   <rect class="track" x="321" y="728" width="53" height="4"/>
-  <rect class="auto" x="321" y="728" width="1.167" height="4"/>
+  <rect class="auto" x="321" y="728" width="1.139" height="4"/>
   <rect class="shade" x="0" y="742" width="390" height="30"/>
-  <text class="name" x="11" y="761" text-anchor="start">1025 × 1025</text>
+  <text class="name" x="11" y="761" text-anchor="start">4096 × 4096</text>
   <text class="label s14" x="155" y="760" text-anchor="middle">SE 14.2</text>
-  <text class="ms s14" x="216" y="757" text-anchor="middle">257.67</text>
+  <text class="ms s14" x="216" y="757" text-anchor="middle">23586</text>
   <rect class="track" x="190" y="762" width="53" height="4"/>
   <rect class="s14" x="190" y="762" width="53.0" height="4"/>
   <text class="label s17" x="283" y="760" text-anchor="middle">SE 17.0</text>
-  <text class="ms s17" x="344" y="757" text-anchor="middle">31.33</text>
+  <text class="ms s17" x="344" y="757" text-anchor="middle">1779.0</text>
   <rect class="track" x="318" y="762" width="53" height="4"/>
-  <rect class="s17" x="318" y="762" width="6.445" height="4"/>
+  <rect class="s17" x="318" y="762" width="3.998" height="4"/>
   <text class="note" x="11" y="789" text-anchor="start">Threads</text>
   <text class="label rust" x="11" y="810" text-anchor="start">Rustata</text>
   <text class="label mp" x="11" y="835" text-anchor="start">Rustata/MP</text>
   <text class="label" x="131" y="789" text-anchor="middle">1</text>
-  <text class="ms rust" x="131" y="807" text-anchor="middle">57.29</text>
+  <text class="ms rust" x="131" y="807" text-anchor="middle">8415.7</text>
   <rect class="track" x="105" y="812" width="53" height="4"/>
-  <rect class="rust" x="105" y="812" width="11.785" height="4"/>
-  <text class="ms mp" x="131" y="832" text-anchor="middle">57.05</text>
+  <rect class="rust" x="105" y="812" width="18.911" height="4"/>
+  <text class="ms mp" x="131" y="832" text-anchor="middle">6303.1</text>
   <rect class="track" x="105" y="837" width="53" height="4"/>
-  <rect class="mp" x="105" y="837" width="11.734" height="4"/>
+  <rect class="mp" x="105" y="837" width="14.164" height="4"/>
   <text class="label" x="203" y="789" text-anchor="middle">8</text>
-  <text class="ms rust" x="203" y="807" text-anchor="middle">57.48</text>
+  <text class="ms rust" x="203" y="807" text-anchor="middle">8450.8</text>
   <rect class="track" x="177" y="812" width="53" height="4"/>
-  <rect class="rust" x="177" y="812" width="11.823" height="4"/>
-  <text class="ms mp" x="203" y="832" text-anchor="middle">9.590</text>
+  <rect class="rust" x="177" y="812" width="18.99" height="4"/>
+  <text class="ms mp" x="203" y="832" text-anchor="middle">855.28</text>
   <rect class="track" x="177" y="837" width="53" height="4"/>
-  <rect class="mp" x="177" y="837" width="1.973" height="4"/>
+  <rect class="mp" x="177" y="837" width="1.922" height="4"/>
   <text class="label" x="275" y="789" text-anchor="middle">32</text>
-  <text class="ms rust" x="275" y="807" text-anchor="middle">57.81</text>
+  <text class="ms rust" x="275" y="807" text-anchor="middle">8451.7</text>
   <rect class="track" x="249" y="812" width="53" height="4"/>
-  <rect class="rust" x="249" y="812" width="11.892" height="4"/>
-  <text class="ms mp" x="275" y="832" text-anchor="middle">5.648</text>
+  <rect class="rust" x="249" y="812" width="18.992" height="4"/>
+  <text class="ms mp" x="275" y="832" text-anchor="middle">375.96</text>
   <rect class="track" x="249" y="837" width="53" height="4"/>
-  <rect class="mp" x="249" y="837" width="1.162" height="4"/>
+  <rect class="mp" x="249" y="837" width="0.845" height="4"/>
   <text class="label" x="347" y="789" text-anchor="middle">auto</text>
   <text class="note" x="347" y="809" text-anchor="middle">—</text>
-  <text class="ms auto" x="347" y="832" text-anchor="middle">5.806</text>
+  <text class="ms auto" x="347" y="832" text-anchor="middle">380.53</text>
   <rect class="track" x="321" y="837" width="53" height="4"/>
-  <rect class="auto" x="321" y="837" width="1.194" height="4"/>
+  <rect class="auto" x="321" y="837" width="0.855" height="4"/>
   <rect class="group" x="0" y="851" width="390" height="33"/>
   <text class="head" x="11" y="873" text-anchor="start">Other products · output shape</text>
   <rect class="shade" x="0" y="884" width="390" height="30"/>

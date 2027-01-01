@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 907" width="880" height="907" role="img" aria-labelledby="title desc">
   <title id="title">Stata/SE, Rustata and Rustata/MP · median milliseconds per operation</title>
-  <desc id="desc">Stata/SE 14.2 and 17.0 each use one processor. Compare Rustata and Rustata/MP with limits of 1, 8 and 32 threads. Only Rustata/MP has the extra auto result, with up to 32 threads. Each workload uses its own scale. Shorter bars mean less time. A text table follows in the README.</desc>
+  <desc id="desc">Stata/SE 14.2 and 17.0 each use one processor. Compare Rustata and Rustata/MP with limits of 1, 8 and 32 threads. Only Rustata/MP has the extra auto result, with up to 32 threads. Matrix sides double from 64 to 4096. Each workload uses its own scale. The 4096 square uses five rounds and other workloads use fifteen. Shorter bars mean less time. A text table follows in the README.</desc>
   <style>
     text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #1b1b19 }
     .paper { fill: #fbfaf6 }
@@ -52,7 +52,7 @@
   <text class="head mp" x="747" y="53" text-anchor="middle">MP</text>
   <text class="head auto" x="835" y="53" text-anchor="middle">MP ≤32</text>
   <rect class="group" x="0" y="72" width="880" height="36"/>
-  <text class="head" x="15" y="95" text-anchor="start">Square products</text>
+  <text class="head" x="15" y="95" text-anchor="start">Square products · doubling the side length from 64 to 4096</text>
   <text class="name" x="15" y="134" text-anchor="start">64 × 64</text>
   <text class="ms s14" x="171" y="128" text-anchor="middle">0.0723</text>
   <rect class="track" x="140" y="133" width="62" height="5"/>
@@ -165,90 +165,90 @@
   <text class="ms auto" x="835" y="263" text-anchor="middle">0.812</text>
   <rect class="track" x="804" y="268" width="62" height="5"/>
   <rect class="auto" x="804" y="268" width="1.521" height="5"/>
-  <text class="name" x="15" y="314" text-anchor="start">1023 × 1023</text>
-  <text class="ms s14" x="171" y="308" text-anchor="middle">255.33</text>
+  <text class="name" x="15" y="314" text-anchor="start">1024 × 1024</text>
+  <text class="ms s14" x="171" y="308" text-anchor="middle">258.67</text>
   <rect class="track" x="140" y="313" width="62" height="5"/>
   <rect class="s14" x="140" y="313" width="62.0" height="5"/>
-  <text class="ms s17" x="249" y="308" text-anchor="middle">30.33</text>
+  <text class="ms s17" x="249" y="308" text-anchor="middle">34.67</text>
   <rect class="track" x="218" y="313" width="62" height="5"/>
-  <rect class="s17" x="218" y="313" width="7.366" height="5"/>
-  <text class="ms rust" x="337" y="308" text-anchor="middle">56.02</text>
+  <rect class="s17" x="218" y="313" width="8.309" height="5"/>
+  <text class="ms rust" x="337" y="308" text-anchor="middle">52.77</text>
   <rect class="track" x="306" y="313" width="62" height="5"/>
-  <rect class="rust" x="306" y="313" width="13.603" height="5"/>
-  <text class="ms mp" x="415" y="308" text-anchor="middle">56.26</text>
+  <rect class="rust" x="306" y="313" width="12.649" height="5"/>
+  <text class="ms mp" x="415" y="308" text-anchor="middle">52.15</text>
   <rect class="track" x="384" y="313" width="62" height="5"/>
-  <rect class="mp" x="384" y="313" width="13.662" height="5"/>
-  <text class="ms rust" x="503" y="308" text-anchor="middle">56.14</text>
+  <rect class="mp" x="384" y="313" width="12.499" height="5"/>
+  <text class="ms rust" x="503" y="308" text-anchor="middle">52.22</text>
   <rect class="track" x="472" y="313" width="62" height="5"/>
-  <rect class="rust" x="472" y="313" width="13.631" height="5"/>
-  <text class="ms mp" x="581" y="308" text-anchor="middle">8.921</text>
+  <rect class="rust" x="472" y="313" width="12.516" height="5"/>
+  <text class="ms mp" x="581" y="308" text-anchor="middle">7.930</text>
   <rect class="track" x="550" y="313" width="62" height="5"/>
-  <rect class="mp" x="550" y="313" width="2.166" height="5"/>
-  <text class="ms rust" x="669" y="308" text-anchor="middle">56.29</text>
+  <rect class="mp" x="550" y="313" width="1.901" height="5"/>
+  <text class="ms rust" x="669" y="308" text-anchor="middle">53.08</text>
   <rect class="track" x="638" y="313" width="62" height="5"/>
-  <rect class="rust" x="638" y="313" width="13.667" height="5"/>
-  <text class="ms mp" x="747" y="308" text-anchor="middle">5.594</text>
+  <rect class="rust" x="638" y="313" width="12.723" height="5"/>
+  <text class="ms mp" x="747" y="308" text-anchor="middle">5.707</text>
   <rect class="track" x="716" y="313" width="62" height="5"/>
-  <rect class="mp" x="716" y="313" width="1.358" height="5"/>
-  <text class="ms auto" x="835" y="308" text-anchor="middle">5.759</text>
+  <rect class="mp" x="716" y="313" width="1.368" height="5"/>
+  <text class="ms auto" x="835" y="308" text-anchor="middle">5.693</text>
   <rect class="track" x="804" y="313" width="62" height="5"/>
-  <rect class="auto" x="804" y="313" width="1.398" height="5"/>
-  <text class="name" x="15" y="359" text-anchor="start">1024 × 1024</text>
-  <text class="ms s14" x="171" y="353" text-anchor="middle">258.67</text>
+  <rect class="auto" x="804" y="313" width="1.365" height="5"/>
+  <text class="name" x="15" y="359" text-anchor="start">2048 × 2048</text>
+  <text class="ms s14" x="171" y="353" text-anchor="middle">2399.0</text>
   <rect class="track" x="140" y="358" width="62" height="5"/>
   <rect class="s14" x="140" y="358" width="62.0" height="5"/>
-  <text class="ms s17" x="249" y="353" text-anchor="middle">34.67</text>
+  <text class="ms s17" x="249" y="353" text-anchor="middle">240.00</text>
   <rect class="track" x="218" y="358" width="62" height="5"/>
-  <rect class="s17" x="218" y="358" width="8.309" height="5"/>
-  <text class="ms rust" x="337" y="353" text-anchor="middle">52.77</text>
+  <rect class="s17" x="218" y="358" width="6.203" height="5"/>
+  <text class="ms rust" x="337" y="353" text-anchor="middle">864.94</text>
   <rect class="track" x="306" y="358" width="62" height="5"/>
-  <rect class="rust" x="306" y="358" width="12.649" height="5"/>
-  <text class="ms mp" x="415" y="353" text-anchor="middle">52.15</text>
+  <rect class="rust" x="306" y="358" width="22.354" height="5"/>
+  <text class="ms mp" x="415" y="353" text-anchor="middle">721.44</text>
   <rect class="track" x="384" y="358" width="62" height="5"/>
-  <rect class="mp" x="384" y="358" width="12.499" height="5"/>
-  <text class="ms rust" x="503" y="353" text-anchor="middle">52.22</text>
+  <rect class="mp" x="384" y="358" width="18.645" height="5"/>
+  <text class="ms rust" x="503" y="353" text-anchor="middle">867.04</text>
   <rect class="track" x="472" y="358" width="62" height="5"/>
-  <rect class="rust" x="472" y="358" width="12.516" height="5"/>
-  <text class="ms mp" x="581" y="353" text-anchor="middle">7.930</text>
+  <rect class="rust" x="472" y="358" width="22.408" height="5"/>
+  <text class="ms mp" x="581" y="353" text-anchor="middle">100.68</text>
   <rect class="track" x="550" y="358" width="62" height="5"/>
-  <rect class="mp" x="550" y="358" width="1.901" height="5"/>
-  <text class="ms rust" x="669" y="353" text-anchor="middle">53.08</text>
+  <rect class="mp" x="550" y="358" width="2.602" height="5"/>
+  <text class="ms rust" x="669" y="353" text-anchor="middle">869.13</text>
   <rect class="track" x="638" y="358" width="62" height="5"/>
-  <rect class="rust" x="638" y="358" width="12.723" height="5"/>
-  <text class="ms mp" x="747" y="353" text-anchor="middle">5.707</text>
+  <rect class="rust" x="638" y="358" width="22.462" height="5"/>
+  <text class="ms mp" x="747" y="353" text-anchor="middle">51.79</text>
   <rect class="track" x="716" y="358" width="62" height="5"/>
-  <rect class="mp" x="716" y="358" width="1.368" height="5"/>
-  <text class="ms auto" x="835" y="353" text-anchor="middle">5.693</text>
+  <rect class="mp" x="716" y="358" width="1.339" height="5"/>
+  <text class="ms auto" x="835" y="353" text-anchor="middle">51.54</text>
   <rect class="track" x="804" y="358" width="62" height="5"/>
-  <rect class="auto" x="804" y="358" width="1.365" height="5"/>
-  <text class="name" x="15" y="404" text-anchor="start">1025 × 1025</text>
-  <text class="ms s14" x="171" y="398" text-anchor="middle">257.67</text>
+  <rect class="auto" x="804" y="358" width="1.332" height="5"/>
+  <text class="name" x="15" y="404" text-anchor="start">4096 × 4096</text>
+  <text class="ms s14" x="171" y="398" text-anchor="middle">23586</text>
   <rect class="track" x="140" y="403" width="62" height="5"/>
   <rect class="s14" x="140" y="403" width="62.0" height="5"/>
-  <text class="ms s17" x="249" y="398" text-anchor="middle">31.33</text>
+  <text class="ms s17" x="249" y="398" text-anchor="middle">1779.0</text>
   <rect class="track" x="218" y="403" width="62" height="5"/>
-  <rect class="s17" x="218" y="403" width="7.539" height="5"/>
-  <text class="ms rust" x="337" y="398" text-anchor="middle">57.29</text>
+  <rect class="s17" x="218" y="403" width="4.676" height="5"/>
+  <text class="ms rust" x="337" y="398" text-anchor="middle">8415.7</text>
   <rect class="track" x="306" y="403" width="62" height="5"/>
-  <rect class="rust" x="306" y="403" width="13.786" height="5"/>
-  <text class="ms mp" x="415" y="398" text-anchor="middle">57.05</text>
+  <rect class="rust" x="306" y="403" width="22.122" height="5"/>
+  <text class="ms mp" x="415" y="398" text-anchor="middle">6303.1</text>
   <rect class="track" x="384" y="403" width="62" height="5"/>
-  <rect class="mp" x="384" y="403" width="13.726" height="5"/>
-  <text class="ms rust" x="503" y="398" text-anchor="middle">57.48</text>
+  <rect class="mp" x="384" y="403" width="16.569" height="5"/>
+  <text class="ms rust" x="503" y="398" text-anchor="middle">8450.8</text>
   <rect class="track" x="472" y="403" width="62" height="5"/>
-  <rect class="rust" x="472" y="403" width="13.831" height="5"/>
-  <text class="ms mp" x="581" y="398" text-anchor="middle">9.590</text>
+  <rect class="rust" x="472" y="403" width="22.215" height="5"/>
+  <text class="ms mp" x="581" y="398" text-anchor="middle">855.28</text>
   <rect class="track" x="550" y="403" width="62" height="5"/>
-  <rect class="mp" x="550" y="403" width="2.307" height="5"/>
-  <text class="ms rust" x="669" y="398" text-anchor="middle">57.81</text>
+  <rect class="mp" x="550" y="403" width="2.248" height="5"/>
+  <text class="ms rust" x="669" y="398" text-anchor="middle">8451.7</text>
   <rect class="track" x="638" y="403" width="62" height="5"/>
-  <rect class="rust" x="638" y="403" width="13.911" height="5"/>
-  <text class="ms mp" x="747" y="398" text-anchor="middle">5.648</text>
+  <rect class="rust" x="638" y="403" width="22.217" height="5"/>
+  <text class="ms mp" x="747" y="398" text-anchor="middle">375.96</text>
   <rect class="track" x="716" y="403" width="62" height="5"/>
-  <rect class="mp" x="716" y="403" width="1.359" height="5"/>
-  <text class="ms auto" x="835" y="398" text-anchor="middle">5.806</text>
+  <rect class="mp" x="716" y="403" width="0.988" height="5"/>
+  <text class="ms auto" x="835" y="398" text-anchor="middle">380.53</text>
   <rect class="track" x="804" y="403" width="62" height="5"/>
-  <rect class="auto" x="804" y="403" width="1.397" height="5"/>
+  <rect class="auto" x="804" y="403" width="1.0" height="5"/>
   <rect class="group" x="0" y="423" width="880" height="36"/>
   <text class="head" x="15" y="446" text-anchor="start">Other products · output shape</text>
   <text class="name" x="15" y="485" text-anchor="start">4096 × 256</text>

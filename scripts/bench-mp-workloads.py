@@ -45,10 +45,19 @@ def square(n, reps):
     return f"square{n}", MATA + setup, "mata: C=A*B\n", reps, ""
 
 
-def workloads():
+def workloads(square_sizes=None, *, for_stata=False):
     """Yield a name, setup, timed operation, repeat count and untimed result capture."""
-    for n, reps in [(64, 256), (128, 128), (256, 32), (512, 8), (1023, 3), (1025, 3)]:
+    # The separate five-product benchmark supplies the 1024 row in the scaling chart.
+    sizes = square_sizes or (64, 128, 256, 512, 1024, 2048, 4096)
+    # Batch small products to amortize timer resolution, including custom sizes.
+    batches = [(64, 256, 4096), (128, 128, 512), (256, 32, 64), (512, 8, 12), (1025, 3, 3)]
+    for n in sizes:
+        if square_sizes is None and not for_stata and n == 1024:
+            continue
+        reps = next((se if for_stata else cli for limit, cli, se in batches if n <= limit), 1)
         yield square(n, reps)
+    if square_sizes is not None:
+        return
 
     # All three shapes use 512**3 scalar multiplications.
     for name, n, k, m in [
@@ -70,17 +79,15 @@ def workloads():
     yield "ols", DATA, "quietly regress y x z\n", 16, 'mata: C=st_matrix("e(b)")\n'
 
 
-def stata_workloads():
+def stata_workloads(square_sizes=None):
     # Amortize Stata's millisecond timer resolution on short operations.
     # Use identical batches for the Stata, fixed-thread and MP auto comparisons.
     repeat = {
-        "square64": 4096, "square128": 512, "square256": 64, "square512": 12,
         "tall": 12, "wide": 12, "long_dot": 12, "cross": 16, "predict": 128,
         "loop800": 8, "sort": 3, "ols": 8,
     }
-    for name, setup, op, reps, capture in workloads():
+    for name, setup, op, reps, capture in workloads(square_sizes, for_stata=True):
         yield name, setup, op, repeat.get(name, reps), capture
-    yield square(1024, 3)
 
 
 def run_stata(binary, version, path):
@@ -95,7 +102,7 @@ def run_stata(binary, version, path):
         encoding="utf-8",
     )
     subprocess.run(
-        [str(binary), "-b", "do", "driver.do"], cwd=path, timeout=120, check=True,
+        [str(binary), "-b", "do", "driver.do"], cwd=path, timeout=600, check=True,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     output = path / "measurement.bin"
@@ -131,7 +138,7 @@ def run(binary, threads, case, stata_version=None):
             options = ["--mp-threads", "auto"] if threads is None else ["--threads", str(threads)]
             result = subprocess.run(
                 [str(binary), "run", "--offline", *options, "bench.do"],
-                cwd=path, env=env, capture_output=True, text=True, timeout=120,
+                cwd=path, env=env, capture_output=True, text=True, timeout=600,
             )
             fields = dict(re.findall(r"^(THREADS|TIME|CHECK|MODE|LIMIT) +(\S+)", result.stdout, re.M))
             if result.returncode or not {"THREADS", "TIME", "CHECK"} <= fields.keys():
@@ -167,19 +174,29 @@ def main():
         "--stata-se", nargs=2, metavar=("STATA14", "STATA17"),
         help="compare all four builds at one thread using local Stata/SE 14.2 and 17.0",
     )
-    parser.add_argument("--rounds", type=int, default=15)
+    parser.add_argument(
+        "--square-sizes", type=int, nargs="+", metavar="N",
+        help="run only the selected square products, e.g. 2048 4096 or 1023 1024 1025",
+    )
+    parser.add_argument(
+        "--rounds", type=int,
+        help="override rounds per workload (default 15, or 5 for 4096 × 4096)",
+    )
     parser.add_argument("--pin", action="store_true", help="use the first N allowed CPUs on Linux")
     args = parser.parse_args()
     if args.mp_auto_only:
         if args.upstream or args.threads or args.stata_se or args.pin:
-            parser.error("--mp-auto-only takes only the MP binary and optional --rounds")
+            parser.error("--mp-auto-only needs the MP binary without an upstream binary or CPU limits")
     elif not args.upstream:
         parser.error("provide both the upstream and MP binaries")
     if args.threads is None:
         args.threads = [1] if args.stata_se else [1, 8, 32]
     if args.stata_se and args.threads != [1]:
         parser.error("--stata-se requires a single thread for all engines")
-    if args.rounds < 1 or min(args.threads) < 1:
+    if args.square_sizes:
+        if min(args.square_sizes) < 1 or len(set(args.square_sizes)) != len(args.square_sizes):
+            parser.error("square sizes must be distinct positive integers")
+    if (args.rounds is not None and args.rounds < 1) or min(args.threads) < 1:
         parser.error("rounds and thread counts must be positive")
     if args.pin and not hasattr(os, "sched_setaffinity"):
         parser.error("--pin requires sched_setaffinity")
@@ -200,16 +217,22 @@ def main():
                 parser.error(f"Stata executable not found: {command}")
             builds.append((f"Stata/SE {version}", Path(exe).absolute(), version))
     use_stata_cases = args.stata_se or args.stata_workloads or args.mp_auto_only
-    cases = stata_workloads() if use_stata_cases else workloads()
+    cases = (stata_workloads if use_stata_cases else workloads)(args.square_sizes)
     limits = [None] if args.mp_auto_only else args.threads
-    pairs = [(case, n) for case in cases for n in limits]
+    pairs = []
+    for case in cases:
+        count = args.rounds or (5 if case[0] == "square4096" else 15)
+        pairs.extend((case, n, count) for n in limits)
+    rounds = max(count for _, _, count in pairs)
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["round", "workload", "threads", "build", "repetitions", "ms", "checksum"])
     rng = random.Random(745713)
     checks = {}
-    for rd in range(1, args.rounds + 1):
+    for rd in range(1, rounds + 1):
         rng.shuffle(pairs)
-        for case, n in pairs:
+        for case, n, count in pairs:
+            if rd > count:
+                continue
             if args.pin:
                 os.sched_setaffinity(0, cpus[:n])
             rng.shuffle(builds)
@@ -220,7 +243,7 @@ def main():
                     raise ValueError(f"{case[0]}: {check} differs from {reference}")
                 writer.writerow([rd, case[0], actual, label, case[3], f"{ms:.9f}", check])
         sys.stdout.flush()
-        print(f"Completed round {rd}/{args.rounds}", file=sys.stderr)
+        print(f"Completed round {rd}/{rounds}", file=sys.stderr)
 
 
 if __name__ == "__main__":
