@@ -1,0 +1,215 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="398" height="956" viewBox="0 0 398 956" role="img" aria-labelledby="title desc">
+<title id="title">OLS</title>
+<desc id="desc">Median milliseconds for Stata/SE 14.2 and 17.0 on one CPU and both Rust builds on auto. Speedups compare MP with Stata/SE 17 and upstream Rustata. Each column has a labeled linear scale.</desc>
+<style>
+text { font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #202a3a }
+.paper { fill: #ffffff }
+.header { fill: #eef2f6 }
+.band { fill: #f6f8fa }
+.tint { fill: #fff0e9 }
+.line { fill: #dce3eb }
+.caption { fill: #566377; font-size: 13px; font-weight: 600 }
+.name { font-weight: 600 }
+.value { font: 14px "Liberation Mono", "Courier New", monospace }
+.bold { font-weight: 700 }
+.mp { fill: #b03711 }
+.se { fill: #007567 }
+.rust { fill: #2458ac }
+@media (prefers-color-scheme: dark) {
+  text { fill: #edf1f6 }
+  .paper { fill: #151b23 }
+  .header { fill: #28323f }
+  .band { fill: #1c242e }
+  .tint { fill: #3b2925 }
+  .line { fill: #354151 }
+  .caption { fill: #c8d1dc }
+  .mp { fill: #ffac85 }
+  .se { fill: #6cdbbd }
+  .rust { fill: #95bfff }
+}
+.value { font-size: 12px } .name, .caption { font-size: 12px }</style>
+<rect x="0" y="0" width="398.000" height="956" rx="10" class="paper"/>
+<rect x="0" y="0" width="398.000" height="79" rx="9" class="header"/>
+<rect x="0" y="69" width="398.000" height="10" rx="0" class="header"/>
+<text x="8" y="22" class="caption" text-anchor="start">Median time · ms</text>
+<text x="273" y="22" class="caption" text-anchor="end">Rustata &amp; MP · auto</text>
+<text x="286" y="22" class="caption" text-anchor="start">MP speedup vs.</text>
+<text x="69" y="50" class="name se" text-anchor="end">SE 14</text>
+<text x="137" y="50" class="name se" text-anchor="end">SE 17</text>
+<text x="205" y="50" class="name rust" text-anchor="end">Rustata</text>
+<text x="273" y="50" class="name mp" text-anchor="end">MP</text>
+<text x="335" y="50" class="name se" text-anchor="end">SE 17</text>
+<text x="335" y="68" class="caption" text-anchor="end">0–90×</text>
+<text x="393" y="50" class="name rust" text-anchor="end">Rustata</text>
+<text x="393" y="68" class="caption" text-anchor="end">0–4×</text>
+<rect x="0" y="79" width="398.000" height="25" rx="0" class="band"/>
+<rect x="208" y="104" width="69.000" height="42" rx="0" class="tint"/>
+<text x="10" y="96" class="name" text-anchor="start">65,536 × 2</text>
+<text x="69" y="125" class="value" text-anchor="end">6.12</text>
+<text x="137" y="125" class="value" text-anchor="end">5.88</text>
+<text x="205" y="125" class="value" text-anchor="end">0.0925</text>
+<text x="273" y="125" class="value mp bold" text-anchor="end">0.0840</text>
+<rect x="284" y="132" width="51.000" height="5" rx="2" class="line"/>
+<rect x="284" y="132" width="39.629" height="5" rx="2" class="se"/>
+<text x="335" y="125" class="value bold se" text-anchor="end">69.93×</text>
+<rect x="342" y="132" width="51.000" height="5" rx="2" class="line"/>
+<rect x="342" y="132" width="14.034" height="5" rx="2" class="rust"/>
+<text x="393" y="125" class="value bold rust" text-anchor="end">1.10×</text>
+<rect x="0" y="146" width="398.000" height="25" rx="0" class="band"/>
+<rect x="208" y="171" width="69.000" height="42" rx="0" class="tint"/>
+<text x="10" y="163" class="name" text-anchor="start">65,536 × 8</text>
+<text x="69" y="192" class="value" text-anchor="end">12.00</text>
+<text x="137" y="192" class="value" text-anchor="end">11.00</text>
+<text x="205" y="192" class="value" text-anchor="end">0.240</text>
+<text x="273" y="192" class="value mp bold" text-anchor="end">0.232</text>
+<rect x="284" y="199" width="51.000" height="5" rx="2" class="line"/>
+<rect x="284" y="199" width="26.873" height="5" rx="2" class="se"/>
+<text x="335" y="192" class="value bold se" text-anchor="end">47.42×</text>
+<rect x="342" y="199" width="51.000" height="5" rx="2" class="line"/>
+<rect x="342" y="199" width="13.212" height="5" rx="2" class="rust"/>
+<text x="393" y="192" class="value bold rust" text-anchor="end">1.04×</text>
+<rect x="0" y="213" width="398.000" height="25" rx="0" class="band"/>
+<rect x="208" y="238" width="69.000" height="42" rx="0" class="tint"/>
+<text x="10" y="230" class="name" text-anchor="start">65,536 × 10</text>
+<text x="69" y="259" class="value" text-anchor="end">15.25</text>
+<text x="137" y="259" class="value" text-anchor="end">14.50</text>
+<text x="205" y="259" class="value" text-anchor="end">0.909</text>
+<text x="273" y="259" class="value mp bold" text-anchor="end">0.376</text>
+<rect x="284" y="266" width="51.000" height="5" rx="2" class="line"/>
+<rect x="284" y="266" width="21.839" height="5" rx="2" class="se"/>
+<text x="335" y="259" class="value bold se" text-anchor="end">38.54×</text>
+<rect x="342" y="266" width="51.000" height="5" rx="2" class="line"/>
+<rect x="342" y="266" width="30.799" height="5" rx="2" class="rust"/>
+<text x="393" y="259" class="value bold rust" text-anchor="end">2.42×</text>
+<rect x="0" y="280" width="398.000" height="25" rx="0" class="band"/>
+<rect x="208" y="305" width="69.000" height="42" rx="0" class="tint"/>
+<text x="10" y="297" class="name" text-anchor="start">65,536 × 32</text>
+<text x="69" y="326" class="value" text-anchor="end">46.25</text>
+<text x="137" y="326" class="value" text-anchor="end">40.50</text>
+<text x="205" y="326" class="value" text-anchor="end">0.788</text>
+<text x="273" y="326" class="value mp bold" text-anchor="end">0.780</text>
+<rect x="284" y="333" width="51.000" height="5" rx="2" class="line"/>
+<rect x="284" y="333" width="29.430" height="5" rx="2" class="se"/>
+<text x="335" y="326" class="value bold se" text-anchor="end">51.94×</text>
+<rect x="342" y="333" width="51.000" height="5" rx="2" class="line"/>
+<rect x="342" y="333" width="12.880" height="5" rx="2" class="rust"/>
+<text x="393" y="326" class="value bold rust" text-anchor="end">1.01×</text>
+<rect x="0" y="347" width="398.000" height="25" rx="0" class="band"/>
+<rect x="208" y="372" width="69.000" height="42" rx="0" class="tint"/>
+<text x="10" y="364" class="name" text-anchor="start">262,147 × 2</text>
+<text x="69" y="393" class="value" text-anchor="end">17.00</text>
+<text x="137" y="393" class="value" text-anchor="end">15.38</text>
+<text x="205" y="393" class="value" text-anchor="end">0.270</text>
+<text x="273" y="393" class="value mp bold" text-anchor="end">0.193</text>
+<rect x="284" y="400" width="51.000" height="5" rx="2" class="line"/>
+<rect x="284" y="400" width="45.113" height="5" rx="2" class="se"/>
+<text x="335" y="393" class="value bold se" text-anchor="end">79.61×</text>
+<rect x="342" y="400" width="51.000" height="5" rx="2" class="line"/>
+<rect x="342" y="400" width="17.806" height="5" rx="2" class="rust"/>
+<text x="393" y="393" class="value bold rust" text-anchor="end">1.40×</text>
+<rect x="0" y="414" width="398.000" height="25" rx="0" class="band"/>
+<rect x="208" y="439" width="69.000" height="42" rx="0" class="tint"/>
+<text x="10" y="431" class="name" text-anchor="start">262,147 × 8</text>
+<text x="69" y="460" class="value" text-anchor="end">40.50</text>
+<text x="137" y="460" class="value" text-anchor="end">36.50</text>
+<text x="205" y="460" class="value" text-anchor="end">0.486</text>
+<text x="273" y="460" class="value mp bold" text-anchor="end">0.449</text>
+<rect x="284" y="467" width="51.000" height="5" rx="2" class="line"/>
+<rect x="284" y="467" width="46.113" height="5" rx="2" class="se"/>
+<text x="335" y="460" class="value bold se" text-anchor="end">81.38×</text>
+<rect x="342" y="467" width="51.000" height="5" rx="2" class="line"/>
+<rect x="342" y="467" width="13.819" height="5" rx="2" class="rust"/>
+<text x="393" y="460" class="value bold rust" text-anchor="end">1.08×</text>
+<rect x="0" y="481" width="398.000" height="25" rx="0" class="band"/>
+<rect x="208" y="506" width="69.000" height="42" rx="0" class="tint"/>
+<text x="10" y="498" class="name" text-anchor="start">262,147 × 10</text>
+<text x="69" y="527" class="value" text-anchor="end">52.50</text>
+<text x="137" y="527" class="value" text-anchor="end">49.50</text>
+<text x="205" y="527" class="value" text-anchor="end">5.36</text>
+<text x="273" y="527" class="value mp bold" text-anchor="end">1.48</text>
+<rect x="284" y="534" width="51.000" height="5" rx="2" class="line"/>
+<rect x="284" y="534" width="18.904" height="5" rx="2" class="se"/>
+<text x="335" y="527" class="value bold se" text-anchor="end">33.36×</text>
+<rect x="342" y="534" width="51.000" height="5" rx="2" class="line"/>
+<rect x="342" y="534" width="46.060" height="5" rx="2" class="rust"/>
+<text x="393" y="527" class="value bold rust" text-anchor="end">3.61×</text>
+<rect x="0" y="548" width="398.000" height="25" rx="0" class="band"/>
+<rect x="208" y="573" width="69.000" height="42" rx="0" class="tint"/>
+<text x="10" y="565" class="name" text-anchor="start">262,147 × 32</text>
+<text x="69" y="594" class="value" text-anchor="end">173.50</text>
+<text x="137" y="594" class="value" text-anchor="end">153.00</text>
+<text x="205" y="594" class="value" text-anchor="end">5.21</text>
+<text x="273" y="594" class="value mp bold" text-anchor="end">4.90</text>
+<rect x="284" y="601" width="51.000" height="5" rx="2" class="line"/>
+<rect x="284" y="601" width="17.701" height="5" rx="2" class="se"/>
+<text x="335" y="594" class="value bold se" text-anchor="end">31.24×</text>
+<rect x="342" y="601" width="51.000" height="5" rx="2" class="line"/>
+<rect x="342" y="601" width="13.550" height="5" rx="2" class="rust"/>
+<text x="393" y="594" class="value bold rust" text-anchor="end">1.06×</text>
+<rect x="0" y="615" width="398.000" height="25" rx="0" class="band"/>
+<rect x="208" y="640" width="69.000" height="42" rx="0" class="tint"/>
+<text x="10" y="632" class="name" text-anchor="start">1,000,000 × 2</text>
+<text x="69" y="661" class="value" text-anchor="end">59.00</text>
+<text x="137" y="661" class="value" text-anchor="end">52.67</text>
+<text x="205" y="661" class="value" text-anchor="end">0.657</text>
+<text x="273" y="661" class="value mp bold" text-anchor="end">0.610</text>
+<rect x="284" y="668" width="51.000" height="5" rx="2" class="line"/>
+<rect x="284" y="668" width="48.944" height="5" rx="2" class="se"/>
+<text x="335" y="661" class="value bold se" text-anchor="end">86.37×</text>
+<rect x="342" y="668" width="51.000" height="5" rx="2" class="line"/>
+<rect x="342" y="668" width="13.743" height="5" rx="2" class="rust"/>
+<text x="393" y="661" class="value bold rust" text-anchor="end">1.08×</text>
+<rect x="0" y="682" width="398.000" height="25" rx="0" class="band"/>
+<rect x="208" y="707" width="69.000" height="42" rx="0" class="tint"/>
+<text x="10" y="699" class="name" text-anchor="start">1,000,000 × 8</text>
+<text x="69" y="728" class="value" text-anchor="end">147.00</text>
+<text x="137" y="728" class="value" text-anchor="end">132.00</text>
+<text x="205" y="728" class="value" text-anchor="end">1.84</text>
+<text x="273" y="728" class="value mp bold" text-anchor="end">1.68</text>
+<rect x="284" y="735" width="51.000" height="5" rx="2" class="line"/>
+<rect x="284" y="735" width="44.576" height="5" rx="2" class="se"/>
+<text x="335" y="728" class="value bold se" text-anchor="end">78.66×</text>
+<rect x="342" y="735" width="51.000" height="5" rx="2" class="line"/>
+<rect x="342" y="735" width="13.989" height="5" rx="2" class="rust"/>
+<text x="393" y="728" class="value bold rust" text-anchor="end">1.10×</text>
+<rect x="0" y="749" width="398.000" height="25" rx="0" class="band"/>
+<rect x="208" y="774" width="69.000" height="42" rx="0" class="tint"/>
+<text x="10" y="766" class="name" text-anchor="start">1,000,000 × 10</text>
+<text x="69" y="795" class="value" text-anchor="end">195.00</text>
+<text x="137" y="795" class="value" text-anchor="end">186.00</text>
+<text x="205" y="795" class="value" text-anchor="end">16.67</text>
+<text x="273" y="795" class="value mp bold" text-anchor="end">5.57</text>
+<rect x="284" y="802" width="51.000" height="5" rx="2" class="line"/>
+<rect x="284" y="802" width="18.916" height="5" rx="2" class="se"/>
+<text x="335" y="795" class="value bold se" text-anchor="end">33.38×</text>
+<rect x="342" y="802" width="51.000" height="5" rx="2" class="line"/>
+<rect x="342" y="802" width="38.154" height="5" rx="2" class="rust"/>
+<text x="393" y="795" class="value bold rust" text-anchor="end">2.99×</text>
+<rect x="0" y="816" width="398.000" height="25" rx="0" class="band"/>
+<rect x="208" y="841" width="69.000" height="42" rx="0" class="tint"/>
+<text x="10" y="833" class="name" text-anchor="start">1,000,000 × 32</text>
+<text x="69" y="862" class="value" text-anchor="end">655.00</text>
+<text x="137" y="862" class="value" text-anchor="end">574.00</text>
+<text x="205" y="862" class="value" text-anchor="end">19.87</text>
+<text x="273" y="862" class="value mp bold" text-anchor="end">17.16</text>
+<rect x="284" y="869" width="51.000" height="5" rx="2" class="line"/>
+<rect x="284" y="869" width="18.951" height="5" rx="2" class="se"/>
+<text x="335" y="862" class="value bold se" text-anchor="end">33.44×</text>
+<rect x="342" y="869" width="51.000" height="5" rx="2" class="line"/>
+<rect x="342" y="869" width="14.758" height="5" rx="2" class="rust"/>
+<text x="393" y="862" class="value bold rust" text-anchor="end">1.16×</text>
+<rect x="0" y="883" width="398.000" height="25" rx="0" class="band"/>
+<rect x="208" y="908" width="69.000" height="42" rx="0" class="tint"/>
+<text x="10" y="900" class="name" text-anchor="start">1,000,000 × 100</text>
+<text x="69" y="929" class="value" text-anchor="end">3,849.00</text>
+<text x="137" y="929" class="value" text-anchor="end">3,205.00</text>
+<text x="205" y="929" class="value" text-anchor="end">163.78</text>
+<text x="273" y="929" class="value mp bold" text-anchor="end">97.74</text>
+<rect x="284" y="936" width="51.000" height="5" rx="2" class="line"/>
+<rect x="284" y="936" width="18.581" height="5" rx="2" class="se"/>
+<text x="335" y="929" class="value bold se" text-anchor="end">32.79×</text>
+<rect x="342" y="936" width="51.000" height="5" rx="2" class="line"/>
+<rect x="342" y="936" width="21.364" height="5" rx="2" class="rust"/>
+<text x="393" y="929" class="value bold rust" text-anchor="end">1.68×</text>
+<rect x="278" y="9" width="1.000" height="938" rx="0" class="line"/>
+</svg>

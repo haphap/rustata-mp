@@ -1,123 +1,224 @@
 # Rustata/MP benchmark results
 
-[Regressions](#regressions) · [Matrix products](#matrix-products) · [Commands](#commands) · [Checks](#checks) · [Reproduce](#reproduce)
+[Regressions](#regressions) · [OLS](#ols) · [Matrix products](#matrix-products) · [Commands](#commands) · [Checks](#checks) · [Reproduce](#reproduce)
 
-All times are **median milliseconds**. Stata/SE 17.0 ran on one CPU. The Rust columns use fixed thread limits or automatic detection. Each README speedup divides the reference median by the Rustata/MP median before rounding. Values below 1× favor the reference program. Small differences can vary between runs.
+All times are **median milliseconds**. The charts divide each reference median by the MP median before rounding. Values below 1× favor the reference. Small differences can vary between runs.
 
-We used [Rustata `263bde6`](https://github.com/AIEconomist/rustata/commit/263bde6a485c85d5d3aa09f1098be95f08e8b825) and [Rustata/MP `56ffc63`](https://github.com/haphap/rustata-mp/commit/56ffc63f10d9c0a998264af4d14ccae9d2afdcd6) built with Rust 1.94.1 in release mode on Linux x86-64. The Ryzen 9 7950X has 16 physical cores and 32 logical CPUs. Fixed settings use the first N available CPUs. Automatic runs use the default on Rustata and `--threads auto` on MP. Both detected 32 CPUs.
+Stata/SE 14.2 and 17.0 used one CPU. We built [upstream Rustata `263bde6`](https://github.com/AIEconomist/rustata/commit/263bde6a485c85d5d3aa09f1098be95f08e8b825) and [Rustata/MP `1a81f95`](https://github.com/haphap/rustata-mp/commit/1a81f9591564a1c60fcd125d998e957c7b50056c) in release mode with Rust 1.94.1 on Linux x86-64. The Ryzen 9 7950X has 16 physical cores and 32 logical CPUs. Standalone Logit, Probit, their two-model workflow, matrix products and non-OLS commands retain the measurements for the unchanged paths in [MP `56ffc63`](https://github.com/haphap/rustata-mp/commit/56ffc63f10d9c0a998264af4d14ccae9d2afdcd6).
+
+The numbers 1, 8, 16 and 32 set thread limits. For `auto` we omitted the option on upstream and passed `--threads auto` to MP. Both detected 32 CPUs. We left CPU affinity unrestricted for standalone OLS and automatic runs. Other fixed Rust runs used the first N available CPUs.
 
 ## Regressions
 
-Six rounds on one million synthetic observations with 100 predictors. The first four rows of the chart use individual command times from the six-model workflow. Logit and Probit use standalone fits. The last two rows sum commands within each session before taking the median. The six-model session follows the order shown. Stata timings were collected separately on the same panel. [Method and inputs](mp-binary-scheduling.md#comparison)
+One million rows and 100 predictors. OLS, Logit and Probit show standalone fits. Clustered OLS, fixed effects and 2SLS show individual command times from the six-model session. Workflow totals sum command times within each session before taking the median. The [six-model session](mp-binary-scheduling.md#comparison) follows the order shown.
+
+For the workflows and binary models we used six rounds for upstream, Stata/SE 17 and the unchanged MP paths. We measured Stata/SE 14 and the new MP six-model workflow for three rounds each on the same panel. Standalone OLS follows the protocol below.
 
 | Workload | Engine | 1 | 8 | 16 | 32 | Auto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| OLS | Stata/SE 17 | 3,302.00 | — | — | — | — |
-|  | Rustata | 835.94 | 376.66 | 341.37 | 342.65 | 349.25 |
-|  | Rustata/MP | 833.92 | 143.94 | 108.02 | 118.81 | 114.18 |
-| Clustered OLS | Stata/SE 17 | 4,012.00 | — | — | — | — |
+| OLS | Stata/SE 14 | 3,849.00 | — | — | — | — |
+|  | Stata/SE 17 | 3,205.00 | — | — | — | — |
+|  | Rustata | 666.61 | 369.99 | 337.03 | 170.39 | 163.78 |
+|  | Rustata/MP | 645.29 | 131.54 | 98.08 | 98.31 | 97.74 |
+| Clustered OLS | Stata/SE 14 | 4,700.00 | — | — | — | — |
+|  | Stata/SE 17 | 4,012.00 | — | — | — | — |
 |  | Rustata | 849.09 | 416.30 | 377.01 | 344.74 | 341.97 |
-|  | Rustata/MP | 823.79 | 176.21 | 132.87 | 138.71 | 142.44 |
-| Fixed effects | Stata/SE 17 | 16,136.00 | — | — | — | — |
+|  | Rustata/MP | 817.34 | 178.06 | 175.93 | 147.42 | 146.73 |
+| Fixed effects | Stata/SE 14 | 18,253.00 | — | — | — | — |
+|  | Stata/SE 17 | 16,136.00 | — | — | — | — |
 |  | Rustata | 1,409.83 | 643.09 | 601.23 | 438.90 | 435.52 |
-|  | Rustata/MP | 1,257.79 | 371.52 | 322.02 | 333.61 | 333.61 |
-| 2SLS | Stata/SE 17 | 24,998.00 | — | — | — | — |
+|  | Rustata/MP | 1,243.19 | 376.84 | 335.40 | 320.52 | 322.17 |
+| 2SLS | Stata/SE 14 | 29,248.00 | — | — | — | — |
+|  | Stata/SE 17 | 24,998.00 | — | — | — | — |
 |  | Rustata | 1,725.43 | 1,517.63 | 1,498.71 | 1,498.22 | 1,498.82 |
-|  | Rustata/MP | 1,734.97 | 726.03 | 713.73 | 687.54 | 693.09 |
-| Logit | Stata/SE 17 | 14,597.00 | — | — | — | — |
+|  | Rustata/MP | 1,714.26 | 727.90 | 721.66 | 687.11 | 698.34 |
+| Logit | Stata/SE 14 | 15,603.00 | — | — | — | — |
+|  | Stata/SE 17 | 14,597.00 | — | — | — | — |
 |  | Rustata | 5,879.09 | 1,330.64 | 1,370.13 | 1,468.69 | 1,492.95 |
 |  | Rustata/MP | 5,266.91 | 942.27 | 779.59 | 751.00 | 752.30 |
-| Probit | Stata/SE 17 | 11,639.50 | — | — | — | — |
+| Probit | Stata/SE 14 | 15,636.00 | — | — | — | — |
+|  | Stata/SE 17 | 11,639.50 | — | — | — | — |
 |  | Rustata | 5,838.36 | 1,332.83 | 1,376.97 | 1,458.77 | 1,464.20 |
 |  | Rustata/MP | 5,312.25 | 947.00 | 843.98 | 753.40 | 760.09 |
-| Logit + Probit | Stata/SE 17 | 26,088.00 | — | — | — | — |
+| Logit + Probit | Stata/SE 14 | 31,243.00 | — | — | — | — |
+|  | Stata/SE 17 | 26,088.00 | — | — | — | — |
 |  | Rustata | 11,634.65 | 2,451.26 | 2,379.06 | 2,775.65 | 2,738.06 |
 |  | Rustata/MP | 10,389.87 | 1,872.91 | 1,543.91 | 1,473.98 | 1,490.02 |
-| Six models | Stata/SE 17 | 74,766.00 | — | — | — | — |
+| Six models | Stata/SE 14 | 87,457.00 | — | — | — | — |
+|  | Stata/SE 17 | 74,766.00 | — | — | — | — |
 |  | Rustata | 16,433.64 | 5,175.68 | 5,080.82 | 5,210.73 | 5,230.96 |
-|  | Rustata/MP | 14,909.30 | 3,273.75 | 2,762.32 | 2,752.43 | 2,720.43 |
+|  | Rustata/MP | 14,745.75 | 3,285.22 | 2,953.93 | 2,727.86 | 2,728.31 |
+
+## OLS
+
+Each row gives observations × predictors. The two OLS entries in the main charts use these same standalone fits. The 10- and 100-predictor designs use packed columns. The other designs use doubles.
+
+Each Rust process warmed up for 3–64 fits, then timed 10–128 fits. We divided elapsed time by the batch size and took the median over 6–24 rounds. The 262,147 × 2 case used 64 warm-ups, 128 timed fits and 24 rounds. The 1,000,000 × 100 case used 3, 10 and 6 respectively. Each Stata version ran three rounds with one warm-up and 1–16 timed fits per round.
+
+On this machine MP selected 4 workers for 65,536 rows, 8 for 262,147 × 2 and 16 for the remaining designs on `auto`. The session limit stayed at 32.
+
+| Rows × predictors | Engine | 1 | 8 | 16 | 32 | Auto |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 65,536 × 2 | Stata/SE 14 | 6.12 | — | — | — | — |
+|  | Stata/SE 17 | 5.88 | — | — | — | — |
+|  | Rustata | 0.166 | 0.0877 | 0.0913 | 0.0924 | 0.0925 |
+|  | Rustata/MP | 0.166 | 0.0836 | 0.0842 | 0.0822 | 0.0840 |
+| 65,536 × 8 | Stata/SE 14 | 12.00 | — | — | — | — |
+|  | Stata/SE 17 | 11.00 | — | — | — | — |
+|  | Rustata | 0.660 | 0.230 | 0.235 | 0.239 | 0.240 |
+|  | Rustata/MP | 0.667 | 0.228 | 0.229 | 0.226 | 0.232 |
+| 65,536 × 10 | Stata/SE 14 | 15.25 | — | — | — | — |
+|  | Stata/SE 17 | 14.50 | — | — | — | — |
+|  | Rustata | 1.35 | 0.894 | 0.979 | 1.00 | 0.909 |
+|  | Rustata/MP | 1.38 | 0.365 | 0.368 | 0.406 | 0.376 |
+| 65,536 × 32 | Stata/SE 14 | 46.25 | — | — | — | — |
+|  | Stata/SE 17 | 40.50 | — | — | — | — |
+|  | Rustata | 2.60 | 0.775 | 0.787 | 0.794 | 0.788 |
+|  | Rustata/MP | 2.60 | 0.773 | 0.776 | 0.778 | 0.780 |
+| 262,147 × 2 | Stata/SE 14 | 17.00 | — | — | — | — |
+|  | Stata/SE 17 | 15.38 | — | — | — | — |
+|  | Rustata | 0.601 | 0.193 | 0.206 | 0.272 | 0.270 |
+|  | Rustata/MP | 0.601 | 0.195 | 0.195 | 0.196 | 0.193 |
+| 262,147 × 8 | Stata/SE 14 | 40.50 | — | — | — | — |
+|  | Stata/SE 17 | 36.50 | — | — | — | — |
+|  | Rustata | 2.56 | 0.468 | 0.450 | 0.481 | 0.486 |
+|  | Rustata/MP | 2.55 | 0.479 | 0.459 | 0.426 | 0.449 |
+| 262,147 × 10 | Stata/SE 14 | 52.50 | — | — | — | — |
+|  | Stata/SE 17 | 49.50 | — | — | — | — |
+|  | Rustata | 5.52 | 2.35 | 3.21 | 5.30 | 5.36 |
+|  | Rustata/MP | 5.69 | 0.850 | 1.52 | 1.44 | 1.48 |
+| 262,147 × 32 | Stata/SE 14 | 173.50 | — | — | — | — |
+|  | Stata/SE 17 | 153.00 | — | — | — | — |
+|  | Rustata | 27.03 | 6.08 | 4.95 | 5.14 | 5.21 |
+|  | Rustata/MP | 26.61 | 5.94 | 4.73 | 4.78 | 4.90 |
+| 1,000,000 × 2 | Stata/SE 14 | 59.00 | — | — | — | — |
+|  | Stata/SE 17 | 52.67 | — | — | — | — |
+|  | Rustata | 2.32 | 0.683 | 0.619 | 0.671 | 0.657 |
+|  | Rustata/MP | 2.33 | 0.679 | 0.624 | 0.590 | 0.610 |
+| 1,000,000 × 8 | Stata/SE 14 | 147.00 | — | — | — | — |
+|  | Stata/SE 17 | 132.00 | — | — | — | — |
+|  | Rustata | 9.96 | 2.47 | 1.66 | 1.84 | 1.84 |
+|  | Rustata/MP | 9.92 | 2.48 | 1.68 | 1.69 | 1.68 |
+| 1,000,000 × 10 | Stata/SE 14 | 195.00 | — | — | — | — |
+|  | Stata/SE 17 | 186.00 | — | — | — | — |
+|  | Rustata | 23.16 | 9.76 | 15.64 | 16.63 | 16.67 |
+|  | Rustata/MP | 23.63 | 6.51 | 5.52 | 5.58 | 5.57 |
+| 1,000,000 × 32 | Stata/SE 14 | 655.00 | — | — | — | — |
+|  | Stata/SE 17 | 574.00 | — | — | — | — |
+|  | Rustata | 103.20 | 21.91 | 17.38 | 20.00 | 19.87 |
+|  | Rustata/MP | 101.49 | 21.40 | 17.26 | 17.13 | 17.16 |
+| 1,000,000 × 100 | Stata/SE 14 | 3,849.00 | — | — | — | — |
+|  | Stata/SE 17 | 3,205.00 | — | — | — | — |
+|  | Rustata | 666.61 | 369.99 | 337.03 | 170.39 | 163.78 |
+|  | Rustata/MP | 645.29 | 131.54 | 98.08 | 98.31 | 97.74 |
 
 ## Matrix products
 
-Three rounds per setting, with a warm-up before each timed batch. Dimensions describe the result. For square matrices each input has the same dimensions. Where shown, `k` is the number of terms in each dot product. Times exclude setup and are divided by the batch size.
+Times exclude setup and represent one product after warm-up. Dimensions describe the result. For square matrices both inputs have the same dimensions. Where shown, `k` counts terms in each dot product. We used three rounds per setting for the Rust builds and Stata/SE 17. Stata/SE 14 used 15 rounds, or five for 4,096 × 4,096.
 
 | Workload | Engine | 1 | 8 | 16 | 32 | Auto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 64 × 64 | Stata/SE 17 | 0.0200 | — | — | — | — |
+| 64 × 64 | Stata/SE 14 | 0.0723 | — | — | — | — |
+|  | Stata/SE 17 | 0.0200 | — | — | — | — |
 |  | Rustata | 0.0116 | 0.0121 | 0.0119 | 0.0116 | 0.0122 |
 |  | Rustata/MP | 0.0109 | 0.0112 | 0.0113 | 0.0110 | 0.0111 |
-| 128 × 128 | Stata/SE 17 | 0.0957 | — | — | — | — |
+| 128 × 128 | Stata/SE 14 | 0.521 | — | — | — | — |
+|  | Stata/SE 17 | 0.0957 | — | — | — | — |
 |  | Rustata | 0.0784 | 0.0787 | 0.0814 | 0.0803 | 0.0919 |
 |  | Rustata/MP | 0.0752 | 0.0192 | 0.0438 | 0.0719 | 0.0726 |
-| 256 × 256 | Stata/SE 17 | 0.609 | — | — | — | — |
+| 256 × 256 | Stata/SE 14 | 4.03 | — | — | — | — |
+|  | Stata/SE 17 | 0.609 | — | — | — | — |
 |  | Rustata | 0.695 | 0.722 | 0.713 | 0.715 | 0.856 |
 |  | Rustata/MP | 0.681 | 0.112 | 0.151 | 0.204 | 0.202 |
-| 512 × 512 | Stata/SE 17 | 4.75 | — | — | — | — |
+| 512 × 512 | Stata/SE 14 | 33.08 | — | — | — | — |
+|  | Stata/SE 17 | 4.75 | — | — | — | — |
 |  | Rustata | 6.93 | 6.95 | 7.14 | 7.16 | 8.45 |
 |  | Rustata/MP | 5.90 | 0.869 | 0.718 | 0.813 | 0.811 |
-| 1,024 × 1,024 | Stata/SE 17 | 34.67 | — | — | — | — |
+| 1,024 × 1,024 | Stata/SE 14 | 258.67 | — | — | — | — |
+|  | Stata/SE 17 | 34.67 | — | — | — | — |
 |  | Rustata | 62.37 | 62.48 | 63.37 | 62.23 | 72.63 |
 |  | Rustata/MP | 51.79 | 7.84 | 5.15 | 5.70 | 5.79 |
-| 2,048 × 2,048 | Stata/SE 17 | 242.00 | — | — | — | — |
+| 2,048 × 2,048 | Stata/SE 14 | 2,399.00 | — | — | — | — |
+|  | Stata/SE 17 | 242.00 | — | — | — | — |
 |  | Rustata | 874.14 | 882.16 | 872.70 | 869.72 | 867.60 |
 |  | Rustata/MP | 742.27 | 107.59 | 56.89 | 51.00 | 52.56 |
-| 4,096 × 4,096 | Stata/SE 17 | 1,783.00 | — | — | — | — |
+| 4,096 × 4,096 | Stata/SE 14 | 23,586.00 | — | — | — | — |
+|  | Stata/SE 17 | 1,783.00 | — | — | — | — |
 |  | Rustata | 8,443.84 | 8,470.29 | 8,439.06 | 8,472.17 | 8,464.79 |
 |  | Rustata/MP | 6,333.11 | 839.66 | 464.86 | 385.22 | 379.24 |
-| 4,096 × 256 · k=128 | Stata/SE 17 | 5.25 | — | — | — | — |
+| 4,096 × 256 · k=128 | Stata/SE 14 | 32.67 | — | — | — | — |
+|  | Stata/SE 17 | 5.25 | — | — | — | — |
 |  | Rustata | 6.25 | 6.32 | 6.23 | 6.29 | 7.07 |
 |  | Rustata/MP | 5.94 | 0.971 | 1.10 | 1.14 | 1.13 |
-| 256 × 4,096 · k=128 | Stata/SE 17 | 6.00 | — | — | — | — |
+| 256 × 4,096 · k=128 | Stata/SE 14 | 33.92 | — | — | — | — |
+|  | Stata/SE 17 | 6.00 | — | — | — | — |
 |  | Rustata | 7.24 | 7.35 | 7.52 | 7.51 | 7.87 |
 |  | Rustata/MP | 7.09 | 1.14 | 1.20 | 1.28 | 1.19 |
-| 128 × 128 · k=8,192 | Stata/SE 17 | 5.83 | — | — | — | — |
+| 128 × 128 · k=8,192 | Stata/SE 14 | 32.75 | — | — | — | — |
+|  | Stata/SE 17 | 5.83 | — | — | — | — |
 |  | Rustata | 5.21 | 5.18 | 5.24 | 5.23 | 5.57 |
 |  | Rustata/MP | 5.24 | 1.21 | 0.786 | 0.809 | 0.774 |
 
 ## Commands
 
-Three rounds per setting with the same timing procedure. The loops have increasing work per iteration. Sorting permutes and restores 262,147 rows. Cross-product and prediction use a 32,768 × 32 matrix. OLS uses 262,147 observations and two predictors.
+The loops have increasing work per iteration. Sorting permutes and restores 262,147 rows. Cross-product and prediction use a 32,768 × 32 matrix. We used the same round counts as for small matrix products. OLS uses the [262,147 × 2 design](#ols).
 
 | Workload | Engine | 1 | 8 | 16 | 32 | Auto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Loop · 400 | Stata/SE 17 | 4.06 | — | — | — | — |
+| Loop · 400 | Stata/SE 14 | 4.25 | — | — | — | — |
+|  | Stata/SE 17 | 4.06 | — | — | — | — |
 |  | Rustata | 0.357 | 0.488 | 0.506 | 0.488 | 0.499 |
 |  | Rustata/MP | 0.351 | 0.503 | 0.481 | 0.484 | 0.488 |
-| Loop · 800 | Stata/SE 17 | 15.88 | — | — | — | — |
+| Loop · 800 | Stata/SE 14 | 16.75 | — | — | — | — |
+|  | Stata/SE 17 | 15.88 | — | — | — | — |
 |  | Rustata | 0.992 | 1.29 | 1.28 | 1.30 | 1.31 |
 |  | Rustata/MP | 0.950 | 1.27 | 1.24 | 1.26 | 1.24 |
-| Sort twice | Stata/SE 17 | 42.33 | — | — | — | — |
+| Sort twice | Stata/SE 14 | 119.00 | — | — | — | — |
+|  | Stata/SE 17 | 42.33 | — | — | — | — |
 |  | Rustata | 7.04 | 3.28 | 5.67 | 7.28 | 7.48 |
 |  | Rustata/MP | 7.38 | 3.41 | 4.88 | 7.55 | 7.30 |
-| Cross-product | Stata/SE 17 | 5.38 | — | — | — | — |
+| Cross-product | Stata/SE 14 | 12.19 | — | — | — | — |
+|  | Stata/SE 17 | 5.38 | — | — | — | — |
 |  | Rustata | 0.846 | 0.877 | 0.852 | 0.875 | 0.951 |
 |  | Rustata/MP | 0.798 | 0.795 | 0.805 | 0.803 | 0.803 |
-| Prediction | Stata/SE 17 | 0.531 | — | — | — | — |
+| Prediction | Stata/SE 14 | 2.28 | — | — | — | — |
+|  | Stata/SE 17 | 0.531 | — | — | — | — |
 |  | Rustata | 0.161 | 0.163 | 0.165 | 0.165 | 0.168 |
 |  | Rustata/MP | 0.160 | 0.166 | 0.166 | 0.163 | 0.165 |
-| OLS · 2 predictors | Stata/SE 17 | 15.25 | — | — | — | — |
-|  | Rustata | 0.671 | 0.242 | 0.342 | 0.403 | 0.345 |
-|  | Rustata/MP | 0.620 | 0.245 | 0.280 | 0.336 | 0.387 |
+| OLS · 2 predictors | Stata/SE 14 | 17.00 | — | — | — | — |
+|  | Stata/SE 17 | 15.38 | — | — | — | — |
+|  | Rustata | 0.601 | 0.193 | 0.206 | 0.272 | 0.270 |
+|  | Rustata/MP | 0.601 | 0.195 | 0.195 | 0.196 | 0.193 |
 
 ## Checks
 
-The [regression checks](mp-binary-scheduling.md#numerical-checks) cover all coefficients and covariance entries. The two Rust builds matched bit for bit. All six models passed the `1e-10` scaled tolerance against Stata/SE 14.2 and 17.0. See [individual runs and peak memory](mp-binary-scheduling.md#individual-runs) for the memory cost.
+For all 13 standalone OLS designs, both Rust builds agreed bit for bit across all five thread settings on coefficients, the full covariance matrix, sample size, degrees of freedom, R², RSS and RMSE. The estimation samples and degrees of freedom matched both Stata versions. The largest absolute difference divided by `max(1, abs(Stata value))` was `2.72e-12` against a tolerance of `1e-10`.
 
-The workload driver checked the sum of each result with relative and absolute tolerances of `1e-12`. We also verified all seven square-product totals against independent integer calculations. These checksums cannot establish elementwise equality. The [earlier matrix validation](https://github.com/haphap/rustata-mp/blob/059d7585d4154bb755b8e15a3489adf6e2cd5f7e/README.md#numerical-checks) used different builds.
+The six-model runs matched the upstream coefficients and covariance entries bit for bit. All six models passed the `1e-10` scaled tolerance against both Stata versions. See [model checks](mp-binary-scheduling.md#numerical-checks) and [peak memory for the binary scheduling benchmarks](mp-binary-scheduling.md#individual-runs).
+
+For matrix products and non-OLS commands, the workload driver checked the sum of each result with relative and absolute tolerances of `1e-12`. We also verified all seven square-product totals against independent integer calculations. These checksums cannot establish elementwise equality. The [earlier matrix validation](https://github.com/haphap/rustata-mp/blob/059d7585d4154bb755b8e15a3489adf6e2cd5f7e/README.md#numerical-checks) used different builds.
 
 ## Reproduce
 
-Use Linux, Python 3.11+, NumPy, pandas and a licensed Stata/SE 17.0 command. Set `UPSTREAM` and `MP` to the two release executables. Run from the MP checkout.
+Regenerate the README charts and timing tables from the [published medians](benchmarks/mp-performance.json) with Python 3.11+. Add `--rust-only` to export the shorter tables used in the README.
+
+```sh
+python3 scripts/plot-mp-performance.py --snapshot docs/benchmarks/mp-performance.json --tables timings.md
+```
+
+To collect fresh three-way results for the standard workloads, use Linux, NumPy, pandas and a licensed Stata/SE 17.0 command. Set `UPSTREAM` and `MP` to the release executables. These drivers cover the six-model workflow and command benchmarks. The separate 13-design OLS measurements and Stata/SE 14 results are included in the published medians.
 
 ```sh
 python3 scripts/bench-mp-binary.py "$UPSTREAM" "$MP" --stata17 stata17 --rounds 6 > fits.csv
 python3 scripts/bench-mp-workloads.py "$UPSTREAM" "$MP" --stata17 stata17 --pin --rounds 3 > workloads.csv
-python3 scripts/plot-mp-performance.py fits.csv workloads.csv --tables timings.md
+python3 scripts/plot-mp-performance.py fits.csv workloads.csv --out-dir charts --tables timings.md
 ```
 
 ## Scheduling
 
 The session limit applies to both Rustata and MP code. The deprecated `--mp-threads` and `set mpthreads` can impose a lower MP-only limit. Use `--threads 1` for a fully serial session.
+
+For plain full-sample OLS, MP also limits the worker pool by sample size, predictor count and available hardware. Reducing the worker count leaves the order of floating-point operations unchanged.
 
 Dense regression products use 64-byte-aligned temporary panels and reuse the same space across row stripes. For a large, full-sample single-threaded fixed-effects fit with conventional errors and packed predictors, MP releases each batch of widened inputs after demeaning. It reloads the original values into the same storage used for the within estimates, preserving rounding and column order.
 

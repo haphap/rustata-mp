@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Draw the README speed comparisons from the two Stata/SE 17 benchmark CSVs."""
+"""Draw the published four-way comparisons or plot a new Stata/SE 17 benchmark run."""
 
 import argparse
 import csv
 from html import escape
+import json
 import math
 from pathlib import Path
 from statistics import median
@@ -22,6 +23,11 @@ PRODUCTS = {
 COMMANDS = {
     "loop400": "Loop · 400", "loop800": "Loop · 800", "sort": "Sort twice",
     "cross": "Cross-product", "predict": "Prediction", "ols": "OLS · 2 predictors",
+}
+OLS = {
+    f"{n}x{k}": f"{n:,} × {k}"
+    for n in (65_536, 262_147, 1_000_000)
+    for k in (2, 8, 10, 32, 100) if k < 100 or n == 1_000_000
 }
 GROUPS = {"Regressions": FITS, "Matrix products": PRODUCTS, "Commands": COMMANDS}
 STYLE = """
@@ -100,10 +106,44 @@ def read(path, fits):
     return {key: median(values.values()) for key, values in samples.items()}
 
 
+def published(path):
+    """Read medians at full precision. The two headline OLS rows share the grid's measurements."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if doc["modes"] != list(MODES):
+        raise ValueError("Unexpected order of thread settings")
+    groups = {**GROUPS, "OLS": OLS}
+    sections = doc["sections"]
+    if set(sections) != set(groups):
+        raise ValueError("Unexpected benchmark sections")
+    for title, case in [("Regressions", "1000000x100"), ("Commands", "262147x2")]:
+        if "ols" in sections[title]:
+            raise ValueError(f"Duplicate OLS data in {title}")
+        sections[title]["ols"] = sections["OLS"][case]
+    for title, items in groups.items():
+        data = {}
+        if set(items) != set(sections[title]):
+            raise ValueError(f"Unexpected workloads in {title}")
+        for key in items:
+            case = sections[title][key]
+            if set(case) != {"se14", "se17", "upstream", "mp"}:
+                raise ValueError(f"Incomplete comparison for {key}")
+            data[key, 0, "1"] = case["se17"]
+            data[key, 3, "1"] = case["se14"]
+            for engine, series in [(1, "upstream"), (2, "mp")]:
+                for mode, elapsed in zip(MODES, case[series], strict=True):
+                    data[key, engine, mode] = elapsed
+        if not all(type(x) in (float, int) and math.isfinite(x) and x > 0 for x in data.values()):
+            raise ValueError(f"Invalid time in {title}")
+        yield title, items, data
+
+
 def values(data, items, mode):
     for key, name in items.items():
         se, rust, mp = data[key, 0, "1"], data[key, 1, mode], data[key, 2, mode]
-        yield name, se, rust, mp, se / mp, rust / mp
+        times = [se, rust, mp]
+        if (key, 3, "1") in data:
+            times.insert(0, data[key, 3, "1"])
+        yield name, times, (se / mp, rust / mp)
 
 
 def ms(value):
@@ -118,16 +158,18 @@ def draw(path, title, rows, mobile):
     # Use the same zero-based scale down a column. Stata and upstream Rustata
     # are separate baselines, so print each column's range in the heading.
     scales = []
-    for i in (4, 5):
-        peak = max(row[i] for row in rows)
+    four = len(rows[0][1]) == 4
+    versions = "14.2 and 17.0" if four else "17.0"
+    for i in range(2):
+        peak = max(row[2][i] for row in rows)
         step_size = 5 if peak > 10 else 1
         scales.append(step_size * math.ceil(peak / step_size))
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" role="img" aria-labelledby="title desc">',
         f'<title id="title">{escape(title)}</title>',
-        '<desc id="desc">Median milliseconds for Stata/SE 17 on one CPU and both Rust builds on auto. '
-        'The two speedup columns divide each reference time by MP time. Each column has a labeled linear scale.</desc>',
+        f'<desc id="desc">Median milliseconds for Stata/SE {versions} on one CPU and both Rust builds on auto. '
+        'Speedups compare MP with Stata/SE 17 and upstream Rustata. Each column has a labeled linear scale.</desc>',
         '<style>' + STYLE + ('.value { font-size: 12px } .name, .caption { font-size: 12px }' if mobile else '') + '</style>',
     ]
 
@@ -140,36 +182,46 @@ def draw(path, title, rows, mobile):
     rect(0, 0, width, height, "paper", 10)
     rect(0, 0, width, top, "header", 9)
     rect(0, top - 10, width, 10, "header")
-    split = 234 if mobile else 501
-    pos = (77, 151, 225) if mobile else (261, 366, 484)
-    columns = (314, 389) if mobile else (683, 862)
-    text(10 if mobile else 166, 22, "Median time · ms", "caption")
-    text(split + 10 if mobile else split + 16, 22, "Rustata/MP speedup", "caption")
+    # Keep the same canvas and column order on every chart. Phones put
+    # workload names above each row so both Stata times fit side by side.
+    split = 278 if mobile else 553
+    pos = (69, 137, 205, 273) if mobile else (246, 340, 442, 540)
+    columns = (335, 393) if mobile else (708, 865)
+    engines = ("SE 14", "SE 17", "Rustata", "MP") if mobile else (
+        "Stata/SE 14", "Stata/SE 17", "Rustata", "Rustata/MP"
+    )
+    colors = ("se", "se", "rust", "mp")
+    if not four:
+        pos = (85, 175, 266) if mobile else (269, 402, 540)
+        engines, colors = engines[1:], colors[1:]
+    text(8 if mobile else 166, 22, "Median time · ms", "caption")
+    text(pos[-1], 22, "Rustata & MP · auto", "caption", "end")
+    text(split + (8 if mobile else 14), 22, "MP speedup vs." if mobile else "Rustata/MP speedup", "caption")
     if not mobile:
-        text(16, 50, "Workload", "name")
-    for x, engine, color in zip(pos, ENGINES, ("se", "rust", "mp"), strict=True):
-        text(x, 50, "MP" if mobile and color == "mp" else engine, "name " + color, "end")
-    for j, name in enumerate(("vs. Stata", "vs. Rustata")):
-        text(columns[j] if mobile else columns[j] - 160, 50, name,
+        text(16, 50, "Rows × predictors" if title == "OLS" else "Workload", "name")
+    for x, engine, color in zip(pos, engines, colors, strict=True):
+        text(x, 50, engine, "name " + color, "end")
+    for j, name in enumerate(("SE 17", "Rustata")):
+        text(columns[j] if mobile else columns[j] - 141, 50, name if mobile else "vs. " + name,
              "name " + ("se" if j == 0 else "rust"), "end" if mobile else "start")
         text(columns[j], 68 if mobile else 50, f"0–{scales[j]}×", "caption", "end")
-    for i, (name, se, rust, mp, vs_se, vs_rust) in enumerate(rows):
+    for i, (name, times, speeds) in enumerate(rows):
         y = top + i * step
         if mobile:
             rect(0, y, width, 25, "band")
-            rect(157, y + 25, 76, step - 25, "tint")
+            rect(pos[-2] + 3, y + 25, split - pos[-2] - 4, step - 25, "tint")
             text(10, y + 17, name, "name")
         else:
             if i % 2:
                 rect(0, y, width, step, "band")
-            rect(380, y, 120, step, "tint")
+            rect(pos[-2] + 7, y, split - pos[-2] - 8, step, "tint")
             text(16, y + 27, name, "name")
         baseline = y + (46 if mobile else 27)
-        for x, value, style in zip(pos, (se, rust, mp), ("value", "value", "value mp bold"), strict=True):
-            text(x, baseline, ms(value), style, "end")
-        for x, speed, style, scale in zip(columns, (vs_se, vs_rust), ("se", "rust"), scales, strict=True):
-            bar = 65 if mobile else 91
-            start = x - (bar if mobile else 160)
+        for x, value in zip(pos, times, strict=True):
+            text(x, baseline, ms(value), "value mp bold" if x == pos[-1] else "value", "end")
+        for x, speed, style, scale in zip(columns, speeds, ("se", "rust"), scales, strict=True):
+            bar = 51 if mobile else 79
+            start = x - (bar if mobile else 141)
             offset = y + (53 if mobile else 17)
             rect(start, offset, bar, 5 if mobile else 9, "line", 2)
             rect(start, offset, bar * speed / scale, 5 if mobile else 9, style, 2)
@@ -179,30 +231,47 @@ def draw(path, title, rows, mobile):
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def table(data, items):
-    lines = ["| Workload | Engine | 1 | 8 | 16 | 32 | Auto |",
+def table(data, items, *, rust_only=False):
+    column = "Rows × predictors" if items is OLS else "Workload"
+    lines = [f"| {column} | Engine | 1 | 8 | 16 | 32 | Auto |",
              "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
     for key, name in items.items():
-        for build, engine in enumerate(ENGINES):
-            cells = [ms(data[key, build, mode]) if build or mode == "1" else "—" for mode in MODES]
-            lines.append("| " + " | ".join([name if not build else "", engine, *cells]) + " |")
+        engines = [(1, "Rustata"), (2, "Rustata/MP")]
+        if not rust_only:
+            engines.insert(0, (0, "Stata/SE 17"))
+            if (key, 3, "1") in data:
+                engines.insert(0, (3, "Stata/SE 14"))
+        for i, (build, engine) in enumerate(engines):
+            cells = [ms(data[key, build, mode]) if build in (1, 2) or mode == "1" else "—" for mode in MODES]
+            lines.append("| " + " | ".join([name if i == 0 else "", engine, *cells]) + " |")
     return "\n".join(lines)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("fits", type=Path)
-    parser.add_argument("workloads", type=Path)
+    parser.add_argument("fits", nargs="?", type=Path)
+    parser.add_argument("workloads", nargs="?", type=Path)
+    parser.add_argument("--snapshot", type=Path, help="published four-way timings in JSON")
     parser.add_argument("--out-dir", type=Path, default=Path("docs/images"))
     parser.add_argument("--tables", type=Path, help="also write the Markdown tables for all thread limits")
+    parser.add_argument("--rust-only", action="store_true", help="limit the Markdown tables to the two Rust builds")
     args = parser.parse_args()
-    fits, workloads = read(args.fits, True), read(args.workloads, False)
+    if args.rust_only and not args.tables:
+        parser.error("--rust-only requires --tables")
+    if args.snapshot:
+        if args.fits or args.workloads:
+            parser.error("supply --snapshot or both benchmark CSVs")
+        sections = list(published(args.snapshot))
+    else:
+        if not (args.fits and args.workloads):
+            parser.error("supply --snapshot or both benchmark CSVs")
+        fits, workloads = read(args.fits, True), read(args.workloads, False)
+        sections = [(title, items, fits if items is FITS else workloads) for title, items in GROUPS.items()]
     args.out_dir.mkdir(parents=True, exist_ok=True)
     tables = []
-    for title, items in GROUPS.items():
-        data = fits if items is FITS else workloads
+    for title, items, data in sections:
         rows = list(values(data, items, "auto"))
-        tables.append(f"## {title}\n\n" + table(data, items))
+        tables.append(f"## {title}\n\n" + table(data, items, rust_only=args.rust_only))
         slug = title.lower().replace(" ", "-")
         for mobile in (False, True):
             filename = f"mp-performance-{slug}" + ("-mobile" if mobile else "") + ".svg"

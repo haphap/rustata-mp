@@ -6,7 +6,7 @@ Rustata/MP accelerates regressions, matrix products and loops in Stata do-files 
 
 ## Performance
 
-**Stata/SE 17** used one core. **Rustata** and **Rustata/MP** used `auto` on a Ryzen 9 7950X with 32 logical CPUs. Longer bars show greater MP speedups within each column.
+**Stata/SE 14.2 and 17.0** ran on one CPU. **Upstream Rustata** and **Rustata/MP** used `auto` on a Ryzen 9 7950X with 32 logical CPUs. Each chart shows median times in milliseconds. Expand the tables to compare thread limits.
 
 <a name="regression-benchmarks"></a>
 <a name="logit-and-probit"></a>
@@ -15,14 +15,79 @@ Rustata/MP accelerates regressions, matrix products and loops in Stata do-files 
 
 ### Regressions
 
-**OLS (1 million rows, 100 predictors)** · 28.92× vs. Stata/SE 17 · **3.06× vs. Rustata**
+**OLS (1 million rows, 100 predictors)** · 32.79× vs. Stata/SE 17 · **1.68× vs. Rustata**
 
 <picture>
   <source media="(max-width: 680px)" srcset="docs/images/mp-performance-regressions-mobile.svg">
-  <img src="docs/images/mp-performance-regressions.svg" width="880" alt="Regressions on auto compared with single-core Stata/SE 17. OLS with 1 million rows and 100 predictors took 3,302.00 ms in Stata, 349.25 ms in Rustata and 114.18 ms in Rustata/MP.">
+  <img src="docs/images/mp-performance-regressions.svg" width="880" alt="Regressions. OLS (1 million rows, 100 predictors) took 3,849.00 ms in Stata/SE 14.2, 3,205.00 ms in Stata/SE 17, 163.78 ms in upstream Rustata and 97.74 ms in Rustata/MP. Both Rust builds used auto.">
 </picture>
 
-[Timings for 1, 8, 16, 32 threads and auto](docs/mp-performance.md#regressions)
+<details>
+<summary><strong>Upstream Rustata vs. Rustata/MP · 1, 8, 16, 32 threads and auto (ms)</strong></summary>
+
+| Workload | Engine | 1 | 8 | 16 | 32 | Auto |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| OLS | Rustata | 666.61 | 369.99 | 337.03 | 170.39 | 163.78 |
+|  | Rustata/MP | 645.29 | 131.54 | 98.08 | 98.31 | 97.74 |
+| Clustered OLS | Rustata | 849.09 | 416.30 | 377.01 | 344.74 | 341.97 |
+|  | Rustata/MP | 817.34 | 178.06 | 175.93 | 147.42 | 146.73 |
+| Fixed effects | Rustata | 1,409.83 | 643.09 | 601.23 | 438.90 | 435.52 |
+|  | Rustata/MP | 1,243.19 | 376.84 | 335.40 | 320.52 | 322.17 |
+| 2SLS | Rustata | 1,725.43 | 1,517.63 | 1,498.71 | 1,498.22 | 1,498.82 |
+|  | Rustata/MP | 1,714.26 | 727.90 | 721.66 | 687.11 | 698.34 |
+| Logit | Rustata | 5,879.09 | 1,330.64 | 1,370.13 | 1,468.69 | 1,492.95 |
+|  | Rustata/MP | 5,266.91 | 942.27 | 779.59 | 751.00 | 752.30 |
+| Probit | Rustata | 5,838.36 | 1,332.83 | 1,376.97 | 1,458.77 | 1,464.20 |
+|  | Rustata/MP | 5,312.25 | 947.00 | 843.98 | 753.40 | 760.09 |
+| Logit + Probit | Rustata | 11,634.65 | 2,451.26 | 2,379.06 | 2,775.65 | 2,738.06 |
+|  | Rustata/MP | 10,389.87 | 1,872.91 | 1,543.91 | 1,473.98 | 1,490.02 |
+| Six models | Rustata | 16,433.64 | 5,175.68 | 5,080.82 | 5,210.73 | 5,230.96 |
+|  | Rustata/MP | 14,745.75 | 3,285.22 | 2,953.93 | 2,727.86 | 2,728.31 |
+
+</details>
+
+<details>
+<summary><strong>OLS scaling · 13 combinations of sample size and predictor count</strong></summary>
+
+<picture>
+  <source media="(max-width: 680px)" srcset="docs/images/mp-performance-ols-mobile.svg">
+  <img src="docs/images/mp-performance-ols.svg" width="880" alt="OLS median times for 13 combinations of rows and predictors. Stata/SE 14.2 and 17 ran on one CPU. Rustata and Rustata/MP used auto.">
+</picture>
+
+| Rows × predictors | Engine | 1 | 8 | 16 | 32 | Auto |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 65,536 × 2 | Rustata | 0.166 | 0.0877 | 0.0913 | 0.0924 | 0.0925 |
+|  | Rustata/MP | 0.166 | 0.0836 | 0.0842 | 0.0822 | 0.0840 |
+| 65,536 × 8 | Rustata | 0.660 | 0.230 | 0.235 | 0.239 | 0.240 |
+|  | Rustata/MP | 0.667 | 0.228 | 0.229 | 0.226 | 0.232 |
+| 65,536 × 10 | Rustata | 1.35 | 0.894 | 0.979 | 1.00 | 0.909 |
+|  | Rustata/MP | 1.38 | 0.365 | 0.368 | 0.406 | 0.376 |
+| 65,536 × 32 | Rustata | 2.60 | 0.775 | 0.787 | 0.794 | 0.788 |
+|  | Rustata/MP | 2.60 | 0.773 | 0.776 | 0.778 | 0.780 |
+| 262,147 × 2 | Rustata | 0.601 | 0.193 | 0.206 | 0.272 | 0.270 |
+|  | Rustata/MP | 0.601 | 0.195 | 0.195 | 0.196 | 0.193 |
+| 262,147 × 8 | Rustata | 2.56 | 0.468 | 0.450 | 0.481 | 0.486 |
+|  | Rustata/MP | 2.55 | 0.479 | 0.459 | 0.426 | 0.449 |
+| 262,147 × 10 | Rustata | 5.52 | 2.35 | 3.21 | 5.30 | 5.36 |
+|  | Rustata/MP | 5.69 | 0.850 | 1.52 | 1.44 | 1.48 |
+| 262,147 × 32 | Rustata | 27.03 | 6.08 | 4.95 | 5.14 | 5.21 |
+|  | Rustata/MP | 26.61 | 5.94 | 4.73 | 4.78 | 4.90 |
+| 1,000,000 × 2 | Rustata | 2.32 | 0.683 | 0.619 | 0.671 | 0.657 |
+|  | Rustata/MP | 2.33 | 0.679 | 0.624 | 0.590 | 0.610 |
+| 1,000,000 × 8 | Rustata | 9.96 | 2.47 | 1.66 | 1.84 | 1.84 |
+|  | Rustata/MP | 9.92 | 2.48 | 1.68 | 1.69 | 1.68 |
+| 1,000,000 × 10 | Rustata | 23.16 | 9.76 | 15.64 | 16.63 | 16.67 |
+|  | Rustata/MP | 23.63 | 6.51 | 5.52 | 5.58 | 5.57 |
+| 1,000,000 × 32 | Rustata | 103.20 | 21.91 | 17.38 | 20.00 | 19.87 |
+|  | Rustata/MP | 101.49 | 21.40 | 17.26 | 17.13 | 17.16 |
+| 1,000,000 × 100 | Rustata | 666.61 | 369.99 | 337.03 | 170.39 | 163.78 |
+|  | Rustata/MP | 645.29 | 131.54 | 98.08 | 98.31 | 97.74 |
+
+[All four OLS timing series](docs/mp-performance.md#ols)
+
+</details>
+
+[All four engines and thread settings](docs/mp-performance.md#regressions)
 
 <a name="mata-matrix-multiplication-benchmarks"></a>
 <a name="stata-14-and-17-on-one-core"></a>
@@ -38,23 +103,71 @@ Rustata/MP accelerates regressions, matrix products and loops in Stata do-files 
 
 <picture>
   <source media="(max-width: 680px)" srcset="docs/images/mp-performance-matrix-products-mobile.svg">
-  <img src="docs/images/mp-performance-matrix-products.svg" width="880" alt="Matrix products on auto compared with single-core Stata/SE 17. 4,096 × 4,096 product took 1,783.00 ms in Stata, 8,464.79 ms in Rustata and 379.24 ms in Rustata/MP.">
+  <img src="docs/images/mp-performance-matrix-products.svg" width="880" alt="Matrix products. 4,096 × 4,096 product took 23,586.00 ms in Stata/SE 14.2, 1,783.00 ms in Stata/SE 17, 8,464.79 ms in upstream Rustata and 379.24 ms in Rustata/MP. Both Rust builds used auto.">
 </picture>
 
-[Timings for 1, 8, 16, 32 threads and auto](docs/mp-performance.md#matrix-products)
+<details>
+<summary><strong>Upstream Rustata vs. Rustata/MP · 1, 8, 16, 32 threads and auto (ms)</strong></summary>
+
+| Workload | Engine | 1 | 8 | 16 | 32 | Auto |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 64 × 64 | Rustata | 0.0116 | 0.0121 | 0.0119 | 0.0116 | 0.0122 |
+|  | Rustata/MP | 0.0109 | 0.0112 | 0.0113 | 0.0110 | 0.0111 |
+| 128 × 128 | Rustata | 0.0784 | 0.0787 | 0.0814 | 0.0803 | 0.0919 |
+|  | Rustata/MP | 0.0752 | 0.0192 | 0.0438 | 0.0719 | 0.0726 |
+| 256 × 256 | Rustata | 0.695 | 0.722 | 0.713 | 0.715 | 0.856 |
+|  | Rustata/MP | 0.681 | 0.112 | 0.151 | 0.204 | 0.202 |
+| 512 × 512 | Rustata | 6.93 | 6.95 | 7.14 | 7.16 | 8.45 |
+|  | Rustata/MP | 5.90 | 0.869 | 0.718 | 0.813 | 0.811 |
+| 1,024 × 1,024 | Rustata | 62.37 | 62.48 | 63.37 | 62.23 | 72.63 |
+|  | Rustata/MP | 51.79 | 7.84 | 5.15 | 5.70 | 5.79 |
+| 2,048 × 2,048 | Rustata | 874.14 | 882.16 | 872.70 | 869.72 | 867.60 |
+|  | Rustata/MP | 742.27 | 107.59 | 56.89 | 51.00 | 52.56 |
+| 4,096 × 4,096 | Rustata | 8,443.84 | 8,470.29 | 8,439.06 | 8,472.17 | 8,464.79 |
+|  | Rustata/MP | 6,333.11 | 839.66 | 464.86 | 385.22 | 379.24 |
+| 4,096 × 256 · k=128 | Rustata | 6.25 | 6.32 | 6.23 | 6.29 | 7.07 |
+|  | Rustata/MP | 5.94 | 0.971 | 1.10 | 1.14 | 1.13 |
+| 256 × 4,096 · k=128 | Rustata | 7.24 | 7.35 | 7.52 | 7.51 | 7.87 |
+|  | Rustata/MP | 7.09 | 1.14 | 1.20 | 1.28 | 1.19 |
+| 128 × 128 · k=8,192 | Rustata | 5.21 | 5.18 | 5.24 | 5.23 | 5.57 |
+|  | Rustata/MP | 5.24 | 1.21 | 0.786 | 0.809 | 0.774 |
+
+</details>
+
+[All four engines and thread settings](docs/mp-performance.md#matrix-products)
 
 <a name="loops-and-data-commands"></a>
 
 ### Commands
 
-**800-iteration loop** · 12.85× vs. Stata/SE 17 · **1.06× vs. Rustata**
+**OLS (262,147 rows, 2 predictors)** · 79.61× vs. Stata/SE 17 · **1.40× vs. Rustata**
 
 <picture>
   <source media="(max-width: 680px)" srcset="docs/images/mp-performance-commands-mobile.svg">
-  <img src="docs/images/mp-performance-commands.svg" width="880" alt="Commands on auto compared with single-core Stata/SE 17. 800-iteration loop took 15.88 ms in Stata, 1.31 ms in Rustata and 1.24 ms in Rustata/MP.">
+  <img src="docs/images/mp-performance-commands.svg" width="880" alt="Commands. OLS (262,147 rows, 2 predictors) took 17.00 ms in Stata/SE 14.2, 15.38 ms in Stata/SE 17, 0.270 ms in upstream Rustata and 0.193 ms in Rustata/MP. Both Rust builds used auto.">
 </picture>
 
-[Timings for 1, 8, 16, 32 threads and auto](docs/mp-performance.md#commands)
+<details>
+<summary><strong>Upstream Rustata vs. Rustata/MP · 1, 8, 16, 32 threads and auto (ms)</strong></summary>
+
+| Workload | Engine | 1 | 8 | 16 | 32 | Auto |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Loop · 400 | Rustata | 0.357 | 0.488 | 0.506 | 0.488 | 0.499 |
+|  | Rustata/MP | 0.351 | 0.503 | 0.481 | 0.484 | 0.488 |
+| Loop · 800 | Rustata | 0.992 | 1.29 | 1.28 | 1.30 | 1.31 |
+|  | Rustata/MP | 0.950 | 1.27 | 1.24 | 1.26 | 1.24 |
+| Sort twice | Rustata | 7.04 | 3.28 | 5.67 | 7.28 | 7.48 |
+|  | Rustata/MP | 7.38 | 3.41 | 4.88 | 7.55 | 7.30 |
+| Cross-product | Rustata | 0.846 | 0.877 | 0.852 | 0.875 | 0.951 |
+|  | Rustata/MP | 0.798 | 0.795 | 0.805 | 0.803 | 0.803 |
+| Prediction | Rustata | 0.161 | 0.163 | 0.165 | 0.165 | 0.168 |
+|  | Rustata/MP | 0.160 | 0.166 | 0.166 | 0.163 | 0.165 |
+| OLS · 2 predictors | Rustata | 0.601 | 0.193 | 0.206 | 0.272 | 0.270 |
+|  | Rustata/MP | 0.601 | 0.195 | 0.195 | 0.196 | 0.193 |
+
+</details>
+
+[All four engines and thread settings](docs/mp-performance.md#commands)
 
 ## Run Rustata/MP
 
@@ -72,7 +185,7 @@ Replace `scripts/bench-mp.do` with your own do-file to run an analysis. [Coming 
 
 ### Thread controls
 
-Use **`--threads`** with `run`, `eval` or `serve`. The session limit covers both upstream work and MP optimizations. Individual operations may use fewer workers.
+Use **`--threads`** with `run`, `eval` or `serve`. The session limit covers both upstream work and MP optimizations. Plain OLS can use fewer workers based on the number of rows and predictors.
 
 | Option | Behavior |
 | --- | --- |
@@ -97,7 +210,7 @@ set processors 1
 
 ## Numerical checks
 
-Rustata and Rustata/MP returned bit-identical coefficients and covariance matrices across 600 regression fits. Logit and Probit matched Stata/SE 14.2 and 17.0 within `1e-12` scaled error.
+Across 13 OLS designs and five thread settings, Rustata and Rustata/MP returned bit-identical coefficients and covariance matrices. Against Stata/SE 14.2 and 17.0, maximum scaled error was `2.72e-12` for OLS and below `1e-12` for Logit and Probit.
 
 [Accuracy and peak memory](docs/mp-binary-scheduling.md) · [Matrix and command checks](docs/mp-performance.md#checks) · [45 regression cases](docs/mp-estimation.md#workload-grid)
 
