@@ -47,14 +47,15 @@ def commands(k):
     }
 
 
-def do_file(n, k, models, threads, version):
+def do_file(n, k, models, threads, version, mp_auto):
     code = ["clear all", 'quietly use "data.dta", clear']
     if threads is None:
-        code.extend([
-            'assert c(mpthreads_setting)=="auto"',
-            'assert c(mpthreads)==c(processors)',
-            'display "MP_AUTOLIMIT " c(processors)',
-        ])
+        if mp_auto:
+            code.extend([
+                'assert c(mpthreads_setting)=="auto"',
+                'assert c(mpthreads)==c(processors)',
+            ])
+        code.append('display "AUTO_LIMIT " c(processors)')
     else:
         code.append(f"assert c(processors)=={threads}")
     if version:
@@ -94,7 +95,7 @@ def measure(binary, data, n, k, args, threads, version, limit):
     with tempfile.TemporaryDirectory(dir=data.parent) as folder:
         wd = Path(folder)
         (wd / "data.dta").symlink_to(data)
-        code = do_file(n, k, args.models, threads, version)
+        code = do_file(n, k, args.models, threads, version, auto and limit == "auto")
         (wd / "bench.do").write_text(code, encoding="utf-8")
         env = os.environ.copy()
         if version:
@@ -122,7 +123,7 @@ def measure(binary, data, n, k, args, threads, version, limit):
             if pin:
                 os.sched_setaffinity(0, allowed)
         if auto:
-            match = re.search(rb"^MP_AUTOLIMIT +([0-9]+)$", proc.stdout, re.M)
+            match = re.search(rb"^AUTO_LIMIT +([0-9]+)$", proc.stdout, re.M)
             if not match or int(match[1]) < 1:
                 raise RuntimeError("Missing automatic session thread count")
             threads = int(match[1])
@@ -145,6 +146,10 @@ def main():
                         help="one or more fixed session limits for both binaries (default 8)")
     parser.add_argument("--include-auto", action="store_true",
                         help="also run the candidate with --mp-threads auto and no fixed session limit")
+    parser.add_argument("--include-upstream-auto", action="store_true",
+                        help="also run the baseline with no thread options")
+    parser.add_argument("--check-bits", action="store_true",
+                        help="require identical coefficient and covariance bits across Rust runs")
     parser.add_argument("--mp-threads", help="MP work limit for the candidate only")
     parser.add_argument("--pin", action="store_true", help="use the first N allowed CPUs on Linux")
     parser.add_argument("--rows", type=int, nargs="+", default=[100_000, 1_000_000, 10_000_000])
@@ -172,6 +177,8 @@ def main():
     for threads in args.threads:
         builds.append(("baseline", baseline, threads, None, None))
         builds.append(("candidate", candidate, threads, None, args.mp_threads))
+    if args.include_upstream_auto:
+        builds.append(("baseline auto", baseline, None, None, None))
     if args.include_auto:
         builds.append(("MP auto", candidate, None, None, "auto"))
     if args.stata_se:
@@ -185,13 +192,21 @@ def main():
             with tempfile.TemporaryDirectory() as folder:
                 data = Path(folder) / "panel.dta"
                 panel(data, n, k)
+                expected = None
                 for r in range(args.rounds):
                     results = {}
                     for label, path, t, version, limit in (reversed(builds) if r % 2 else builds):
                         results[label, t] = measure(path, data, n, k, args, t, version, limit)
                     reference = results["baseline", args.threads[0]][0]
-                    for label, _, t, _, _ in builds:
+                    if expected is None:
+                        expected = reference[:, :, :-1].tobytes()
+                    for label, _, t, version, _ in builds:
                         blocks, detected = results[label, t]
+                        if args.check_bits and not version and blocks[:, :, :-1].tobytes() != expected:
+                            raise ValueError(
+                                f"Rust results differ for {label}, {detected} threads, "
+                                f"{n} rows, {k} regressors, round {r + 1}"
+                            )
                         for i, model in enumerate(args.models):
                             block = blocks[i]
                             values = block[:, :-1]

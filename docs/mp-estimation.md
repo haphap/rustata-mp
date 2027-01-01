@@ -2,82 +2,91 @@
 
 ## Four-way comparison
 
-The [README chart](../README.md#regression-benchmarks) compares Stata/SE 14.2 and 17.0, [Rustata `263bde6`](https://github.com/AIEconomist/rustata/commit/263bde6a485c85d5d3aa09f1098be95f08e8b825) and [Rustata/MP `c15799d`](https://github.com/haphap/rustata-mp/commit/c15799dfcd66fb70f5c0feb327d5592600fc6592). Each cell shows the median of three runs on one million observations with 100 regressors. The first round also appears in the [workload grid](#workload-grid).
+The [README chart](../README.md#regression-benchmarks) compares Stata/SE 14.2 and 17.0 with release builds of [Rustata `263bde6`](https://github.com/AIEconomist/rustata/commit/263bde6a485c85d5d3aa09f1098be95f08e8b825) and [Rustata/MP `0972619`](https://github.com/haphap/rustata-mp/commit/09726194a2d4762ff87607687e0e78db03ea2998). Each entry is the median of three timings in milliseconds on one million observations with 100 regressors. Every thread column lists **Rustata → Rustata/MP**. The Stata columns show single-core timings.
 
-The fixed columns show **Rustata → Rustata/MP** in milliseconds. The last column is a separate MP run with no fixed session limit.
+| Model | SE 14.2 | SE 17.0 | 1 thread | 8 threads | 16 threads | 32 threads | Auto |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| OLS | 3,999.00 | 3,410.00 | 865.89 → 867.42 | 370.68 → 155.52 | 341.48 → 128.87 | 346.96 → 123.66 | 344.31 → 121.32 |
+| Clustered OLS | 4,978.00 | 4,147.00 | 881.06 → 900.21 | 415.67 → 184.27 | 376.16 → 152.06 | 373.47 → 146.80 | 344.81 → 145.73 |
+| Fixed effects | 19,048.00 | 16,772.00 | 1,445.35 → 1,457.54 | 662.19 → 581.54 | 614.79 → 528.94 | 629.22 → 575.04 | 454.19 → 541.50 |
+| IV / 2SLS | 30,922.00 | 25,842.00 | 1,760.19 → 1,764.68 | 1,548.48 → 746.09 | 1,536.66 → 732.68 | 1,533.74 → 971.76 | 1,537.77 → 742.76 |
+| Logit | 16,275.00 | 15,237.00 | 5,876.39 → 5,779.17 | 1,259.72 → 1,170.56 | 1,244.48 → 1,170.66 | 1,588.50 → 1,617.57 | 1,475.41 → 1,476.45 |
 
-| Model | SE 14 | SE 17 | 1 thread | 8 threads | 32 threads | MP auto |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| OLS | 3,999.00 | 3,410.00 | 870.66 → 869.62 | 383.17 → 381.20 | 357.66 → 365.72 | 366.66 |
-| Clustered OLS | 4,978.00 | 4,147.00 | 919.59 → 868.40 | 431.61 → 431.75 | 388.37 → 362.45 | 361.46 |
-| Fixed effects | 19,048.00 | 16,772.00 | 1,466.52 → 1,467.45 | 679.35 → 604.05 | 650.91 → 399.54 | 394.65 |
-| IV / 2SLS | 30,922.00 | 25,842.00 | 1,810.38 → 1,771.51 | 1,604.71 → 769.60 | 1,591.12 → 761.19 | 780.47 |
-| Logit | 16,275.00 | 15,237.00 | 5,828.81 → 5,977.16 | 1,178.29 → 1,122.98 | 1,434.39 → 1,407.67 | 1,395.24 |
+The two Rust builds each ran with session limits of 1, 8, 16 and 32, plus a separate automatic run. The bars in each model use a common linear scale for the ten Rust measurements. The Stata times are numerical references. The auto speedup is the unrounded upstream auto median divided by the MP auto median.
 
 ### Fixed 32 and automatic runs
 
-The two MP settings resolved to the same limit in every run. These are three independent timings per setting, in milliseconds. Small differences can reflect run-to-run variation.
+Each cell below lists the three timings in run order. At 16 threads we used one logical CPU on each physical core. Both fixed 32 and auto had access to all 32 logical CPUs. For auto we cleared the thread overrides and omitted `--threads` for both programs. MP also received `--mp-threads auto`. We checked `c(processors)` in both programs and the requested and effective MP limits in Rustata/MP.
 
-| Model | Fixed 32 · runs 1 / 2 / 3 | MP auto · runs 1 / 2 / 3 |
-| --- | ---: | ---: |
-| OLS | 368.29 / 364.73 / 365.72 | 369.05 / 354.58 / 366.66 |
-| Clustered OLS | 362.45 / 359.53 / 365.29 | 358.03 / 361.46 / 366.77 |
-| Fixed effects | 399.54 / 398.04 / 402.19 | 390.91 / 394.65 / 394.97 |
-| IV / 2SLS | 775.19 / 761.19 / 756.60 | 780.47 / 735.00 / 786.89 |
-| Logit | 1,407.67 / 1,550.73 / 1,403.93 | 1,353.98 / 1,435.44 / 1,395.24 |
+| Model | Program | 16 threads | 32 threads | Auto |
+| --- | ---: | ---: | ---: | ---: |
+| OLS | Rustata | 339.24 / 348.06 / 341.48 | 346.75 / 347.74 / 346.96 | 338.41 / 352.18 / 344.31 |
+| OLS | MP | 130.80 / 120.34 / 128.87 | 122.40 / 123.66 / 130.69 | 127.62 / 121.32 / 120.14 |
+| Clustered OLS | Rustata | 381.79 / 374.93 / 376.16 | 383.27 / 373.47 / 347.71 | 344.81 / 341.25 / 378.26 |
+| Clustered OLS | MP | 152.06 / 145.56 / 153.46 | 150.12 / 145.46 / 146.80 | 147.79 / 145.73 / 140.18 |
+| Fixed effects | Rustata | 617.15 / 606.28 / 614.79 | 629.22 / 661.70 / 450.74 | 454.19 / 452.12 / 622.23 |
+| Fixed effects | MP | 528.94 / 527.61 / 534.78 | 576.23 / 575.04 / 548.67 | 545.81 / 541.50 / 536.06 |
+| IV / 2SLS | Rustata | 1,536.66 / 1,531.60 / 1,549.60 | 1,521.78 / 1,731.39 / 1,533.74 | 1,548.00 / 1,537.77 / 1,519.47 |
+| IV / 2SLS | MP | 707.08 / 748.79 / 732.68 | 971.76 / 1,003.10 / 734.74 | 742.76 / 749.63 / 735.66 |
+| Logit | Rustata | 1,269.82 / 1,244.48 / 1,219.09 | 1,588.50 / 1,713.42 / 1,528.50 | 1,470.02 / 1,475.41 / 1,514.13 |
+| Logit | MP | 1,170.66 / 1,170.02 / 1,236.22 | 1,617.57 / 1,619.54 / 1,459.29 | 1,392.72 / 1,587.52 / 1,476.45 |
 
-## OLS version comparison
-
-The [main chart](#four-way-comparison) shows three-run medians. Between benchmark sessions with one million rows and 100 regressors, median OLS time in MP rose from 338.76 to 365.72 ms at 32 threads and from 348.50 to 366.66 ms on `auto`. We repeated OLS alone, alternating old and new release binaries on the same inputs. Both `ols_direct.rs` and `gram.rs` match the corresponding upstream files in each version. The ordinary OLS solver takes its worker count from `c(processors)`.
-
-Each entry is a median in milliseconds. Negative percentages mean the new MP took less time. The last column counts rounds where the new MP took less time than the previous MP. Both inputs have 100 regressors.
-
-| Rows | Threads | Rounds | Old Rustata | Old MP | Rustata | MP | MP time change | New MP faster |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000,000 | 1 | 4 | 959.11 | 953.40 | 871.53 | 863.97 | -9.38% | 4/4 |
-| 1,000,000 | 8 | 8 | 382.04 | 389.70 | 382.59 | 385.47 | -1.09% | 4/8 |
-| 1,000,000 | 32 | 8 | 354.74 | 357.11 | 356.21 | 361.24 | +1.16% | 4/8 |
-| 1,000,000 | auto | 8 | — | 354.20 | — | 362.09 | +2.23% | 4/8 |
-| 10,000,000 | 8 | 4 | 3,805.03 | 3,777.74 | 3,736.72 | 3,772.28 | -0.14% | 3/4 |
-| 10,000,000 | 32 | 4 | 3,347.84 | 3,340.98 | 3,335.79 | 3,344.00 | +0.09% | 3/4 |
-| 10,000,000 | auto | 4 | — | 3,370.71 | — | 3,345.12 | -0.76% | 3/4 |
-
-At one million observations the 32-thread and automatic runs each split evenly. At 32 threads the earlier MP ranged from 339.9 to 384.0 ms and the current MP from 346.8 to 373.5 ms. The earlier 8% increase did not recur in this comparison. At ten million observations the median MP times changed by less than 1% at both fixed thread limits and on `auto`.
-
-We also ran four pairs of ten-million-row fits on MP `auto`, alternating the order of two conditions. Running alone took a median 3,368.45 ms. With both Stata/SE versions simultaneously fitting one-million-row models on CPUs 8 and 11, the median rose to 3,484.09 ms (+3.43%). All four concurrent fits were slower. This illustrates a source of variation in the large grid. The Rustata runs in the one-million-row headline chart started after both Stata jobs finished.
-
-The earlier upstream was `4ef89a0`. We used the previous Linux MP benchmark binary. Its source manifest differs from `997f5f6` only in the comment and WebAssembly condition on the OLS row threshold. Both Linux builds use 32,768 rows. We rotated the four binaries at each fixed thread count so each occupied each position equally often. Automatic runs alternated the two MP versions. Every coefficient and covariance entry matched across all four binaries.
-
-To repeat a two-build comparison, pass the earlier executable first and the current executable second to the [driver](../scripts/bench-mp-estimation.py). For example, use `--rows 1000000 --columns 100 --threads 8 32 --models ols --rounds 8 --pin` for fixed limits. To compare automatic settings, run each MP build as the candidate with `--include-auto` and compare the `MP auto` rows.
+The same thread limit can give different timings. For example, the three upstream fixed-effects runs on auto ranged from 452.12 to 622.23 ms. Its median was lower than MP's on auto, while MP had a lower median at fixed 16 and 32 threads. Three runs give limited evidence for choosing a thread count.
 
 ## Changes in MP
 
-In `ivregress`, MP now uses the session's MP limit for regressor screening, conversion of the design and instrument matrices to row-major storage, and selected dense cross products. Each worker computes whole tiles in observation order. In `xtreg, fe`, MP checks the variation of separate columns in parallel and computes fitted values for disjoint blocks of rows in coefficient order.
+For `regress`, MP prepares independent predictor columns in the existing session pool. This path requires a native build, at least 32,768 rows, the full sample, plain continuous terms and an effective MP limit above one. On x86-64 CPUs with AVX2 it widens four packed `byte`, `int`, `long` or `float` values at once. Scalar conversion handles the tail and CPUs without AVX2. Complete `double` columns remain borrowed. The solver, column order and order of floating-point operations stay unchanged.
 
-Both paths start at 32,768 observations and respect `--mp-threads`. A limit of 1 disables the added work while the session retains its upstream parallelism. Small cross products also use the existing serial path. These changes leave the OLS, clustered OLS and Logit commands as controls.
+A session retains at most 1 GiB of empty column buffers for reuse. Every fit reads the current values. Replacing the dataset or setting either thread limit to one releases the buffers. In these panels the predictors are stored as bytes. Datasets already stored as doubles avoid this conversion even on upstream Rustata. Clustered OLS runs second and can reuse storage from the first fit.
 
-The merge keeps upstream's sparse columns in fixed-effects fits. Workers use absolute row indices to read the listed entries and write disjoint ranges of fitted values.
+In `ivregress`, MP schedules regressor screening, matrix packing and selected cross products. Workers compute whole tiles in observation order. In `xtreg, fe`, workers check variation in separate columns and compute fitted values in coefficient order. An MP limit of one leaves upstream scheduling in place.
 
-## Paired runs on one million observations
+## OLS version comparison
 
-Each pair ran fixed effects then IV in a fresh process for each build. We alternated which build went first. Speedup is the ratio of the unrounded Rustata and MP medians. The last column counts pairs in which MP took less time. These two-command runs are separate from the five-command chart above.
+We measured the OLS change separately from the four-way chart. Here the baseline is [the previous MP release build `c15799d`](https://github.com/haphap/rustata-mp/commit/c15799dfcd66fb70f5c0feb327d5592600fc6592), and the candidate is [MP `0972619`](https://github.com/haphap/rustata-mp/commit/09726194a2d4762ff87607687e0e78db03ea2998). Both include upstream `263bde6`. Each fresh process ran ordinary OLS and then clustered OLS. We alternated which build went first and rotated the thread settings. Both panels have 100 regressors. The last column counts pairs where the new build was faster. Times are medians.
 
-| Model | Regressors | Threads | Rustata (ms) | MP (ms) | Speedup | MP faster |
+| Model | Rows | Threads | Prior MP (ms) | MP (ms) | Speedup | MP faster |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fixed effects | 100 | 1 | 1,611.11 | 1,659.26 | 0.97× | 0/4 |
-| Fixed effects | 10 | 8 | 95.64 | 85.16 | 1.12× | 6/6 |
-| Fixed effects | 50 | 8 | 350.03 | 316.83 | 1.10× | 6/6 |
-| Fixed effects | 100 | 8 | 698.57 | 632.05 | 1.11× | 6/6 |
-| Fixed effects | 100 | 32 | 651.37 | 617.90 | 1.05× | 5/6 |
-| IV / 2SLS | 100 | 1 | 1,608.61 | 1,791.48 | 0.90× | 0/4 |
-| IV / 2SLS | 10 | 8 | 116.50 | 69.64 | 1.67× | 6/6 |
-| IV / 2SLS | 50 | 8 | 769.92 | 430.90 | 1.79× | 6/6 |
-| IV / 2SLS | 100 | 8 | 1,799.40 | 985.24 | 1.83× | 6/6 |
-| IV / 2SLS | 100 | 32 | 1,589.05 | 1,012.53 | 1.57× | 6/6 |
+| OLS | 1,000,000 | 1 | 960.37 | 955.29 | 1.01× | 3/6 |
+| OLS | 1,000,000 | 8 | 399.26 | 157.53 | 2.53× | 6/6 |
+| OLS | 1,000,000 | 16 | 362.21 | 125.43 | 2.89× | 6/6 |
+| OLS | 1,000,000 | 32 | 365.66 | 128.42 | 2.85× | 6/6 |
+| OLS | 1,000,000 | auto | 374.32 | 126.19 | 2.97× | 6/6 |
+| OLS | 10,000,000 | 1 | 9,825.12 | 9,846.43 | 1.00× | 3/4 |
+| OLS | 10,000,000 | 8 | 3,912.35 | 1,889.98 | 2.07× | 4/4 |
+| OLS | 10,000,000 | 16 | 3,477.24 | 1,411.51 | 2.46× | 4/4 |
+| OLS | 10,000,000 | 32 | 3,513.01 | 1,455.63 | 2.41× | 4/4 |
+| OLS | 10,000,000 | auto | 3,501.53 | 1,430.61 | 2.45× | 4/4 |
+| Clustered OLS | 1,000,000 | 1 | 920.56 | 907.32 | 1.01× | 3/6 |
+| Clustered OLS | 1,000,000 | 8 | 445.88 | 191.93 | 2.32× | 6/6 |
+| Clustered OLS | 1,000,000 | 16 | 401.60 | 150.86 | 2.66× | 6/6 |
+| Clustered OLS | 1,000,000 | 32 | 371.26 | 151.65 | 2.45× | 6/6 |
+| Clustered OLS | 1,000,000 | auto | 398.09 | 153.37 | 2.60× | 6/6 |
+| Clustered OLS | 10,000,000 | 1 | 11,105.14 | 10,837.80 | 1.02× | 3/4 |
+| Clustered OLS | 10,000,000 | 8 | 4,061.33 | 2,192.09 | 1.85× | 4/4 |
+| Clustered OLS | 10,000,000 | 16 | 3,573.50 | 1,778.32 | 2.01× | 4/4 |
+| Clustered OLS | 10,000,000 | 32 | 3,591.73 | 1,729.85 | 2.08× | 4/4 |
+| Clustered OLS | 10,000,000 | auto | 3,591.82 | 1,691.79 | 2.12× | 4/4 |
+
+### Repeated fits
+
+We also ran five ordinary regressions in one session on one million observations with 96 through 100 regressors. The table shows the median of four rounds in milliseconds. Fit times sum the five timers within each round. Process times include startup, loading, extraction of results, cleanup and exit.
+
+| Threads | Fits before | Fits after | Speedup | Process before | Process after | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3,797.19 | 3,793.40 | 1.00× | 3,905.58 | 3,901.21 | 1.00× |
+| 8 | 1,936.46 | 766.63 | 2.53× | 1,968.87 | 842.42 | 2.34× |
+| 16 | 1,756.99 | 572.59 | 3.07× | 1,798.61 | 656.99 | 2.74× |
+| 32 | 1,549.84 | 577.29 | 2.68× | 1,645.04 | 666.32 | 2.47× |
+| auto | 1,683.15 | 586.90 | 2.87× | 1,755.84 | 674.34 | 2.60× |
+
+At 32 threads the median peak resident memory for the five-fit process was 1,047 MiB before and 1,040 MiB after. Peak memory and the capacity a session retains between fits are different measurements.
+
+The earlier [upstream version comparison](https://github.com/haphap/rustata-mp/blob/03b1ad311cf07b3af4e3297878e981d1a611f9b9/docs/mp-estimation.md#ols-version-comparison) and [paired fixed-effects and 2SLS timings](https://github.com/haphap/rustata-mp/blob/03b1ad311cf07b3af4e3297878e981d1a611f9b9/docs/mp-estimation.md#paired-runs-on-one-million-observations) used the MP build before this OLS change.
 
 ## Numerical checks
 
-For each configuration, Rustata and Rustata/MP agreed **bit for bit on all 2,445 coefficients and 193,845 covariance entries** across all 45 cases. This includes 1, 8 and 32 threads and the separate MP `auto` run. Stata/SE 14.2 and 17.0 also agreed bit for bit with each other. Every fit used the expected number of observations and every Logit fit converged.
+For every thread setting, upstream Rustata and MP agreed **bit for bit on 2,445 coefficients and 193,845 covariance entries** across 45 fits. This covers 1, 8, 16, 32 and auto for both programs. Stata/SE 14.2 and 17.0 agreed bit for bit with each other. Each fit used the expected sample size. All Logit fits converged.
 
 Against each Stata version, **24 of 45 fits** met the threshold `abs(x - ref) <= 1e-12 * max(1, abs(ref))` for every entry. The largest absolute differences were 3.90e-11 for a coefficient and 2.50e-16 for a covariance entry. Both Rustata builds had the same differences. The maximum scaled difference was 2.22e-11. All 45 fits were within 1e-10. The largest absolute coefficient differences occurred in OLS and clustered OLS on the 10-million-row panels.
 
@@ -110,98 +119,98 @@ Each entry is the maximum of `abs(x - ref) / max(1, abs(ref))`, across the full 
 
 We also ran 60 checks on the 100,000-row panels, with eight session threads and MP limits of `1`, `3`, `32` and `auto`. The effective limits were 1, 3, 8 and 8. Every coefficient and covariance entry matched upstream Rustata bit for bit.
 
+The separate before-and-after OLS tests also covered mixed storage types, column reordering, changes to the data, sample filters, extended missing values and weights. All 128,236 coefficient and covariance entries in those 28 models matched across MP versions and thread settings. Against either Stata version, 11 of the 28 models met the 1e-12 criterion and all 28 met 1e-10.
+
 ## Workload grid
 
-The tables show one measurement per command in milliseconds. Each fixed thread column shows **Rustata → Rustata/MP**. The final column gives MP `auto`. The fixed runs used `--threads` and the default MP setting. The automatic runs used `--mp-threads auto` with no `--threads` argument, no thread environment overrides and unrestricted CPU affinity. We checked `c(mpthreads_setting)`, `c(mpthreads)` and `c(processors)`. All nine panels reported a 32-thread ceiling. Individual operations can use fewer workers.
+Each table gives single-run timings in milliseconds. The thread columns show **Rustata → Rustata/MP**, including the two automatic runs. The one-million-row panel with 100 regressors uses round one of the main chart. The column `k` counts regressors excluding the constant.
 
-We used a Ryzen 9 7950X with 16 cores and 32 logical processors, Rust 1.94.1 and the Cargo release profile. Fixed Rustata runs used CPU 0, CPUs 0–7 or all 32 logical processors. The Rustata configurations ran one at a time, reversing order for the second round of the main chart. Stata/SE 14.2 and 17.0 ran on CPUs 8 and 11 concurrently. Compilation overlapped some Stata and single-thread Rustata runs. The first part of the Rustata grid overlapped the final Stata runs. The Rustata headline and paired timings were measured separately after the other jobs completed. The reproduction commands below run all configurations sequentially. Use the [paired runs](#paired-runs-on-one-million-observations) to estimate the effect of MP scheduling.
+We ran the Rust builds one at a time on Linux x86-64, using a Ryzen 9 7950X with 16 cores, 32 logical CPUs and Rust 1.94.1. The fixed runs used CPUs 0, 0–7, 0–15 and 0–31 respectively. Both automatic runs detected a limit of 32 on all nine panels. The second round of the main chart reversed the run order.
+
+The Stata/SE measurements and numeric reference files come from the [earlier run on the same nine datasets](https://github.com/haphap/rustata-mp/blob/03b1ad311cf07b3af4e3297878e981d1a611f9b9/docs/mp-estimation.md#workload-grid). Stata 14.2 and 17.0 ran concurrently on CPUs 8 and 11. Some of those runs overlapped compilation or other benchmarks. We reused those timings and compared the new Rust results against the stored coefficient vectors and full covariance matrices.
+
+We also regenerated two panels and reran both Stata versions. We checked all five models on 100,000 rows with 10 regressors, plus ordinary and clustered OLS on one million rows with 100 regressors. All seven fits reproduced the stored coefficient and covariance hashes for both Stata versions. We excluded these extra timings from the charts. The commands below run the four programs sequentially.
 
 ### 100,000 observations
 
-| Model | Regressors | SE 14 | SE 17 | 1 thread | 8 threads | 32 threads | MP auto |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| OLS | 10 | 27.00 | 100.00 | 3.46 → 3.53 | 2.79 → 2.78 | 3.11 → 3.10 | 3.28 |
-| Clustered OLS | 10 | 33.00 | 33.00 | 3.55 → 3.65 | 1.94 → 2.07 | 3.12 → 3.19 | 3.14 |
-| Fixed effects | 10 | 195.00 | 188.00 | 11.97 → 12.29 | 6.31 → 5.80 | 8.51 → 8.26 | 8.77 |
-| IV / 2SLS | 10 | 206.00 | 185.00 | 11.37 → 11.20 | 13.35 → 8.17 | 13.55 → 9.97 | 10.13 |
-| Logit | 10 | 227.00 | 305.00 | 27.67 → 28.55 | 17.58 → 23.34 | 31.63 → 25.48 | 22.14 |
-| OLS | 50 | 146.00 | 202.00 | 22.16 → 22.16 | 15.34 → 17.22 | 16.53 → 16.71 | 17.04 |
-| Clustered OLS | 50 | 195.00 | 165.00 | 23.18 → 18.85 | 8.97 → 10.78 | 11.43 → 13.63 | 12.21 |
-| Fixed effects | 50 | 787.00 | 703.00 | 77.76 → 60.42 | 24.65 → 22.53 | 26.67 → 25.47 | 25.28 |
-| IV / 2SLS | 50 | 1,070.00 | 922.00 | 73.59 → 67.78 | 66.20 → 34.15 | 71.68 → 36.73 | 55.39 |
-| Logit | 50 | 686.00 | 726.00 | 185.45 → 192.76 | 55.95 → 55.80 | 99.22 → 91.29 | 77.10 |
-| OLS | 100 | 409.00 | 413.00 | 50.03 → 50.60 | 31.35 → 30.78 | 33.96 → 32.98 | 32.12 |
-| Clustered OLS | 100 | 494.00 | 424.00 | 49.04 → 48.19 | 20.30 → 19.89 | 25.88 → 23.56 | 32.23 |
-| Fixed effects | 100 | 1,911.00 | 1,692.00 | 139.15 → 139.77 | 51.43 → 41.64 | 56.60 → 46.82 | 48.75 |
-| IV / 2SLS | 100 | 3,136.00 | 2,622.00 | 166.70 → 160.44 | 154.54 → 76.71 | 162.60 → 78.57 | 83.31 |
-| Logit | 100 | 1,745.00 | 1,693.00 | 580.77 → 607.73 | 129.75 → 136.16 | 145.46 → 149.69 | 149.74 |
+| Model | k | SE 14.2 | SE 17.0 | 1 thread | 8 threads | 16 threads | 32 threads | Auto |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| OLS | 10 | 27.00 | 100.00 | 3.69 → 3.58 | 2.59 → 1.06 | 3.24 → 1.30 | 3.17 → 1.42 | 3.13 → 1.28 |
+| Clustered OLS | 10 | 33.00 | 33.00 | 3.65 → 3.62 | 1.99 → 1.53 | 2.96 → 1.95 | 2.78 → 2.00 | 3.44 → 2.01 |
+| Fixed effects | 10 | 195.00 | 188.00 | 12.24 → 12.85 | 6.33 → 7.52 | 8.46 → 8.99 | 7.50 → 9.89 | 8.61 → 10.35 |
+| IV / 2SLS | 10 | 206.00 | 185.00 | 11.11 → 11.47 | 12.79 → 7.74 | 15.72 → 9.23 | 13.74 → 10.15 | 14.50 → 9.50 |
+| Logit | 10 | 227.00 | 305.00 | 28.81 → 27.69 | 19.26 → 15.84 | 29.63 → 16.67 | 25.30 → 26.10 | 28.06 → 22.90 |
+| OLS | 50 | 146.00 | 202.00 | 22.24 → 22.27 | 15.15 → 6.50 | 16.96 → 7.03 | 16.05 → 6.45 | 16.32 → 6.99 |
+| Clustered OLS | 50 | 195.00 | 165.00 | 19.11 → 19.26 | 8.86 → 7.55 | 11.98 → 7.02 | 11.66 → 7.23 | 13.96 → 7.18 |
+| Fixed effects | 50 | 787.00 | 703.00 | 59.59 → 62.40 | 23.50 → 28.90 | 28.00 → 27.68 | 25.87 → 28.80 | 26.15 → 27.95 |
+| IV / 2SLS | 50 | 1,070.00 | 922.00 | 67.46 → 66.03 | 64.70 → 32.29 | 67.87 → 35.01 | 67.78 → 36.63 | 68.01 → 36.06 |
+| Logit | 50 | 686.00 | 726.00 | 192.75 → 187.13 | 55.37 → 56.72 | 73.79 → 70.46 | 65.50 → 64.73 | 63.33 → 60.63 |
+| OLS | 100 | 409.00 | 413.00 | 51.14 → 50.49 | 31.30 → 12.81 | 31.02 → 11.63 | 30.88 → 12.24 | 30.99 → 12.40 |
+| Clustered OLS | 100 | 494.00 | 424.00 | 46.91 → 46.65 | 19.15 → 16.43 | 23.12 → 16.13 | 24.31 → 16.41 | 25.14 → 16.28 |
+| Fixed effects | 100 | 1,911.00 | 1,692.00 | 140.96 → 137.84 | 48.60 → 58.59 | 53.97 → 57.14 | 52.34 → 56.70 | 55.21 → 56.77 |
+| IV / 2SLS | 100 | 3,136.00 | 2,622.00 | 159.03 → 157.87 | 158.74 → 73.53 | 154.94 → 80.52 | 157.92 → 75.26 | 150.80 → 76.62 |
+| Logit | 100 | 1,745.00 | 1,693.00 | 584.90 → 580.53 | 138.46 → 182.49 | 125.83 → 138.40 | 146.19 → 135.95 | 125.49 → 140.26 |
 
 ### 1,000,000 observations
 
-| Model | Regressors | SE 14 | SE 17 | 1 thread | 8 threads | 32 threads | MP auto |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| OLS | 10 | 227.00 | 275.00 | 38.18 → 39.29 | 28.70 → 29.03 | 30.12 → 29.16 | 28.35 |
-| Clustered OLS | 10 | 296.00 | 262.00 | 44.04 → 42.94 | 18.59 → 19.79 | 24.53 → 24.13 | 25.27 |
-| Fixed effects | 10 | 1,801.00 | 1,706.00 | 150.43 → 150.50 | 78.48 → 63.15 | 78.29 → 70.64 | 71.49 |
-| IV / 2SLS | 10 | 1,818.00 | 1,709.00 | 110.31 → 111.98 | 120.77 → 66.86 | 127.05 → 71.36 | 72.20 |
-| Logit | 10 | 1,205.00 | 1,163.00 | 309.32 → 325.63 | 181.14 → 183.17 | 274.70 → 325.12 | 300.12 |
-| OLS | 50 | 1,381.00 | 1,295.00 | 336.24 → 339.61 | 191.38 → 181.70 | 181.50 → 177.57 | 194.22 |
-| Clustered OLS | 50 | 1,845.00 | 1,589.00 | 315.51 → 304.54 | 197.63 → 199.02 | 202.00 → 203.55 | 204.55 |
-| Fixed effects | 50 | 7,638.00 | 6,860.00 | 655.32 → 656.11 | 349.83 → 310.62 | 342.10 → 308.72 | 301.28 |
-| IV / 2SLS | 50 | 10,301.00 | 8,787.00 | 762.07 → 750.61 | 698.45 → 353.97 | 715.11 → 368.76 | 354.69 |
-| Logit | 50 | 5,876.00 | 5,455.00 | 1,920.44 → 1,996.17 | 505.37 → 497.19 | 771.93 → 921.35 | 786.39 |
-| OLS | 100 | 3,999.00 | 3,410.00 | 870.66 → 869.62 | 390.40 → 393.49 | 359.50 → 368.29 | 369.05 |
-| Clustered OLS | 100 | 4,978.00 | 4,147.00 | 895.62 → 866.49 | 431.61 → 431.75 | 403.95 → 362.45 | 358.03 |
-| Fixed effects | 100 | 18,781.00 | 16,749.00 | 1,466.52 → 1,457.40 | 673.46 → 604.05 | 664.69 → 399.54 | 390.91 |
-| IV / 2SLS | 100 | 30,981.00 | 25,342.00 | 1,810.38 → 1,780.91 | 1,600.64 → 764.27 | 1,591.12 → 775.19 | 780.47 |
-| Logit | 100 | 16,327.00 | 15,298.00 | 5,550.42 → 6,254.88 | 1,178.29 → 1,122.98 | 1,448.76 → 1,407.67 | 1,353.98 |
+| Model | k | SE 14.2 | SE 17.0 | 1 thread | 8 threads | 16 threads | 32 threads | Auto |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| OLS | 10 | 227.00 | 275.00 | 38.51 → 37.97 | 29.27 → 11.26 | 28.60 → 9.83 | 27.98 → 9.65 | 30.05 → 10.51 |
+| Clustered OLS | 10 | 296.00 | 262.00 | 40.98 → 41.91 | 17.29 → 16.77 | 23.39 → 14.73 | 22.78 → 15.19 | 22.12 → 15.35 |
+| Fixed effects | 10 | 1,801.00 | 1,706.00 | 145.81 → 147.01 | 72.55 → 89.35 | 72.37 → 78.24 | 73.37 → 78.68 | 76.17 → 81.46 |
+| IV / 2SLS | 10 | 1,818.00 | 1,709.00 | 107.41 → 107.40 | 112.15 → 96.66 | 120.50 → 69.82 | 115.45 → 65.39 | 115.30 → 66.01 |
+| Logit | 10 | 1,205.00 | 1,163.00 | 305.13 → 305.91 | 151.59 → 210.18 | 238.71 → 226.07 | 159.63 → 197.86 | 196.73 → 216.71 |
+| OLS | 50 | 1,381.00 | 1,295.00 | 327.59 → 352.22 | 175.16 → 66.01 | 172.15 → 55.36 | 167.17 → 57.41 | 173.14 → 57.79 |
+| Clustered OLS | 50 | 1,845.00 | 1,589.00 | 297.14 → 298.91 | 186.37 → 74.58 | 182.11 → 62.32 | 184.02 → 66.38 | 186.59 → 66.00 |
+| Fixed effects | 50 | 7,638.00 | 6,860.00 | 631.99 → 629.81 | 326.31 → 280.59 | 309.85 → 258.76 | 307.35 → 265.19 | 317.13 → 265.61 |
+| IV / 2SLS | 50 | 10,301.00 | 8,787.00 | 725.53 → 720.63 | 653.90 → 325.72 | 656.76 → 315.17 | 649.99 → 310.08 | 650.00 → 307.16 |
+| Logit | 50 | 5,876.00 | 5,455.00 | 1,891.02 → 1,894.73 | 465.64 → 482.81 | 584.08 → 611.44 | 677.54 → 590.06 | 597.56 → 583.66 |
+| OLS | 100 | 3,999.00 | 3,410.00 | 864.36 → 870.83 | 369.13 → 155.52 | 339.24 → 130.80 | 346.75 → 122.40 | 338.41 → 127.62 |
+| Clustered OLS | 100 | 4,978.00 | 4,147.00 | 881.36 → 915.77 | 415.61 → 179.66 | 381.79 → 152.06 | 383.27 → 150.12 | 344.81 → 147.79 |
+| Fixed effects | 100 | 18,781.00 | 16,749.00 | 1,440.24 → 1,457.54 | 651.27 → 572.37 | 617.15 → 528.94 | 629.22 → 576.23 | 454.19 → 545.81 |
+| IV / 2SLS | 100 | 30,981.00 | 25,342.00 | 1,760.52 → 1,764.68 | 1,536.39 → 738.14 | 1,536.66 → 707.08 | 1,521.78 → 971.76 | 1,548.00 → 742.76 |
+| Logit | 100 | 16,327.00 | 15,298.00 | 5,944.61 → 5,966.87 | 1,259.72 → 1,170.56 | 1,269.82 → 1,170.66 | 1,588.50 → 1,617.57 | 1,470.02 → 1,392.72 |
 
 ### 10,000,000 observations
 
-| Model | Regressors | SE 14 | SE 17 | 1 thread | 8 threads | 32 threads | MP auto |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| OLS | 10 | 2,097.00 | 1,892.00 | 416.36 → 446.58 | 331.90 → 335.15 | 328.95 → 324.49 | 328.76 |
-| Clustered OLS | 10 | 3,073.00 | 2,799.00 | 733.55 → 765.00 | 436.43 → 439.83 | 427.56 → 439.13 | 431.43 |
-| Fixed effects | 10 | 18,036.00 | 17,316.00 | 1,838.61 → 1,905.86 | 1,131.18 → 989.58 | 1,107.99 → 934.54 | 954.26 |
-| IV / 2SLS | 10 | 17,510.00 | 16,653.00 | 1,627.15 → 1,752.68 | 1,673.28 → 1,103.03 | 1,690.24 → 1,104.29 | 1,091.33 |
-| Logit | 10 | 11,313.00 | 10,151.00 | 3,529.30 → 3,677.74 | 1,921.51 → 1,745.76 | 2,952.15 → 2,665.01 | 3,253.20 |
-| OLS | 50 | 13,045.00 | 12,001.00 | 3,619.51 → 3,837.55 | 1,826.78 → 1,815.86 | 1,707.07 → 1,749.36 | 1,813.34 |
-| Clustered OLS | 50 | 18,662.00 | 15,017.00 | 4,466.97 → 4,621.22 | 1,930.48 → 1,951.89 | 1,794.33 → 1,814.45 | 1,918.51 |
-| Fixed effects | 50 | 79,047.00 | 66,580.00 | 7,652.27 → 7,853.46 | 3,671.42 → 3,327.59 | 3,420.68 → 3,019.80 | 3,030.80 |
-| IV / 2SLS | 50 | 105,989.00 | 86,440.00 | 8,590.72 → 8,412.13 | 7,643.23 → 4,420.13 | 7,568.61 → 4,395.67 | 4,465.16 |
-| Logit | 50 | 58,263.00 | 58,075.00 | 20,190.47 → 19,555.56 | 5,699.92 → 5,782.11 | 7,166.59 → 7,315.09 | 7,574.52 |
-| OLS | 100 | 39,364.00 | 33,724.00 | 8,694.57 → 9,073.00 | 3,732.36 → 3,779.94 | 3,453.72 → 3,485.31 | 3,516.39 |
-| Clustered OLS | 100 | 48,229.00 | 41,111.00 | 10,489.67 → 11,023.04 | 3,903.16 → 3,969.11 | 3,516.23 → 3,526.38 | 3,631.85 |
-| Fixed effects | 100 | 229,350.00 | 193,719.00 | 16,478.53 → 16,252.61 | 6,929.37 → 6,166.55 | 6,714.05 → 5,752.89 | 5,754.81 |
-| IV / 2SLS | 100 | 311,763.00 | 262,071.00 | 19,490.31 → 18,961.71 | 16,860.77 → 8,947.86 | 16,907.42 → 8,474.07 | 9,264.30 |
-| Logit | 100 | 190,691.00 | 153,532.00 | 59,773.23 → 59,134.64 | 13,052.03 → 12,691.06 | 16,472.53 → 16,134.56 | 16,435.11 |
+| Model | k | SE 14.2 | SE 17.0 | 1 thread | 8 threads | 16 threads | 32 threads | Auto |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| OLS | 10 | 2,097.00 | 1,892.00 | 427.87 → 427.19 | 309.85 → 105.91 | 298.67 → 87.85 | 300.79 → 91.17 | 300.67 → 90.62 |
+| Clustered OLS | 10 | 3,073.00 | 2,799.00 | 735.93 → 734.48 | 418.98 → 216.11 | 396.00 → 198.64 | 406.34 → 201.25 | 404.33 → 198.82 |
+| Fixed effects | 10 | 18,036.00 | 17,316.00 | 1,809.65 → 1,832.90 | 1,064.43 → 849.99 | 978.45 → 838.71 | 985.11 → 795.49 | 997.67 → 799.58 |
+| IV / 2SLS | 10 | 17,510.00 | 16,653.00 | 1,627.37 → 1,602.91 | 1,509.48 → 830.42 | 1,506.69 → 817.68 | 1,502.25 → 817.62 | 1,509.77 → 826.34 |
+| Logit | 10 | 11,313.00 | 10,151.00 | 3,561.17 → 3,492.02 | 1,756.54 → 1,956.17 | 1,694.01 → 1,931.14 | 1,746.89 → 2,156.29 | 2,444.82 → 2,008.63 |
+| OLS | 50 | 13,045.00 | 12,001.00 | 3,596.92 → 3,635.03 | 1,714.37 → 699.01 | 1,591.95 → 621.44 | 1,559.71 → 564.33 | 1,582.65 → 548.70 |
+| Clustered OLS | 50 | 18,662.00 | 15,017.00 | 4,403.98 → 4,390.81 | 1,815.49 → 904.08 | 1,652.54 → 741.28 | 1,671.75 → 724.18 | 1,660.38 → 731.66 |
+| Fixed effects | 50 | 79,047.00 | 66,580.00 | 7,464.72 → 7,467.95 | 3,539.68 → 2,838.62 | 3,242.70 → 2,504.49 | 3,277.73 → 2,541.56 | 3,316.48 → 2,537.37 |
+| IV / 2SLS | 50 | 105,989.00 | 86,440.00 | 8,104.14 → 8,125.84 | 7,440.37 → 3,973.13 | 7,451.47 → 4,033.85 | 7,384.76 → 3,777.74 | 7,361.08 → 3,833.13 |
+| Logit | 50 | 58,263.00 | 58,075.00 | 19,231.98 → 20,414.92 | 5,575.43 → 5,219.93 | 6,323.47 → 5,406.09 | 8,363.86 → 7,224.74 | 8,129.47 → 7,099.47 |
+| OLS | 100 | 39,364.00 | 33,724.00 | 8,670.46 → 8,870.62 | 3,738.35 → 1,756.10 | 3,404.89 → 1,433.95 | 3,519.22 → 1,436.55 | 3,518.80 → 1,454.21 |
+| Clustered OLS | 100 | 48,229.00 | 41,111.00 | 10,330.21 → 10,897.83 | 3,894.55 → 2,063.00 | 3,481.88 → 1,727.39 | 3,650.03 → 1,645.95 | 3,637.36 → 1,746.71 |
+| Fixed effects | 100 | 229,350.00 | 193,719.00 | 15,983.10 → 16,318.76 | 6,873.58 → 5,842.83 | 6,803.92 → 5,552.77 | 7,060.04 → 5,762.92 | 7,098.13 → 5,848.07 |
+| IV / 2SLS | 100 | 311,763.00 | 262,071.00 | 19,657.71 → 18,836.37 | 16,854.53 → 10,718.17 | 17,761.38 → 9,452.51 | 17,341.45 → 9,828.26 | 17,352.43 → 9,402.31 |
+| Logit | 100 | 190,691.00 | 153,532.00 | 58,731.94 → 57,119.49 | 12,837.68 → 12,866.70 | 15,086.42 → 14,130.59 | 18,596.37 → 19,614.33 | 18,940.38 → 19,243.20 |
 
 ## Reproduction
 
 The [driver](../scripts/bench-mp-estimation.py) generates synthetic panels of 20 observations per firm using NumPy 2.6.0 and pandas 3.1.2 with seed 20270101. The regressor count excludes the constant. The first regressor contains a shock shared with the outcome. The IV model instruments it with one independent variable. The clustered model clusters by firm. Fixed effects absorb firm means. Logit has a separate binary outcome. The timer excludes file loading, panel setup and the extraction of the coefficient vector and covariance matrix.
 
-For the paired comparison, pass the upstream and MP release binaries. Run from the repository root with Python, NumPy and pandas available. The CLI itself has no Python dependency.
+Build both CLI programs with `cargo build --release --locked --bin rustata-cli` in their own checkouts. Pass the upstream executable first. Replace the Stata commands with the paths to your licensed Stata/SE installations. The benchmark driver requires Python with NumPy and pandas. The plot script uses only the Python 3.10+ standard library.
 
 ```sh
 python3 scripts/bench-mp-estimation.py ./upstream/rustata-cli ./target/release/rustata-cli \
-  --rows 1000000 --columns 10 50 100 --models fe iv --threads 8 --rounds 6 --pin > paired.csv
-```
+  --rows 1000000 --columns 100 --threads 1 8 16 32 --rounds 3 --pin \
+  --include-upstream-auto --include-auto --check-bits --stata-se stata14 stata17 > chart.csv
 
-Use `--columns 100 --threads 1 --rounds 4` or `--columns 100 --threads 32 --rounds 6` for the other limits. The `--pin` option requires Linux and applies only to the fixed runs. The largest panel used about 25 GiB of resident memory per Rustata process. Start with `--rows 100000` on smaller machines.
-
-For the four-way README chart, pass the upstream binary first, the current MP binary second and the two local Stata/SE executables after `--stata-se`. The driver reverses the configuration order on the second round. Compute the median of `ms` for each combination of `model`, `build` and `threads`. The `MP auto` build label distinguishes the automatic run from the fixed run even when they report the same thread count.
-
-```sh
 python3 scripts/bench-mp-estimation.py ./upstream/rustata-cli ./target/release/rustata-cli \
-  --rows 1000000 --columns 100 --threads 1 8 32 --include-auto \
-  --stata-se stata14 stata17 --rounds 3 --pin > regression-chart.csv
+  --threads 1 8 16 32 --pin --include-upstream-auto --include-auto --check-bits \
+  --stata-se stata14 stata17 > grid.csv
+
+python3 scripts/plot-mp-estimation.py --headline chart.csv --grid grid.csv
 ```
 
-To time all 45 cases once, omit the panel and round arguments. The following command runs each configuration in a fresh process.
+The chart script draws desktop and mobile SVGs under `docs/images`. When given both CSVs, it automatically uses the first round of the headline measurements for the shared panel in the grid.
 
-```sh
-python3 scripts/bench-mp-estimation.py ./upstream/rustata-cli ./target/release/rustata-cli \
-  --threads 1 8 32 --include-auto --pin --stata-se stata14 stata17 > grid.csv
-```
+The driver records the observed session limit and keeps `baseline auto` and `MP auto` distinct from fixed 32. With `--check-bits` it stops if any Rust coefficient or covariance entry differs from the first baseline run. Stata results have separate hashes and absolute differences. The `--pin` option applies to fixed runs on Linux. On a smaller machine, start with `--rows 100000` and choose the available fixed thread counts.
 
-Omit `--stata-se stata14 stata17` for a Rustata-only run. The CSV includes the observed session limit, the time, a digest of all coefficients and covariance elements, and maximum absolute differences from the first baseline thread count. Use `--mp-threads 1` or `--mp-threads 3` to limit only the candidate's extra MP work in fixed sessions. The additional run requested by `--include-auto` always uses automatic settings.
+To repeat the OLS comparison, supply the previous MP executable as the baseline and use `--models ols cluster --columns 100`. Pass `--rows 1000000 --rounds 6` or `--rows 10000000 --rounds 4`. Use `--include-auto` for the candidate and `--include-upstream-auto` for the baseline. The latter uses the baseline's default automatic policy. The original paired OLS runs passed `--mp-threads auto` explicitly to both MP executables.
