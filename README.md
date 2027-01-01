@@ -6,9 +6,34 @@ Rustata/MP runs Stata do-files and uses multiple CPU cores for design matrix pre
 
 ## Regression benchmarks
 
-**Logit and Probit.** On one million observations with 100 predictors and `--threads auto`, standalone Logit took 41.3% less time and Probit took 39.4% less time than the previous MP build. See the [Logit and Probit benchmarks](docs/mp-binary.md) for time, peak RSS and numerical checks across upstream and both MP builds.
+### Logit and Probit
 
-**Earlier five-model workflow.** With `--threads auto`, the five-model session ran at 1.61× upstream speed. Peak resident memory changed by -0.3%. The [workflow tables](docs/mp-workflows.md) compare release builds at 1, 8, 16 and 32 threads and on auto, including independent fits and the Stata/SE 14.2 and 17.0 numerical checks.
+On one million observations with 100 predictors, **Logit ran 1.98× as fast as upstream Rustata and Probit ran 1.93× as fast** on `auto`. Compared with the previous MP release build, median fit time fell **15.6% for Logit** and **13.5% for Probit**. Peak resident memory rose about 5% for each fit.
+
+<picture>
+  <source media="(max-width: 680px)" srcset="docs/images/mp-binary-scheduling-mobile.svg">
+  <img src="docs/images/mp-binary-scheduling.svg" width="880" alt="Standalone fit times at 1, 8, 16 and 32 threads and on auto. From previous to updated MP, Logit fell from 891.70 to 752.30 ms on auto and Probit from 878.62 to 760.09 ms. Both changed by less than 1% on one thread.">
+</picture>
+
+**Automatic thread selection.** Times are in milliseconds. Both change columns compare updated MP with previous MP. Peak RSS covers the whole process.
+
+| Workload | Rustata | Previous MP | Updated MP | Time change | Peak RSS change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Logit | 1,492.95 | 891.70 | **752.30** | -15.6% | +97 MiB (+5.2%) |
+| Probit | 1,464.20 | 878.62 | **760.09** | -13.5% | +94 MiB (+5.1%) |
+| Logit then Probit | 2,738.06 | 1,749.24 | **1,490.02** | -14.8% | +125 MiB (+6.7%) |
+| Six models | 5,230.96 | 2,969.90 | **2,720.43** | -8.4% | +7 MiB (+0.2%) |
+
+The six-model run fits OLS, clustered OLS, fixed effects and 2SLS before Logit and Probit in the same process. Times exclude startup and loading. Each cell uses the median of six runs on a Ryzen 9 7950X. We omitted the thread option on [Rustata `263bde6`](https://github.com/AIEconomist/rustata/commit/263bde6a485c85d5d3aa09f1098be95f08e8b825) and passed `--threads auto` to [previous MP `d91275a`](https://github.com/haphap/rustata-mp/commit/d91275a7a1fc52d0501294ad917b4207e6d3acfb) and [updated MP `56ffc63`](https://github.com/haphap/rustata-mp/commit/56ffc63f10d9c0a998264af4d14ccae9d2afdcd6). All three detected 32 logical CPUs.
+
+All three Rust builds returned bit-identical coefficients and covariance matrices across all five thread settings. [Full timings and peak RSS](docs/mp-binary-scheduling.md#comparison) · [Stata/SE 14.2 and 17.0 checks](docs/mp-binary-scheduling.md#numerical-checks) · [Reproduce the benchmark](docs/mp-binary-scheduling.md#reproduce)
+
+<details>
+<summary>Earlier Logit, Probit and five-model benchmarks</summary>
+
+In the [previous Logit and Probit comparison](docs/mp-binary.md), standalone fit times on `auto` fell 41.3% and 39.4% respectively against the preceding MP build. In the [earlier five-model workflow](docs/mp-workflows.md), MP ran at 1.61× upstream speed on `auto` with 0.3% lower peak RSS.
+
+</details>
 
 ### Earlier four-way measurements
 
@@ -340,7 +365,7 @@ On native builds, `regress`, `xtreg, fe` and `ivregress` can prepare several col
 
 A session shares up to 1 GiB of empty column buffers across these fits. Each fit rereads the current data. A narrower design releases excess buffers, and a filtered sample or a factor expansion discards incompatible storage. Logit and Probit can also create, reuse and return empty column buffers, even when the session starts with a binary fit. Replacing the dataset or setting the session limit to 1 releases these buffers.
 
-On large dense binary models, the solver transposes small tiles and processes observations in ordered panels shared across independent gradient and information rows. The scheduler considers input size, the session limit and the number of available physical cores on Linux. The explicit thread setting remains an upper bound.
+On large dense binary models, the solver transposes small tiles and processes observations in ordered panels shared across independent gradient and information rows. The [scheduler](docs/mp-binary-scheduling.md#what-changed) can use more workers for the gradient and Hessian than for lighter passes over the same rows. Each fit reuses squared column norms and preserves the original summation order. The session limit bounds all stages.
 
 For loops with increasing iteration costs, MP supplements the initial timing with a sample three quarters of the way through the remaining iterations. The session limit also applies to these loops.
 
@@ -348,7 +373,9 @@ For loops with increasing iteration costs, MP supplements the initial timing wit
 
 ## Numerical checks
 
-**Regression benchmarks.** Rustata/MP matched upstream Rustata bit for bit on all 196,290 entries at 1, 8, 16 and 32 threads and on `auto`. Against each Stata/SE version, **24 of 45 fits** met the `1e-12` scaled tolerance for every coefficient and covariance entry. The largest absolute differences were `3.90e-11` for coefficients and `2.50e-16` for covariance entries. [Checks by model](docs/mp-estimation.md#numerical-checks)
+**Logit and Probit scheduling.** Across 900 fits on the million-row panel, the three Rust builds agreed bit for bit on every coefficient and covariance entry. Against Stata/SE 14.2 and 17.0, maximum absolute coefficient errors were `5.20e-17` for Logit and `8.67e-18` for Probit. Both passed the `1e-12` scaled tolerance for coefficients and covariance. [Full checks, including mixed-type inputs](docs/mp-binary-scheduling.md#numerical-checks)
+
+**Earlier regression benchmarks.** Rustata/MP matched upstream Rustata bit for bit on all 196,290 entries at 1, 8, 16 and 32 threads and on `auto`. Against each Stata/SE version, **24 of 45 fits** met the `1e-12` scaled tolerance for every coefficient and covariance entry. The largest absolute differences were `3.90e-11` for coefficients and `2.50e-16` for covariance entries. [Checks by model](docs/mp-estimation.md#numerical-checks)
 
 **Matrix and command comparison.** We checked 25,039,883 output values per configuration separately from the timings. Rustata and Rustata/MP matched bit for bit at 1, 8 and 32 threads and in the separate MP `auto` run. Against each Stata/SE version, **15 of 16 workloads matched bit for bit and all 16 passed the tolerance below**. Both new sizes also matched an independent integer calculation in every cell. Only the three OLS coefficients differed. The maximum normalized error was 4.27 × 10⁻¹⁴.
 
