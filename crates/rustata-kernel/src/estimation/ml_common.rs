@@ -865,6 +865,7 @@ fn tile_starts<const W: usize>(n: usize) -> impl Iterator<Item = usize> {
 /// `X' diag(w) Z` for `p >= 4` and `q >= 4`, in tiles of cells that stay in registers while a block
 /// of rows is added to them. Every cell sums `(w_i x_ia) z_ib` over all rows in order.
 struct CrossTiles<'a> {
+    threads: usize,
     x: &'a [f64],
     z: &'a [f64],
     w: &'a [f64],
@@ -898,6 +899,35 @@ impl CrossTiles<'_> {
             .filter(|&(a, b)| !self.symmetric || b + B > a)
             .collect();
         let mut acc = vec![[[0.0; B]; 4]; tiles.len()];
+        // Each worker owns complete tiles. It visits all observations in the
+        // original order, so scheduling cannot change any floating-point sum.
+        if self.threads > 1
+            && self.w.len() >= crate::parallel::PARALLEL_OLS_ROW_THRESHOLD
+            && tiles.len() >= 8
+        {
+            let group = tiles.len().div_ceil(self.threads).max(4);
+            let tasks = tiles.chunks(group).zip(acc.chunks_mut(group)).collect();
+            crate::parallel::for_each_task(self.threads, tasks, |(starts, sums)| {
+                Arch::new().dispatch(
+                    #[inline(always)]
+                    || self.accumulate(starts, sums),
+                );
+            });
+        } else {
+            self.accumulate(&tiles, &mut acc);
+        }
+        let mut out = vec![0.0; p * q];
+        for (&(a, b), acc) in tiles.iter().zip(&acc) {
+            for (k, cells) in acc.iter().enumerate() {
+                out[(a + k) * q + b..][..B].copy_from_slice(cells);
+            }
+        }
+        out
+    }
+
+    #[inline(always)]
+    fn accumulate<const B: usize>(&self, tiles: &[(usize, usize)], acc: &mut [[[f64; B]; 4]]) {
+        let (p, q) = (self.p, self.q);
         let mut wx: Vec<f64> = Vec::new();
         // Few enough rows for a block of `X` and `Z` to stay in the first-level cache.
         let rows = (2048 / p.max(q)).max(8);
@@ -910,7 +940,7 @@ impl CrossTiles<'_> {
                 }
                 x = &wx;
             }
-            for (&(a, b), acc) in tiles.iter().zip(&mut acc) {
+            for (&(a, b), acc) in tiles.iter().zip(&mut *acc) {
                 let mut sums = *acc;
                 for (xi, zi) in x.chunks_exact(p).zip(z.chunks_exact(q)) {
                     for (sums, f) in sums.iter_mut().zip(&xi[a..a + 4]) {
@@ -922,13 +952,6 @@ impl CrossTiles<'_> {
                 *acc = sums;
             }
         }
-        let mut out = vec![0.0; p * q];
-        for (&(a, b), acc) in tiles.iter().zip(&acc) {
-            for (k, cells) in acc.iter().enumerate() {
-                out[(a + k) * q + b..][..B].copy_from_slice(cells);
-            }
-        }
-        out
     }
 }
 
@@ -947,6 +970,18 @@ fn mirror_upper(m: &mut [f64], p: usize) {
 /// `w_i x_ia` is zero.
 #[must_use]
 pub(crate) fn cross(x: &[f64], z: &[f64], w: &[f64], n: usize, p: usize, q: usize) -> Vec<f64> {
+    cross_with_threads(x, z, w, n, p, q, 1)
+}
+
+pub(crate) fn cross_with_threads(
+    x: &[f64],
+    z: &[f64],
+    w: &[f64],
+    n: usize,
+    p: usize,
+    q: usize,
+    threads: usize,
+) -> Vec<f64> {
     let (x, z, w) = (&x[..n * p], &z[..n * q], &w[..n]);
     // The tiles do not skip zeros. That pays unless there are few rows, or many columns with more
     // than three zeros per nonzero value, which about 64 rows from all over the data show.
@@ -958,6 +993,7 @@ pub(crate) fn cross(x: &[f64], z: &[f64], w: &[f64], n: usize, p: usize, q: usiz
     if n >= 32 && p >= 4 && q >= 4 && (p < 24 || dense()) {
         let symmetric = std::ptr::eq(x, z) && p == q && w.iter().all(|&wi| wi == 1.0);
         let mut out = Arch::new().dispatch(CrossTiles {
+            threads,
             x,
             z,
             w,
@@ -4192,6 +4228,29 @@ mod tests {
         assert_eq!(groups(&near), some(&ids, 3));
         assert_eq!(groups(&[1.0, 1.5, 2.0]), None);
         assert_eq!(groups(&[0.0, 1e300]), None);
+    }
+
+    #[test]
+    fn parallel_cross_preserves_rounding_in_overlapping_edge_tiles() {
+        let (n, p, q) = (32_771, 19, 13);
+        let x: Vec<_> = (0..n * p)
+            .map(|i| ((i * 31 % 101) as f64 - 50.0) / 7.0)
+            .collect();
+        let z: Vec<_> = (0..n * q)
+            .map(|i| ((i * 7 % 97) as f64 - 48.0) / 11.0)
+            .collect();
+        let w: Vec<_> = (0..n).map(|i| (i % 19) as f64 / 13.0).collect();
+        let ones = vec![1.0; n];
+        for (rhs, weights, cols) in [(&x, &ones, p), (&x, &w, p), (&z, &w, q)] {
+            let serial = cross(&x, rhs, weights, n, p, cols);
+            let parallel = cross_with_threads(&x, rhs, weights, n, p, cols, 3);
+            assert!(
+                serial
+                    .iter()
+                    .zip(&parallel)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
     }
 
     #[test]

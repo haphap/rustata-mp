@@ -83,8 +83,7 @@ pub(crate) const PARALLEL_EGEN_THRESHOLD: usize = 32_768;
 /// Row threshold above which within-column chunked summary/histogram scans activate.
 pub(crate) const PARALLEL_SUMMARY_ROW_THRESHOLD: usize = 262_144;
 
-/// Row threshold for tall-skinny parallel OLS (centering, Gram-Schmidt, TSQR, residual pass).
-#[cfg(not(target_arch = "wasm32"))]
+/// Row threshold for tall regression designs, including centering, screening and fitted values.
 pub(crate) const PARALLEL_OLS_ROW_THRESHOLD: usize = 32_768;
 
 /// Row threshold above which pure `BoundNumExpr` evaluations (`generate`, `replace`, `egen`, `if`)
@@ -301,4 +300,24 @@ pub(crate) fn for_each_task<T: Send>(threads: usize, mut tasks: Vec<T>, f: impl 
     }
     // What the pool did not take.
     tasks.into_iter().for_each(f);
+}
+
+/// Split a row-major output into disjoint ranges. The callback receives the
+/// first row index and must compute each row independently of all other rows.
+pub(crate) fn for_each_output_block(
+    out: &mut [f64],
+    width: usize,
+    threads: usize,
+    fill: impl Fn(usize, &mut [f64]) + Sync,
+) {
+    if out.is_empty() {
+        return;
+    }
+    if threads <= 1 || out.len() / width < PARALLEL_OLS_ROW_THRESHOLD {
+        fill(0, out);
+        return;
+    }
+    const ROWS: usize = 4096;
+    let tasks = out.chunks_mut(width * ROWS).enumerate().collect();
+    for_each_task(threads, tasks, |(i, block)| fill(i * ROWS, block));
 }

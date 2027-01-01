@@ -24,9 +24,9 @@ use crate::estimation::factor::{
     UnseenLevelPolicy, expand_design_matrix, expand_plain_wildcards, parse_factor_varlist,
 };
 use crate::estimation::ml_common::{
-    ModelDataSpec, VceSpec, abbrev, build_model_data, cluster_groups, cross, cross_vec, embed,
-    invert_sym, matmul, put, put_macros, put_weight_macros, screen_class, screen_collinear,
-    sym_eigen, sym_ginv, transpose, wald, wald_invsym,
+    ModelDataSpec, VceSpec, abbrev, build_model_data, cluster_groups, cross, cross_vec,
+    cross_with_threads, embed, invert_sym, matmul, put, put_macros, put_weight_macros,
+    screen_class, screen_collinear_with_threads, sym_eigen, sym_ginv, transpose, wald, wald_invsym,
 };
 use crate::estimation::predict::{
     add_prediction_variable, parse_predict_targets, predict_head_and_mask,
@@ -798,7 +798,8 @@ fn prepare_iv_as(
     } else {
         0
     };
-    let cols = screen_collinear(&mut md.expanded, &rows, &md.w, false);
+    let mp_threads = session.mp_threads();
+    let cols = screen_collinear_with_threads(&mut md.expanded, &rows, &md.w, false, mp_threads);
     let k = cols.len();
     if k == 0 {
         return Err(SessionError::runtime(498, "no regressors specified"));
@@ -809,7 +810,11 @@ fn prepare_iv_as(
     let cons_col = md.expanded.spec.include_constant.then(|| k_total - 1);
     let cons_pos = cols.iter().position(|&c| Some(c) == cons_col);
     let design = &md.expanded.full_columns;
-    let x = by_rows(&cols.iter().map(|&c| &design[c][..]).collect::<Vec<_>>(), n);
+    let x = by_rows(
+        &cols.iter().map(|&c| &design[c][..]).collect::<Vec<_>>(),
+        n,
+        mp_threads,
+    );
 
     // Instrument matrix: included exogenous (non-constant), `_cons`, excluded instruments.
     let inst_design = match &parsed_inst {
@@ -884,7 +889,7 @@ fn prepare_iv_as(
         ));
     }
     let l = z_cols.len();
-    let z = by_rows(&z_cols, n);
+    let z = by_rows(&z_cols, n, mp_threads);
     let w = md.w.clone();
     let y = md.y.clone();
 
@@ -1095,7 +1100,8 @@ fn exec_ivregress_with_mode(
     }
 
     // Cross products.
-    let szz = cross(z, z, w, n, l, l);
+    let mp_threads = session.mp_threads();
+    let szz = cross_with_threads(z, z, w, n, l, l, mp_threads);
     let szz_inv = invert_sym(&szz, l)
         .ok_or_else(|| SessionError::runtime(481, "instrument cross-product matrix is singular"))?;
     // The regressors `x` are the endogenous columns and then the first `k1` instruments, so most
@@ -1103,7 +1109,10 @@ fn exec_ivregress_with_mode(
     // A few regressors are summed again faster than the endogenous columns are split off.
     let k1 = k - k_endog;
     let (sxz, sxx) = if k1 < 32 {
-        (cross(x, z, w, n, k, l), cross(x, x, w, n, k, k))
+        (
+            cross_with_threads(x, z, w, n, k, l, mp_threads),
+            cross_with_threads(x, x, w, n, k, k, mp_threads),
+        )
     } else {
         let endog = leading_block(x, k, n, k_endog);
         let mut sxz = cross(&endog, z, w, n, k_endog, l);
@@ -1580,16 +1589,18 @@ fn kernel_title(kernel: &str) -> &'static str {
 
 /// The row-major matrix with `n` rows and the columns `cols`, written in blocks of rows: one long
 /// column at a time would miss the cache at every row.
-fn by_rows(cols: &[&[f64]], n: usize) -> Vec<f64> {
+fn by_rows(cols: &[&[f64]], n: usize, threads: usize) -> Vec<f64> {
     let width = cols.len();
     let mut out = vec![0.0; n * width];
-    for (block, rows) in out.chunks_mut((64 * width).max(1)).enumerate() {
-        for (j, col) in cols.iter().enumerate() {
-            for (row, &v) in rows.chunks_exact_mut(width).zip(&col[block * 64..]) {
-                row[j] = v;
+    crate::parallel::for_each_output_block(&mut out, width, threads, |first, part| {
+        for (block, rows) in part.chunks_mut(64 * width).enumerate() {
+            for (j, col) in cols.iter().enumerate() {
+                for (row, &v) in rows.chunks_exact_mut(width).zip(&col[first + block * 64..]) {
+                    row[j] = v;
+                }
             }
         }
-    }
+    });
     out
 }
 
@@ -1856,7 +1867,7 @@ mod tests {
 
     #[test]
     fn by_rows_transposes_the_columns() {
-        for n in [0, 1, 63, 64, 65, 200] {
+        for n in [0, 1, 63, 64, 65, 200, 32_769] {
             let cols: Vec<Vec<f64>> = (0..3)
                 .map(|j| (0..n).map(|i| (10 * i + j) as f64).collect())
                 .collect();
@@ -1864,8 +1875,10 @@ mod tests {
             let want: Vec<f64> = (0..n * 3)
                 .map(|cell| (10 * (cell / 3) + cell % 3) as f64)
                 .collect();
-            assert_eq!(by_rows(&cols, n), want, "{n} rows");
-            assert!(by_rows(&[], n).is_empty());
+            for threads in [1, 3] {
+                assert_eq!(by_rows(&cols, n, threads), want, "{n} rows");
+                assert!(by_rows(&[], n, threads).is_empty());
+            }
         }
     }
 

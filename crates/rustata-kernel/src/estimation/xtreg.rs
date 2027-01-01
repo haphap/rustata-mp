@@ -89,15 +89,27 @@ pub(crate) enum XtModel {
 /// `x_i'b + cons` evaluated as Stata does on the original data: slopes accumulated in
 /// coefficient order in double, then the constant added.
 fn stata_linear_fit(n: usize, cols: &[&[f64]], b: &[f64], cons: f64) -> Vec<f64> {
+    linear_fit_with_threads(n, cols, b, cons, 1)
+}
+
+fn linear_fit_with_threads(
+    n: usize,
+    cols: &[&[f64]],
+    b: &[f64],
+    cons: f64,
+    threads: usize,
+) -> Vec<f64> {
     let mut fit = vec![0.0; n];
-    for (col, bj) in cols.iter().zip(b) {
-        for (f, x) in fit.iter_mut().zip(*col) {
-            *f += bj * x;
+    crate::parallel::for_each_output_block(&mut fit, 1, threads, |first, block| {
+        for (col, bj) in cols.iter().zip(b) {
+            for (f, x) in block.iter_mut().zip(&col[first..]) {
+                *f += bj * x;
+            }
         }
-    }
-    for f in &mut fit {
-        *f += cons;
-    }
+        for f in block {
+            *f += cons;
+        }
+    });
     fit
 }
 
@@ -338,6 +350,22 @@ pub(crate) fn choose_among_ties(
 /// Whether the first collinearity check has anything of `col` to work with.
 fn above_sweep_floor(col: &[f64], w: Option<&[f64]>) -> bool {
     centered_ss(col, w) > SWEEP_FLOOR
+}
+
+/// Screen columns independently, preserving their order for the subsequent rank test.
+fn sweep_slots(cols: &[&[f64]], w: Option<&[f64]>, threads: usize) -> Vec<usize> {
+    if threads <= 1 || cols.len() < 2 || cols[0].len() < crate::parallel::PARALLEL_OLS_ROW_THRESHOLD
+    {
+        return (0..cols.len())
+            .filter(|&i| above_sweep_floor(cols[i], w))
+            .collect();
+    }
+    let mut keep = vec![false; cols.len()];
+    let tasks = keep.iter_mut().zip(cols).collect();
+    crate::parallel::for_each_task(threads, tasks, |(slot, col)| {
+        *slot = above_sweep_floor(col, w);
+    });
+    (0..cols.len()).filter(|&i| keep[i]).collect()
 }
 
 /// Residual sum of squares with an exact fit set to zero. Black-box Stata 19.5 cuts between 6.4e-15
@@ -1048,6 +1076,7 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
     let sample = panel_sample(session, &panel, &mut role, true)?;
     let n = sample.n_kept();
     let threads = session.processors();
+    let mp_threads = session.mp_threads();
     let cancel = session.cancel_token().clone();
 
     let result = {
@@ -1270,9 +1299,7 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
         // Set if the regressors themselves are too nearly collinear for the normal equations.
         let mut basis: Option<LargestFirst> = None;
         let mut kept_slots: Vec<usize> = if own_panels {
-            let slots: Vec<usize> = (0..candidate_cols.len())
-                .filter(|&slot| above_sweep_floor(cand_xc_slices[slot], w_opt))
-                .collect();
+            let slots = sweep_slots(&cand_xc_slices, w_opt, mp_threads);
             let within: Vec<&[f64]> = slots.iter().map(|&slot| cand_xc_slices[slot]).collect();
             let kept = screen(&within, false, FE_COLLINEAR_TOL)?.kept_slots;
             kept.into_iter().map(|at| slots[at]).collect()
@@ -1280,13 +1307,14 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
             // The other routines pick the within columns by largest norm. Clustering first drops, in
             // varlist order, the terms that are collinear before the within transformation. Then it
             // sweeps like `areg`, so regressors stay that hardly differ within the panels.
-            let mut slots: Vec<usize> = (0..candidate_cols.len()).collect();
-            if !legacy {
-                slots.retain(|&slot| above_sweep_floor(raw_cols[slot + 1], w_opt));
+            let mut slots: Vec<usize> = if legacy {
+                (0..candidate_cols.len()).collect()
+            } else {
+                let slots = sweep_slots(&raw_cols[1..], w_opt, mp_threads);
                 let raw: Vec<&[f64]> = slots.iter().map(|&slot| raw_cols[slot + 1]).collect();
                 let kept = screen(&raw, true, COLLINEAR_TOL)?.kept_slots;
-                slots = kept.into_iter().map(|at| slots[at]).collect();
-            }
+                kept.into_iter().map(|at| slots[at]).collect()
+            };
             slots.sort_by_key(|&slot| candidate_cols[slot]);
             for (slot, &c) in candidate_cols.iter().enumerate() {
                 if !slots.contains(&slot) {
@@ -1401,7 +1429,7 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                     .expect("active regressor slice")
             })
             .collect();
-        let xb_fit = stata_linear_fit(n, &slope_data, &beta_slopes, cons);
+        let xb_fit = linear_fit_with_threads(n, &slope_data, &beta_slopes, cons, mp_threads);
         let fit_r: Vec<f64> = (0..n).map(|i| y[i] - xb_fit[i]).collect();
         let mut panel_n = vec![0usize; n_g];
         let mut r_sum = vec![0.0; n_g];
@@ -1757,9 +1785,9 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                 // `nonest` and `dfadj` it takes back every regressor that varies within panels, even
                 // one that is collinear there.
                 let pooled_data: Vec<&[f64]> = if legacy {
-                    let varying: Vec<&[f64]> = (raw_cols[1..].iter().zip(&cand_xc_slices))
-                        .filter(|(_, within)| above_sweep_floor(within, w_opt))
-                        .map(|(&raw, _)| raw)
+                    let varying: Vec<&[f64]> = sweep_slots(&cand_xc_slices, w_opt, mp_threads)
+                        .into_iter()
+                        .map(|i| raw_cols[i + 1])
                         .collect();
                     let kept = screen(&varying, true, COLLINEAR_TOL)?.kept_slots;
                     kept.into_iter().map(|slot| varying[slot]).collect()
@@ -1783,7 +1811,7 @@ fn exec_xtreg_inner(session: &mut StataSession, rest: &str) -> Result<(), Sessio
                             .zip(&bp_slopes)
                             .map(|(&xm, &b)| b * xm)
                             .sum::<f64>();
-                    let fit = stata_linear_fit(n, &pooled_data, &bp_slopes, a_p);
+                    let fit = linear_fit_with_threads(n, &pooled_data, &bp_slopes, a_p, mp_threads);
                     let rss_pooled: f64 = (0..n)
                         .map(|i| {
                             let d = y[i] - fit[i];
@@ -3041,6 +3069,38 @@ fn predict_xtreg_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_screen_keeps_weighted_columns_in_order() {
+        let n = 32_769;
+        let x: Vec<_> = (0..n).map(|i| (i % 13) as f64).collect();
+        let constant = vec![1.0; n];
+        let mut last = constant.clone();
+        last[n - 1] += 1.0;
+        let mut weights = vec![1.0; n];
+        weights[n - 1] = 0.0;
+        let cols = [constant.as_slice(), x.as_slice(), &last, &constant, &x];
+        for threads in [1, 3] {
+            assert_eq!(sweep_slots(&cols, None, threads), vec![1, 2, 4]);
+            assert_eq!(sweep_slots(&cols, Some(&weights), threads), vec![1, 4]);
+            assert!(sweep_slots(&[], None, threads).is_empty());
+        }
+    }
+
+    #[test]
+    fn parallel_fit_keeps_slope_order_and_adds_the_constant_last() {
+        let n = 32_769;
+        let x: Vec<_> = (0..n).map(|i| (i as f64 + 1.0) / 3.0).collect();
+        let cols = [x.as_slice(), x.as_slice(), x.as_slice()];
+        let slopes = [1e18, 1.0, -1e18];
+        let serial = stata_linear_fit(n, &cols, &slopes, 0.125);
+        let parallel = linear_fit_with_threads(n, &cols, &slopes, 0.125, 3);
+        assert_eq!(parallel, serial);
+        assert_eq!(
+            linear_fit_with_threads(n, &[], &[], 0.125, 3),
+            vec![0.125; n]
+        );
+    }
 
     /// The short count must be the one of all eigenvalues, and leave close cases to it.
     #[test]
