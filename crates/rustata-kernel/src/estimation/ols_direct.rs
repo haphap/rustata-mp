@@ -1558,12 +1558,32 @@ fn exec_regress_from_parts(
     let is_by = session.in_by_group && session.user_version_num() >= 15.0;
     let is_jackknife = matches!(effective_vce, RegressVce::Jackknife(_));
     let other_rules = is_by || is_jackknife || session.in_vce_bootstrap;
+    // Plain regressions have one design column per term. Choose one pool
+    // for both widening and the solver: switching sizes between the two
+    // would rebuild the single cached pool twice per fit. Keep the existing
+    // solver budget for resampling, expanded terms and legacy MP-only caps.
+    // An if-expression may already have requested the session-sized pool
+    // to evaluate its mask. Reuse it across fits with that filter.
+    let mut threads = session.processors();
+    if threads > 1
+        && only.is_none()
+        && sample_spec.if_expr.is_none()
+        && !other_rules
+        && matches!(effective_vce, RegressVce::Ols)
+        && session.mp_threads_setting() == crate::parallel::MpThreads::Auto
+        && !has_factor_terms(parsed_rhs)
+    {
+        threads = super::ols_threads::for_fit(n_rows, parsed_rhs.terms.len(), threads);
+    }
     let mut work = if only.is_none() && !other_rules {
         super::design_scratch::Work::take(session, n_rows)
     } else {
         session.design_scratch = Default::default();
         None
     };
+    if let Some(work) = &mut work {
+        work.limit_pool(threads);
+    }
     let data = only.as_ref().map_or(session.dataset(), |only| only.data);
     let mut expanded = if other_rules {
         expand_design_matrix_borrowed(data, sample, parsed_rhs, "", include_constant)?
@@ -1624,7 +1644,6 @@ fn exec_regress_from_parts(
         return Err(SessionError::runtime(2001, "insufficient observations"));
     }
 
-    let threads = session.processors();
     let cancel = session.cancel_token().clone();
     if cancel.is_cancelled() {
         return Err(SessionError::interrupted());
@@ -7155,6 +7174,30 @@ mod tests {
             }
         }
         assert!(max_rel <= rtol, "{label}: max_rel={max_rel:.3e} > {rtol}");
+    }
+
+    #[test]
+    fn plain_ols_keeps_bits_and_session_limits_across_pool_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = StataSession::new(dir.path());
+        session
+            .eval(
+                "set obs 65539\ngen byte x = mod(_n, 31)\ngen float z = mod(_n, 29)/7\n\
+                 gen double y = 2*x - z + mod(_n, 17)/13",
+            )
+            .unwrap();
+        let mut reference = None;
+        for limit in [1, 8, 3, 16, 32, 1] {
+            let active = session.set_processors(limit).unwrap();
+            session.eval("regress y x z").unwrap();
+            assert_eq!(session.processors(), active);
+            session.eval("assert e(sample) == 1").unwrap();
+            let bits = (
+                extract_mat_bits(&session, "b"),
+                extract_mat_bits(&session, "V"),
+            );
+            assert_eq!(&bits, reference.get_or_insert_with(|| bits.clone()));
+        }
     }
 
     #[test]

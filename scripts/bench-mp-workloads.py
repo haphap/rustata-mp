@@ -76,7 +76,7 @@ def workloads(square_sizes=None, *, for_stata=False):
     yield "sort", DATA, "sort k\nsort id\n", 4, (
         'assert id == _n\nassert k == mod(id*65537, 262147)\nmata: C=st_data(.,("id","k"))\n'
     )
-    yield "ols", DATA, "quietly regress y x z\n", 16, 'mata: C=st_matrix("e(b)")\n'
+    yield "ols", DATA, "quietly regress y x z\n", 128, 'mata: C=st_matrix("e(b)")\n'
 
 
 def stata_workloads(square_sizes=None):
@@ -84,7 +84,7 @@ def stata_workloads(square_sizes=None):
     # Use identical batches for the Stata, fixed-thread and MP auto comparisons.
     repeat = {
         "tall": 12, "wide": 12, "long_dot": 12, "cross": 16, "predict": 128,
-        "loop800": 8, "sort": 3, "ols": 8,
+        "loop800": 8, "sort": 3,
     }
     for name, setup, op, reps, capture in workloads(square_sizes, for_stata=True):
         yield name, setup, op, repeat.get(name, reps), capture
@@ -113,8 +113,11 @@ def run_stata(binary, version, path):
 
 def run(binary, threads, case, stata_version=None, *, upstream_auto=False):
     name, setup, op, reps, capture = case
+    # A two-predictor fit can take less than a millisecond. Warm the worker
+    # pool before comparing steady-state times across fresh processes.
+    warmups = 64 if name == "ols" else 1
     source = (
-        setup + op + "timer clear 1\ntimer on 1\n" + op * reps + "timer off 1\n"
+        setup + op * warmups + "timer clear 1\ntimer on 1\n" + op * reps + "timer off 1\n"
         + capture + 'mata: st_numscalar("seconds",timer_value(1)[1])\n'
         'mata: st_numscalar("check",sum(C))\n'
     )
@@ -184,7 +187,7 @@ def main():
     )
     parser.add_argument(
         "--rounds", type=int,
-        help="override rounds per workload (default 15, or 5 for 4096 × 4096)",
+        help="override rounds per workload (default 15, 24 for OLS, 5 for 4096 × 4096)",
     )
     parser.add_argument("--pin", action="store_true", help="use the first N allowed CPUs on Linux")
     args = parser.parse_args()
@@ -233,7 +236,7 @@ def main():
         limits = [*limits, None]
     pairs = []
     for case in cases:
-        count = args.rounds or (5 if case[0] == "square4096" else 15)
+        count = args.rounds or {"square4096": 5, "ols": 24}.get(case[0], 15)
         pairs.extend((case, n, count) for n in limits)
     rounds = max(count for _, _, count in pairs)
     writer = csv.writer(sys.stdout, lineterminator="\n")

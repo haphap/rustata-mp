@@ -47,6 +47,11 @@ impl Work {
         })
     }
 
+    pub(super) fn limit_pool(&mut self, workers: usize) {
+        self.pool = self.pool.min(workers);
+        self.limit = self.limit.min(self.pool);
+    }
+
     pub(super) fn discard(&mut self) {
         self.spare = Scratch::default();
     }
@@ -70,7 +75,7 @@ impl Work {
             jobs.push((slot, input, dst));
         }
         drop(spare);
-        // Keep the session's existing pool. A smaller MP cap bounds the number
+        // Keep the solver's pool. A smaller MP cap bounds the number
         // of independently runnable tasks, without changing the solver's limit.
         let group = if self.limit < self.pool {
             jobs.len().div_ceil(self.limit).max(1)
