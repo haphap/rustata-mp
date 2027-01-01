@@ -1,133 +1,132 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="398" height="852" viewBox="0 0 398 852" role="img" aria-labelledby="title desc">
-<title id="title">Standalone Logit and Probit fits by thread setting</title>
-<desc id="desc">Median time in milliseconds over six runs with one million observations and 100 predictors. All bars start at zero and use the same scale. For each thread setting the bars show upstream Rustata, previous MP, and updated MP. The percentages measure the change from previous MP.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="398" height="824" viewBox="0 0 398 824" role="img" aria-labelledby="title desc">
+<title id="title">Logit and Probit speed relative to Stata/SE 17.0 on one core</title>
+<desc id="desc">1,000,000 observations · 100 predictors. Median times over 6 runs, in milliseconds. Bar lengths show the Stata time for each model divided by the time of each fit. Both panels have the same linear scale. Only Rustata and Rustata/MP use multiple threads.</desc>
 <style>
 text { font: 14px Inter, -apple-system, "Segoe UI", Arial, sans-serif; fill: #21242c }
-.heading { font-size: 18px; font-weight: 700 }
+.title { font-size: 18px; font-weight: 700 }
+.model { font-size: 15px; font-weight: 700 }
+.small { font-size: 13px; font-weight: 600 }
+.num { font: 600 15px "JetBrains Mono", "Liberation Mono", monospace }
 .note { font-size: 13px; fill: #505968 }
-.key { font-size: 13px; font-weight: 600 }
-.thread { font-size: 14px; font-weight: 600 }
-.num { font: 14px "Liberation Mono", monospace }
-.strong { font-weight: 700 }
 .paper { fill: #fbfaf6 }
-.band { fill: #f1f1ee }
-.auto { fill: #e2f2ec }
-.rule { stroke: #cdd5d8 }
-.upstream { fill: #3863a3 }
-.before { fill: #bf642c }
-.after { fill: #087466 }
-.change { fill: #006557; font-weight: 700 }
+.band { fill: #eeeee8 }
+.tint { fill: #f5ece3 }
+.line { fill: #dfe2e1 }
+.se14 { fill: #75518c }
+.se17 { fill: #087466 }
+.rust { fill: #1e4da0 }
+.mp { fill: #b43218 }
 @media (prefers-color-scheme: dark) {
   text { fill: #f5f5ef }
   .note { fill: #c3ccda }
   .paper { fill: #191e25 }
   .band { fill: #252b35 }
-  .auto { fill: #173733 }
-  .rule { stroke: #414852 }
-  .upstream { fill: #93baff }
-  .before { fill: #ffa97a }
-  .after { fill: #64d5ba }
-  .change { fill: #86e5ca }
+  .tint { fill: #352620 }
+  .line { fill: #414852 }
+  .se14 { fill: #d8baff }
+  .se17 { fill: #78debf }
+  .rust { fill: #93baff }
+  .mp { fill: #ffa28b }
 }
+
+.num { font-size: 14px }
+.speed { font-size: 14px; font-weight: 600 }
+.divider { stroke: #9ba3ab; opacity: 0.45 }
 </style>
-<rect x="0" y="0" width="398" height="852" rx="10" class="paper"/>
-<rect x="14" y="13" width="14" height="10" rx="2" class="upstream"/>
-<text x="35" y="24" text-anchor="start" class="key">Rustata</text>
-<rect x="138" y="13" width="14" height="10" rx="2" class="before"/>
-<text x="159" y="24" text-anchor="start" class="key">Previous MP</text>
-<rect x="270" y="13" width="14" height="10" rx="2" class="after"/>
-<text x="291" y="24" text-anchor="start" class="key">Updated MP</text>
-<text x="12" y="61" text-anchor="start" class="note">Threads</text>
-<text x="76" y="61" text-anchor="start" class="heading">Logit (ms)</text>
-<text x="384" y="61" text-anchor="end" class="note">Change</text>
-<text x="35" y="111" text-anchor="middle" class="thread">1</text>
-<text x="384" y="131" text-anchor="end" class="change">−0.5%</text>
-<rect x="66" y="81" width="177.353" height="11" rx="2" class="upstream"/>
-<text x="251.353" y="91" text-anchor="start" class="num">5,879.09</text>
-<rect x="66" y="101" width="159.656" height="11" rx="2" class="before"/>
-<text x="233.656" y="111" text-anchor="start" class="num">5,292.46</text>
-<rect x="66" y="121" width="158.885" height="11" rx="2" class="after"/>
-<text x="232.885" y="131" text-anchor="start" class="num strong">5,266.91</text>
-<rect x="0" y="142" width="398" height="71" rx="0" class="band"/>
-<text x="35" y="182" text-anchor="middle" class="thread">8</text>
-<text x="384" y="202" text-anchor="end" class="change">−8.6%</text>
-<rect x="66" y="152" width="40.141" height="11" rx="2" class="upstream"/>
-<text x="114.141" y="162" text-anchor="start" class="num">1,330.64</text>
-<rect x="66" y="172" width="31.092" height="11" rx="2" class="before"/>
-<text x="105.092" y="182" text-anchor="start" class="num">1,030.67</text>
-<rect x="66" y="192" width="28.425" height="11" rx="2" class="after"/>
-<text x="102.425" y="202" text-anchor="start" class="num strong">942.27</text>
-<text x="35" y="253" text-anchor="middle" class="thread">16</text>
-<text x="384" y="273" text-anchor="end" class="change">−12.2%</text>
-<rect x="66" y="223" width="41.332" height="11" rx="2" class="upstream"/>
-<text x="115.332" y="233" text-anchor="start" class="num">1,370.13</text>
-<rect x="66" y="243" width="26.78" height="11" rx="2" class="before"/>
-<text x="100.78" y="253" text-anchor="start" class="num">887.73</text>
-<rect x="66" y="263" width="23.518" height="11" rx="2" class="after"/>
-<text x="97.518" y="273" text-anchor="start" class="num strong">779.59</text>
-<rect x="0" y="284" width="398" height="71" rx="0" class="band"/>
-<text x="35" y="324" text-anchor="middle" class="thread">32</text>
-<text x="384" y="344" text-anchor="end" class="change">−15.7%</text>
-<rect x="66" y="294" width="44.305" height="11" rx="2" class="upstream"/>
-<text x="118.305" y="304" text-anchor="start" class="num">1,468.69</text>
-<rect x="66" y="314" width="26.877" height="11" rx="2" class="before"/>
-<text x="100.877" y="324" text-anchor="start" class="num">890.95</text>
-<rect x="66" y="334" width="22.655" height="11" rx="2" class="after"/>
-<text x="96.655" y="344" text-anchor="start" class="num strong">751.00</text>
-<rect x="0" y="355" width="398" height="71" rx="0" class="auto"/>
-<text x="35" y="395" text-anchor="middle" class="thread">auto</text>
-<text x="384" y="415" text-anchor="end" class="change">−15.6%</text>
-<rect x="66" y="365" width="45.037" height="11" rx="2" class="upstream"/>
-<text x="119.037" y="375" text-anchor="start" class="num">1,492.95</text>
-<rect x="66" y="385" width="26.9" height="11" rx="2" class="before"/>
-<text x="100.9" y="395" text-anchor="start" class="num">891.70</text>
-<rect x="66" y="405" width="22.694" height="11" rx="2" class="after"/>
-<text x="96.694" y="415" text-anchor="start" class="num strong">752.30</text>
-<text x="12" y="453" text-anchor="start" class="note">Threads</text>
-<text x="76" y="453" text-anchor="start" class="heading">Probit (ms)</text>
-<text x="384" y="453" text-anchor="end" class="note">Change</text>
-<text x="35" y="503" text-anchor="middle" class="thread">1</text>
-<text x="384" y="523" text-anchor="end" class="change">−0.1%</text>
-<rect x="66" y="473" width="176.124" height="11" rx="2" class="upstream"/>
-<text x="250.124" y="483" text-anchor="start" class="num">5,838.36</text>
-<rect x="66" y="493" width="160.419" height="11" rx="2" class="before"/>
-<text x="234.419" y="503" text-anchor="start" class="num">5,317.77</text>
-<rect x="66" y="513" width="160.253" height="11" rx="2" class="after"/>
-<text x="234.253" y="523" text-anchor="start" class="num strong">5,312.25</text>
-<rect x="0" y="534" width="398" height="71" rx="0" class="band"/>
-<text x="35" y="574" text-anchor="middle" class="thread">8</text>
-<text x="384" y="594" text-anchor="end" class="change">−8.4%</text>
-<rect x="66" y="544" width="40.207" height="11" rx="2" class="upstream"/>
-<text x="114.207" y="554" text-anchor="start" class="num">1,332.83</text>
-<rect x="66" y="564" width="31.175" height="11" rx="2" class="before"/>
-<text x="105.175" y="574" text-anchor="start" class="num">1,033.44</text>
-<rect x="66" y="584" width="28.568" height="11" rx="2" class="after"/>
-<text x="102.568" y="594" text-anchor="start" class="num strong">947.00</text>
-<text x="35" y="645" text-anchor="middle" class="thread">16</text>
-<text x="384" y="665" text-anchor="end" class="change">−2.4%</text>
-<rect x="66" y="615" width="41.539" height="11" rx="2" class="upstream"/>
-<text x="115.539" y="625" text-anchor="start" class="num">1,376.97</text>
-<rect x="66" y="635" width="26.081" height="11" rx="2" class="before"/>
-<text x="100.081" y="645" text-anchor="start" class="num">864.56</text>
-<rect x="66" y="655" width="25.46" height="11" rx="2" class="after"/>
-<text x="99.46" y="665" text-anchor="start" class="num strong">843.98</text>
-<rect x="0" y="676" width="398" height="71" rx="0" class="band"/>
-<text x="35" y="716" text-anchor="middle" class="thread">32</text>
-<text x="384" y="736" text-anchor="end" class="change">−12.8%</text>
-<rect x="66" y="686" width="44.006" height="11" rx="2" class="upstream"/>
-<text x="118.006" y="696" text-anchor="start" class="num">1,458.77</text>
-<rect x="66" y="706" width="26.061" height="11" rx="2" class="before"/>
-<text x="100.061" y="716" text-anchor="start" class="num">863.91</text>
-<rect x="66" y="726" width="22.727" height="11" rx="2" class="after"/>
-<text x="96.727" y="736" text-anchor="start" class="num strong">753.40</text>
-<rect x="0" y="747" width="398" height="71" rx="0" class="auto"/>
-<text x="35" y="787" text-anchor="middle" class="thread">auto</text>
-<text x="384" y="807" text-anchor="end" class="change">−13.5%</text>
-<rect x="66" y="757" width="44.17" height="11" rx="2" class="upstream"/>
-<text x="118.17" y="767" text-anchor="start" class="num">1,464.20</text>
-<rect x="66" y="777" width="26.505" height="11" rx="2" class="before"/>
-<text x="100.505" y="787" text-anchor="start" class="num">878.62</text>
-<rect x="66" y="797" width="22.929" height="11" rx="2" class="after"/>
-<text x="96.929" y="807" text-anchor="start" class="num strong">760.09</text>
-<text x="199" y="838" text-anchor="middle" class="note">Shorter is faster  ·  Change vs. previous MP</text>
+<rect x="0" y="0" width="398.000" height="824" rx="10" class="paper"/>
+<rect x="12" y="12" width="13.000" height="10" rx="2" class="se17"/>
+<text x="32.00" y="23" text-anchor="start" class="small">Stata/SE 17.0</text>
+<rect x="155" y="12" width="13.000" height="10" rx="2" class="rust"/>
+<text x="175.00" y="23" text-anchor="start" class="small">Rustata</text>
+<rect x="257" y="12" width="13.000" height="10" rx="2" class="mp"/>
+<text x="277.00" y="23" text-anchor="start" class="small">Rustata/MP</text>
+<text x="199.00" y="50" text-anchor="middle" class="note">Speed vs. Stata/SE on one core  ·  longer is faster</text>
+<text x="11.00" y="86" text-anchor="start" class="note">Threads</text>
+<text x="78.00" y="86" text-anchor="start" class="title">Logit</text>
+<text x="384.00" y="86" text-anchor="end" class="note">ms / fit</text>
+<text x="34.00" y="148" text-anchor="middle" class="model">1</text>
+<rect x="69" y="110" width="8.800" height="13" rx="2" class="se17"/>
+<text x="84.80" y="122" text-anchor="start" class="speed se17">1.00×</text>
+<text x="384.00" y="122" text-anchor="end" class="num se17">14,597.00</text>
+<rect x="69" y="136" width="21.849" height="13" rx="2" class="rust"/>
+<text x="97.85" y="148" text-anchor="start" class="speed rust">2.48×</text>
+<text x="384.00" y="148" text-anchor="end" class="num rust">5,879.09</text>
+<rect x="69" y="162" width="24.389" height="13" rx="2" class="mp"/>
+<text x="100.39" y="174" text-anchor="start" class="speed mp">2.77×</text>
+<text x="384.00" y="174" text-anchor="end" class="num mp">5,266.91</text>
+<rect x="0" y="187" width="398.000" height="62" rx="0" class="band"/>
+<text x="34.00" y="223" text-anchor="middle" class="model">8</text>
+<rect x="69" y="198" width="96.535" height="13" rx="2" class="rust"/>
+<text x="172.54" y="210" text-anchor="start" class="speed rust">10.97×</text>
+<text x="384.00" y="210" text-anchor="end" class="num rust">1,330.64</text>
+<rect x="69" y="224" width="136.324" height="13" rx="2" class="mp"/>
+<text x="212.32" y="236" text-anchor="start" class="speed mp">15.49×</text>
+<text x="384.00" y="236" text-anchor="end" class="num mp">942.27</text>
+<text x="34.00" y="285" text-anchor="middle" class="model">16</text>
+<rect x="69" y="260" width="93.753" height="13" rx="2" class="rust"/>
+<text x="169.75" y="272" text-anchor="start" class="speed rust">10.65×</text>
+<text x="384.00" y="272" text-anchor="end" class="num rust">1,370.13</text>
+<rect x="69" y="286" width="164.770" height="13" rx="2" class="mp"/>
+<text x="240.77" y="298" text-anchor="start" class="speed mp">18.72×</text>
+<text x="384.00" y="298" text-anchor="end" class="num mp">779.59</text>
+<rect x="0" y="311" width="398.000" height="62" rx="0" class="band"/>
+<text x="34.00" y="347" text-anchor="middle" class="model">32</text>
+<rect x="69" y="322" width="87.461" height="13" rx="2" class="rust"/>
+<text x="163.46" y="334" text-anchor="start" class="speed rust">9.94×</text>
+<text x="384.00" y="334" text-anchor="end" class="num rust">1,468.69</text>
+<rect x="69" y="348" width="171.044" height="13" rx="2" class="mp"/>
+<text x="247.04" y="360" text-anchor="start" class="speed mp">19.44×</text>
+<text x="384.00" y="360" text-anchor="end" class="num mp">751.00</text>
+<rect x="0" y="373" width="398.000" height="62" rx="0" class="tint"/>
+<text x="34.00" y="409" text-anchor="middle" class="model">auto</text>
+<rect x="69" y="384" width="86.040" height="13" rx="2" class="rust"/>
+<text x="162.04" y="396" text-anchor="start" class="speed rust">9.78×</text>
+<text x="384.00" y="396" text-anchor="end" class="num rust">1,492.95</text>
+<rect x="69" y="410" width="170.749" height="13" rx="2" class="mp"/>
+<text x="246.75" y="422" text-anchor="start" class="speed mp">19.40×</text>
+<text x="384.00" y="422" text-anchor="end" class="num mp">752.30</text>
+<text x="11.00" y="458" text-anchor="start" class="note">Threads</text>
+<text x="78.00" y="458" text-anchor="start" class="title">Probit</text>
+<text x="384.00" y="458" text-anchor="end" class="note">ms / fit</text>
+<text x="34.00" y="520" text-anchor="middle" class="model">1</text>
+<rect x="69" y="482" width="8.800" height="13" rx="2" class="se17"/>
+<text x="84.80" y="494" text-anchor="start" class="speed se17">1.00×</text>
+<text x="384.00" y="494" text-anchor="end" class="num se17">11,639.50</text>
+<rect x="69" y="508" width="17.544" height="13" rx="2" class="rust"/>
+<text x="93.54" y="520" text-anchor="start" class="speed rust">1.99×</text>
+<text x="384.00" y="520" text-anchor="end" class="num rust">5,838.36</text>
+<rect x="69" y="534" width="19.281" height="13" rx="2" class="mp"/>
+<text x="95.28" y="546" text-anchor="start" class="speed mp">2.19×</text>
+<text x="384.00" y="546" text-anchor="end" class="num mp">5,312.25</text>
+<rect x="0" y="559" width="398.000" height="62" rx="0" class="band"/>
+<text x="34.00" y="595" text-anchor="middle" class="model">8</text>
+<rect x="69" y="570" width="76.850" height="13" rx="2" class="rust"/>
+<text x="152.85" y="582" text-anchor="start" class="speed rust">8.73×</text>
+<text x="384.00" y="582" text-anchor="end" class="num rust">1,332.83</text>
+<rect x="69" y="596" width="108.161" height="13" rx="2" class="mp"/>
+<text x="184.16" y="608" text-anchor="start" class="speed mp">12.29×</text>
+<text x="384.00" y="608" text-anchor="end" class="num mp">947.00</text>
+<text x="34.00" y="657" text-anchor="middle" class="model">16</text>
+<rect x="69" y="632" width="74.386" height="13" rx="2" class="rust"/>
+<text x="150.39" y="644" text-anchor="start" class="speed rust">8.45×</text>
+<text x="384.00" y="644" text-anchor="end" class="num rust">1,376.97</text>
+<rect x="69" y="658" width="121.363" height="13" rx="2" class="mp"/>
+<text x="197.36" y="670" text-anchor="start" class="speed mp">13.79×</text>
+<text x="384.00" y="670" text-anchor="end" class="num mp">843.98</text>
+<rect x="0" y="683" width="398.000" height="62" rx="0" class="band"/>
+<text x="34.00" y="719" text-anchor="middle" class="model">32</text>
+<rect x="69" y="694" width="70.215" height="13" rx="2" class="rust"/>
+<text x="146.22" y="706" text-anchor="start" class="speed rust">7.98×</text>
+<text x="384.00" y="706" text-anchor="end" class="num rust">1,458.77</text>
+<rect x="69" y="720" width="135.955" height="13" rx="2" class="mp"/>
+<text x="211.95" y="732" text-anchor="start" class="speed mp">15.45×</text>
+<text x="384.00" y="732" text-anchor="end" class="num mp">753.40</text>
+<rect x="0" y="745" width="398.000" height="62" rx="0" class="tint"/>
+<text x="34.00" y="781" text-anchor="middle" class="model">auto</text>
+<rect x="69" y="756" width="69.955" height="13" rx="2" class="rust"/>
+<text x="145.95" y="768" text-anchor="start" class="speed rust">7.95×</text>
+<text x="384.00" y="768" text-anchor="end" class="num rust">1,464.20</text>
+<rect x="69" y="782" width="134.758" height="13" rx="2" class="mp"/>
+<text x="210.76" y="794" text-anchor="start" class="speed mp">15.31×</text>
+<text x="384.00" y="794" text-anchor="end" class="num mp">760.09</text>
 </svg>

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare three release builds on Logit and Probit. Requires Linux, NumPy and pandas."""
+"""Benchmark Rustata, Rustata/MP and optionally Stata/SE 17 on Logit and Probit."""
 
 import argparse
 import csv
@@ -8,6 +8,7 @@ from itertools import permutations
 import os
 from pathlib import Path
 import runpy
+import shutil
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -18,11 +19,10 @@ FLOW = runpy.run_path(str(Path(__file__).with_name("bench-mp-workflows.py")))
 BENCH = FLOW["BENCH"]
 MODELS = list(BENCH["commands"](3))
 LAYOUTS = {"logit": ["logit"], "probit": ["probit"], "pair": ["logit", "probit"], "full": MODELS}
-BUILDS = ("upstream", "before", "after")
 
 
-def schedule(modes, rounds):
-    orders = list(permutations(BUILDS))
+def schedule(modes, rounds, builds):
+    orders = list(permutations(b for b in builds if b != "stata17"))
     for r in range(rounds):
         shift = r % len(modes)
         for j, t in enumerate(modes[shift:] + modes[:shift]):
@@ -32,10 +32,23 @@ def schedule(modes, rounds):
             for layout in layouts:
                 offset = modes.index(t) + list(LAYOUTS).index(layout)
                 yield r + 1, t, layout, orders[(r + offset) % len(orders)]
+    # SE has a single processor setting. Run its four layouts once per
+    # round, independently of the number of Rust thread configurations.
+    if "stata17" in builds:
+        for r in range(rounds):
+            for layout in (reversed(LAYOUTS) if r % 2 else LAYOUTS):
+                yield r + 1, 1, layout, ("stata17",)
 
 
 def run(args, data):
-    builds = {b: FLOW["release"](getattr(args, b)) for b in BUILDS}
+    builds = {"upstream": FLOW["release"](args.upstream)}
+    # Preserve the CSV and matrix keys used by the three-build benchmarks.
+    mp = "after" if args.before else "mp"
+    if args.before:
+        builds["before"] = FLOW["release"](args.before)
+    builds[mp] = FLOW["release"](args.mp)
+    if args.stata17:
+        builds["stata17"] = (args.stata17, "")
     modes = [*args.threads, None]
     reference, values = {}, {}
     with data.open("rb") as stream:
@@ -46,14 +59,15 @@ def run(args, data):
         "layout", "fit_ms", "wall_ms", "peak_rss_kib", "minor_faults", "major_faults",
         *[m + "_ms" for m in MODELS], *[m + "_sha256" for m in MODELS],
     ])
-    for r, t, layout, order in schedule(modes, args.rounds):
+    for r, t, layout, order in schedule(modes, args.rounds, builds):
         settings = SimpleNamespace(models=LAYOUTS[layout], pin=True)
         for i, b in enumerate(order, start=1):
             binary, digest = builds[b]
             profile = FLOW["Profile"]()
+            version = "17.0" if b == "stata17" else None
             blocks, cpus = BENCH["measure"](
-                binary, data, args.rows, args.columns, settings, t, None,
-                None if b == "upstream" else "auto", runner=profile,
+                binary, data, args.rows, args.columns, settings, t, version,
+                "auto" if b in ("before", mp) else None, runner=profile,
             )
             if cpus != (t or len(os.sched_getaffinity(0))):
                 raise ValueError(f"Unexpected session limit: {b}, {t}, {cpus}")
@@ -61,8 +75,15 @@ def run(args, data):
             for m, block in zip(settings.models, blocks, strict=True):
                 result = block[:, :-1]
                 raw = result.tobytes()
-                if reference.setdefault(m, raw) != raw:
+                # Require exact repeatability within each implementation.
+                # Stata and the Rust solvers can differ in their last bits.
+                if reference.setdefault((version, m), raw) != raw:
                     raise ValueError(f"Numerical mismatch: round {r}, {b}, {t}, {layout}, {m}")
+                if version:
+                    error = abs(result - values[mp, m]) / np.maximum(1, abs(result))
+                    tolerance = 1e-12 if m in ("logit", "probit") else 1e-10
+                    if error.max() > tolerance:
+                        raise ValueError(f"{m} differs from Stata/SE 17 by {error.max():.3g} (scaled)")
                 if (b, m) not in values:
                     values[b, m] = result.copy()
                 times[m] = block[0, -1] * 1000
@@ -80,10 +101,12 @@ def run(args, data):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for b in BUILDS:
-        parser.add_argument(b)
+    parser.add_argument("upstream")
+    parser.add_argument("before", nargs="?", help="optional additional MP release build")
+    parser.add_argument("mp")
+    parser.add_argument("--stata17", metavar="PATH", help="also time a licensed Stata/SE 17 on one CPU")
     parser.add_argument("--threads", type=int, nargs="+", default=[1, 8, 16, 32])
-    parser.add_argument("--rounds", type=int, default=6, help="use multiples of six for balanced order")
+    parser.add_argument("--rounds", type=int, default=6, help="six rounds balance either two or three Rust builds")
     parser.add_argument("--rows", type=int, default=1_000_000)
     parser.add_argument("--columns", type=int, default=100)
     parser.add_argument("--panel", type=Path, help="existing synthetic data from bench-mp-estimation")
@@ -91,6 +114,11 @@ def main():
     args = parser.parse_args()
     if not sys.platform.startswith("linux") or sys.version_info < (3, 11):
         parser.error("requires Linux and Python 3.11 or later")
+    if args.stata17:
+        path = shutil.which(args.stata17)
+        if not path:
+            parser.error(f"Stata/SE 17 executable not found: {args.stata17}")
+        args.stata17 = Path(path).absolute()
     if args.rows <= 0 or args.rows % 20 or args.columns < 3 or args.rounds <= 0:
         parser.error("use positive rounds, a positive multiple of 20 rows and at least three columns")
     if (len(set(args.threads)) != len(args.threads) or min(args.threads) <= 0
