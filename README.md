@@ -1,8 +1,21 @@
 # Rustata/MP
 
-Rustata/MP runs Stata do-files and uses multiple CPU cores for dense Mata matrix products and selected loops. It tracks the `master` branch of [Rustata](https://github.com/AIEconomist/rustata).
+Rustata/MP runs Stata do-files and uses multiple CPU cores for selected steps in fixed-effects and instrumental-variable regressions, dense Mata matrix products, and selected loops. It tracks the `master` branch of [Rustata](https://github.com/AIEconomist/rustata).
 
-[Four-way comparison](#stata-14-and-17-vs-rustata-and-rustatamp) · [15 more workloads](#15-more-workloads) · [Build and run](#run-rustatamp) · [Thread controls](#thread-controls) · [Numerical checks](#numerical-checks) · [Track upstream](#track-upstream)
+[Regression benchmarks](#regression-benchmarks) · [Four-way comparison](#stata-14-and-17-vs-rustata-and-rustatamp) · [15 more workloads](#15-more-workloads) · [Build and run](#run-rustatamp) · [Thread controls](#thread-controls) · [Numerical checks](#numerical-checks) · [Track upstream](#track-upstream)
+
+## Regression benchmarks
+
+On one million observations with 100 regressors and eight threads, **2SLS ran 2.17× as fast** and **fixed effects ran 1.15× as fast** as the previous MP build. Each cell compares the two medians from six paired runs with alternating build order.
+
+| Model | 10 regressors | 50 regressors | 100 regressors |
+| --- | ---: | ---: | ---: |
+| IV / 2SLS | 1.90× | 1.99× | 2.17× |
+| Fixed effects | 1.12× | 1.16× | 1.15× |
+
+The MP limit controls additional column checks and fitted values in `xtreg, fe` and additional screening, matrix packing and cross products in `ivregress`. The coefficients and covariance matrices matched upstream bit for bit across all 45 model and size combinations.
+
+[Five models, Stata comparisons and numerical differences](docs/mp-estimation.md) · [Benchmark script](scripts/bench-mp-estimation.py)
 
 ## Mata matrix multiplication benchmarks
 
