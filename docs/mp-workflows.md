@@ -1,5 +1,7 @@
 # Regression workflows
 
+These measurements predate the dense binary likelihood changes. See [Logit and Probit](mp-binary.md) for the three-build comparison.
+
 A fixed-effects regression following two OLS fits can have a different memory footprint from the same regression in a fresh session. The [workflow driver](../scripts/bench-mp-workflows.py) measures both cases on the same synthetic data. It compares upstream Rustata and Rustata/MP with the same session limits. The [earlier four-way charts](mp-estimation.md) have a different baseline and run all five estimators in one process.
 
 ## Upstream comparison with unified thread controls

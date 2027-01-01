@@ -1,12 +1,14 @@
 # Rustata/MP
 
-Rustata/MP runs Stata do-files and uses multiple CPU cores for design matrix preparation in OLS, fixed-effects and instrumental-variable regressions, dense Mata matrix products, and selected loops. It tracks the `master` branch of [Rustata](https://github.com/AIEconomist/rustata).
+Rustata/MP runs Stata do-files and uses multiple CPU cores for design matrix preparation in OLS, fixed-effects and instrumental-variable regressions, Logit and Probit estimation, dense Mata matrix products, and selected loops. It tracks the `master` branch of [Rustata](https://github.com/AIEconomist/rustata).
 
 [Regression benchmarks](#regression-benchmarks) · [Matrix and command comparison](#stata-14-and-17-vs-rustata-and-rustatamp) · [15 more workloads](#15-more-workloads) · [Build and run](#run-rustatamp) · [Thread controls](#thread-controls) · [Numerical checks](#numerical-checks) · [Track upstream](#track-upstream)
 
 ## Regression benchmarks
 
-**Current workflow test.** With `--threads auto`, the five-model session ran at 1.61× upstream speed. Peak resident memory changed by -0.3%. The [workflow tables](docs/mp-workflows.md) compare release builds at 1, 8, 16 and 32 threads and on auto, including independent fits and the Stata/SE 14.2 and 17.0 numerical checks.
+**Logit and Probit.** On one million observations with 100 predictors and `--threads auto`, standalone Logit took 41.3% less time and Probit took 39.4% less time than the previous MP build. See the [Logit and Probit benchmarks](docs/mp-binary.md) for time, peak RSS and numerical checks across upstream and both MP builds.
+
+**Earlier five-model workflow.** With `--threads auto`, the five-model session ran at 1.61× upstream speed. Peak resident memory changed by -0.3%. The [workflow tables](docs/mp-workflows.md) compare release builds at 1, 8, 16 and 32 threads and on auto, including independent fits and the Stata/SE 14.2 and 17.0 numerical checks.
 
 ### Earlier four-way measurements
 
@@ -336,7 +338,9 @@ For large dense real products, workers compute independent blocks of rows. Each 
 
 On native builds, `regress`, `xtreg, fe` and `ivregress` can prepare several columns at once for full samples of at least 32,768 rows with plain continuous predictors. It widens complete `byte`, `int`, `long` and `float` columns to doubles using AVX2 on supported x86-64 CPUs and scalar conversion elsewhere. OLS and fixed effects can borrow complete `double` columns. The solvers keep their original summation order.
 
-A session shares up to 1 GiB of empty column buffers across these fits. Each fit rereads the current data. A narrower design releases excess buffers, and a filtered sample or a factor expansion discards incompatible storage. A subsequent Logit or Probit fit can use the spare columns and releases them after fitting. Replacing the dataset or setting the session limit to 1 releases these buffers.
+A session shares up to 1 GiB of empty column buffers across these fits. Each fit rereads the current data. A narrower design releases excess buffers, and a filtered sample or a factor expansion discards incompatible storage. Logit and Probit can also create, reuse and return empty column buffers, even when the session starts with a binary fit. Replacing the dataset or setting the session limit to 1 releases these buffers.
+
+On large dense binary models, the solver transposes small tiles and processes observations in ordered panels shared across independent gradient and information rows. The scheduler considers input size, the session limit and the number of available physical cores on Linux. The explicit thread setting remains an upper bound.
 
 For loops with increasing iteration costs, MP supplements the initial timing with a sample three quarters of the way through the remaining iterations. The session limit also applies to these loops.
 

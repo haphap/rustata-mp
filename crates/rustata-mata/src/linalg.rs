@@ -2297,6 +2297,25 @@ impl QuadScoreInfoPart<'_> {
         assert!(x.len() == g.len() * self.stride && g.len() == h.len());
         crate::simd_kernels::quad_score_info(x, self.stride, g, h, self.first, self.sum, self.comp);
     }
+
+    /// Same inputs and ordered compensation as [`Self::add_rows`], for dense
+    /// likelihood panels that will be reused by multiple workers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the input row counts disagree.
+    pub fn add_rows_blocked(&mut self, x: &[f64], g: &[f64], h: &[f64]) {
+        assert!(x.len() == g.len() * self.stride && g.len() == h.len());
+        crate::simd_kernels::quad_score_info_blocked(
+            x,
+            self.stride,
+            g,
+            h,
+            self.first,
+            self.sum,
+            self.comp,
+        );
+    }
 }
 
 /// One side of a cross product: data, optional constant column, optional means to subtract.

@@ -126,7 +126,7 @@ def main():
     parser.add_argument("--columns", type=int, default=100)
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--threads", nargs="+", type=int, default=[1, 8, 16, 32])
-    parser.add_argument("--models", nargs="+", choices=MODELS, default=MODELS)
+    parser.add_argument("--models", nargs="+", choices=MODELS, default=BENCH["DEFAULT_MODELS"])
     parser.add_argument("--layout", choices=["both", "single", "workflow"], default="both")
     parser.add_argument("--panel", type=Path, help="reuse a synthetic panel from bench-mp-estimation")
     args = parser.parse_args()

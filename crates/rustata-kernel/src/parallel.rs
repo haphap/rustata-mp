@@ -120,6 +120,42 @@ pub fn host_processors_max() -> usize {
     }
 }
 
+/// Count distinct cores represented in this thread's allowed CPU set. On
+/// systems without topology information, keep the session's logical limit.
+pub(crate) fn physical_limit(limit: usize) -> usize {
+    #[cfg(target_os = "linux")]
+    if limit > 1
+        && let Some(cores) = allowed_cores()
+    {
+        return limit.min(cores);
+    }
+    limit
+}
+
+#[cfg(target_os = "linux")]
+fn allowed_cores() -> Option<usize> {
+    use std::collections::BTreeSet;
+    // Read affinity for this fit. It may change between commands in a session.
+    let status = std::fs::read_to_string("/proc/thread-self/status").ok()?;
+    let list = status
+        .lines()
+        .find_map(|s| s.strip_prefix("Cpus_allowed_list:"))?;
+    let mut siblings = BTreeSet::new();
+    for group in list.trim().split(',') {
+        let (lo, hi) = group.split_once('-').unwrap_or((group, group));
+        let (lo, hi) = (lo.parse::<usize>().ok()?, hi.parse::<usize>().ok()?);
+        for cpu in lo..=hi {
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+            let set = std::fs::read_to_string(path).ok()?;
+            if set.trim().is_empty() {
+                return None;
+            }
+            siblings.insert(set);
+        }
+    }
+    (!siblings.is_empty()).then_some(siblings.len())
+}
+
 /// Resolve the default session processor count from environment variables:
 /// `RUSTATA_THREADS` takes precedence over `RAYON_NUM_THREADS`, falling back to `max`.
 #[must_use]

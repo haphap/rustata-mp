@@ -47,15 +47,6 @@ impl Work {
         })
     }
 
-    /// Consumers with their own working matrices may drain an existing pool
-    /// without starting a new one or retaining columns after the fit.
-    pub(super) fn take_existing(session: &mut StataSession, rows: usize) -> Option<Self> {
-        if session.design_scratch.0.is_empty() {
-            return None;
-        }
-        Self::take(session, rows)
-    }
-
     pub(super) fn discard(&mut self) {
         self.spare = Scratch::default();
     }
@@ -106,7 +97,7 @@ impl Work {
         })
     }
 
-    /// IV materializes a fully owned design. Reclaim only columns we filled,
+    /// IV and binary likelihoods materialize a fully owned design. Reclaim only columns we filled,
     /// never an omitted term, the intercept or a copy of a borrowed double.
     pub(super) fn recycle_owned(self, columns: &mut [Vec<f64>]) -> Scratch {
         self.collect(|slot| std::mem::take(&mut columns[slot]))

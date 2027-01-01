@@ -485,6 +485,7 @@ struct RowDesign {
     n: usize,
     p: usize,
     rows: RowStorage,
+    blocked: bool,
 }
 
 enum RowStorage {
@@ -497,30 +498,100 @@ enum RowStorage {
     Sparse(NonzeroRows),
 }
 
+/// A dense, full-width likelihood pass is limited by the cores available to
+/// the process, by the number of row tasks and by the independent output rows.
+/// Sparse inputs and small fits use the original solver and thread settings.
+fn dense_limit(n: usize, p: usize, limit: usize) -> usize {
+    let row_tasks = n.div_ceil(TASK_ROWS);
+    let work = n.saturating_mul(p).saturating_mul(p);
+    // Keep about a million products per worker before enlisting another one.
+    limit
+        .min(row_tasks)
+        .min(p + 1)
+        .min(work.div_ceil(1 << 20))
+        .max(1)
+}
+
+/// Copy small rectangles into the row-major likelihood design. Each output
+/// row is touched while still in cache. Keep the exact selected row order,
+/// including gaps left by separation. Padding was initialized to +0.0.
+fn transpose_tile(columns: &[&[f64]], rows: &[usize], x: &mut [f64], stride: usize) -> bool {
+    let mut finite = true;
+    // Eight adjacent outputs share a cache line. Limit the number of live
+    // destination rows, especially on wide designs with a power-of-two stride.
+    let height = (4096 / stride).clamp(8, 64);
+    for (indices, dst) in rows.chunks(height).zip(x.chunks_mut(height * stride)) {
+        for (j, cols) in columns.chunks(8).enumerate() {
+            let start = 8 * j;
+            if let Ok(cols) = <&[&[f64]; 8]>::try_from(cols) {
+                for (row, &r) in dst.chunks_exact_mut(stride).zip(indices) {
+                    let values = cols.map(|col| col[r]);
+                    for v in values {
+                        finite &= v.is_finite();
+                    }
+                    row[start..start + 8].copy_from_slice(&values);
+                }
+            } else {
+                for (row, &r) in dst.chunks_exact_mut(stride).zip(indices) {
+                    for (cell, col) in row[start..].iter_mut().zip(cols) {
+                        *cell = col[r];
+                        finite &= cell.is_finite();
+                    }
+                }
+            }
+        }
+    }
+    finite
+}
+
 impl RowDesign {
     /// Gather `columns[c][rows[k]]` as entry `(k, c)`.
     fn new(columns: &[&[f64]], rows: &[usize], threads: usize) -> Self {
+        Self::with_limit(columns, rows, threads, None)
+    }
+
+    fn with_limit(
+        columns: &[&[f64]],
+        rows: &[usize],
+        threads: usize,
+        limit: Option<usize>,
+    ) -> Self {
         let (n, p) = (rows.len(), columns.len());
         // Whole rows if at least half of the entries would be stored.
         let most = (n * p).saturating_sub(1) / 2;
         let storage = NonzeroRows::gather(columns, rows, most, threads)
             .map(RowStorage::Sparse)
-            .or_else(|| Self::dense(columns, rows, threads))
+            .or_else(|| Self::dense(columns, rows, limit.unwrap_or(threads), limit.is_some()))
             .or_else(|| {
                 NonzeroRows::gather(columns, rows, usize::MAX, threads).map(RowStorage::Sparse)
             });
         let rows = storage.expect("the last form takes any number of entries");
-        Self { n, p, rows }
+        let blocked = limit.is_some() && matches!(rows, RowStorage::Dense { .. });
+        Self {
+            n,
+            p,
+            rows,
+            blocked,
+        }
     }
 
     /// [`RowStorage::Dense`], or `None` if an entry is not finite.
-    fn dense(columns: &[&[f64]], rows: &[usize], threads: usize) -> Option<RowStorage> {
+    fn dense(
+        columns: &[&[f64]],
+        rows: &[usize],
+        threads: usize,
+        blocked: bool,
+    ) -> Option<RowStorage> {
         let stride = QuadScoreInfo::stride(columns.len());
         let mut x = vec![0.0; rows.len() * stride];
         let mut finite = vec![true; rows.len().div_ceil(TASK_ROWS)];
         let tasks = x.chunks_mut(TASK_ROWS * stride).zip(rows.chunks(TASK_ROWS));
         let tasks = tasks.zip(&mut finite).collect();
         for_each_task(threads, tasks, |((x, rows), finite)| {
+            if blocked {
+                *finite = transpose_tile(columns, rows, x, stride);
+                return;
+            }
             for (rows, block) in rows.chunks(ROW_BLOCK).zip(x.chunks_mut(ROW_BLOCK * stride)) {
                 for (c, col) in columns.iter().enumerate() {
                     for (row, &r) in block.chunks_exact_mut(stride).zip(rows) {
@@ -795,9 +866,22 @@ impl BinaryData<'_> {
                 weigh(task * TASK_ROWS, z, tail);
             });
             let (g, h) = (&pass.z[..], &pass.tail[..]);
-            for_each_task(self.threads, parts, |mut part| {
-                add(&mut part, 0..g.len(), g, h)
-            });
+            if self.x.blocked {
+                // All partitions consume the same bounded panel before moving
+                // on. Each cell retains its own sum and compensation throughout.
+                let stride = QuadScoreInfo::stride(self.p);
+                let height = ((16 << 20) / size_of::<f64>() / stride).max(ROW_BLOCK);
+                for start in (0..g.len()).step_by(height) {
+                    let end = (start + height).min(g.len());
+                    for_each_task(self.threads, parts.iter_mut().collect(), |part| {
+                        add(part, start..end, &g[start..end], &h[start..end]);
+                    });
+                }
+            } else {
+                for_each_task(self.threads, parts, |mut part| {
+                    add(&mut part, 0..g.len(), g, h)
+                });
+            }
             return;
         }
         let blocks = pass.z.chunks_mut(ROW_BLOCK);
@@ -819,7 +903,12 @@ impl BinaryData<'_> {
                 let mut acc = QuadScoreInfo::new(p);
                 let ranges = balanced_ranges(&acc.row_costs(), self.threads);
                 self.add_weighted_rows(pass, acc.parts(ranges), |part, rows, g, h| {
-                    part.add_rows(&x[rows.start * stride..rows.end * stride], g, h);
+                    let panel = &x[rows.start * stride..rows.end * stride];
+                    if self.x.blocked {
+                        part.add_rows_blocked(panel, g, h);
+                    } else {
+                        part.add_rows(panel, g, h);
+                    }
                 });
                 acc.finish()
             }
@@ -2887,9 +2976,9 @@ fn exec_binary_mle(
         Some(ov) => extract_numeric_vec(session.dataset(), ov, sample.kept_rows())?,
         None => vec![0.0; n_kept],
     };
-    // A binary model following a linear fit can consume its empty buffers.
-    // Standalone fits keep their original allocation and execution path.
-    let mut work = super::design_scratch::Work::take_existing(session, n_kept);
+    // A standalone fit can populate the same bounded pool as a linear fit.
+    // Always refill from the current data, including after edits or a new sample.
+    let mut work = super::design_scratch::Work::take(session, n_kept);
     let mut expanded = expand_design_with_work(
         session.dataset(),
         &sample,
@@ -2999,7 +3088,26 @@ fn exec_binary_mle(
         .map(|&c| expanded.full_columns[c].as_slice())
         .collect();
     let threads = likelihood_threads(n, session);
-    let x = RowDesign::new(&columns, &alive_idx, threads);
+    let limit = if !cfg!(target_arch = "wasm32")
+        && n >= crate::parallel::PARALLEL_OLS_ROW_THRESHOLD
+        && p >= 8
+        && (session.mp_threads() > 1
+            || session.mp_threads_setting() == crate::parallel::MpThreads::Auto)
+    {
+        Some(dense_limit(
+            n,
+            p,
+            crate::parallel::physical_limit(session.mp_threads()),
+        ))
+    } else {
+        None
+    };
+    let x = RowDesign::with_limit(&columns, &alive_idx, threads, limit);
+    let threads = if x.blocked {
+        limit.unwrap_or(threads)
+    } else {
+        threads
+    };
     let mut y = Vec::with_capacity(n);
     let mut w = Vec::with_capacity(n);
     let mut off = Vec::with_capacity(n);
@@ -3646,6 +3754,9 @@ fn exec_binary_mle(
         );
     }
 
+    if let Some(work) = work {
+        session.design_scratch = work.recycle_owned(&mut expanded.full_columns);
+    }
     let dropped: Vec<usize> = (0..n_kept).filter(|&i| !alive[i]).collect();
     let solver_map = sample.project_solver_drops(&dropped)?;
     let mut result = EstimationResult {
@@ -3681,6 +3792,24 @@ fn exec_binary_mle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiled_transpose_selects_rows_and_preserves_padding() {
+        let columns = design(301, 19, 0.95, 94);
+        let cols: Vec<_> = columns.iter().map(Vec::as_slice).collect();
+        let rows: Vec<_> = (0..301).rev().step_by(2).collect();
+        let mut x = vec![0.0; rows.len() * 20];
+        assert!(transpose_tile(&cols, &rows, &mut x, 20));
+        for (out, &r) in x.chunks_exact(20).zip(&rows) {
+            for (v, col) in out.iter().zip(&columns) {
+                assert_eq!(v.to_bits(), col[r].to_bits());
+            }
+            assert_eq!(out[19].to_bits(), 0);
+        }
+        assert_eq!(dense_limit(1_000_000, 101, 16), 16);
+        assert_eq!(dense_limit(32_768, 8, 32), 2);
+        assert_eq!(dense_limit(100_000, 100, 1), 1);
+    }
 
     fn ln_cdf(z: f64) -> f64 {
         ln_cdf_from(z, normal_tail(z))

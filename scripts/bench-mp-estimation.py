@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time five estimators on synthetic panels. Requires NumPy and pandas for the driver only."""
+"""Time estimators on synthetic panels. Requires NumPy and pandas for the driver only."""
 
 import argparse
 import csv
@@ -35,6 +35,9 @@ def panel(path, n, k):
     pd.DataFrame(cols, copy=False).to_stata(path, write_index=False, version=118)
 
 
+DEFAULT_MODELS = ["ols", "cluster", "fe", "iv", "logit"]
+
+
 def commands(k):
     x = [f"x{i}" for i in range(1, k + 1)]
     rhs = " ".join(x)
@@ -44,6 +47,7 @@ def commands(k):
         "fe": f"xtreg y {rhs}, fe",
         "iv": f"ivregress 2sls y {' '.join(x[1:])} (x1 = z)",
         "logit": f"logit buy {rhs}, nolog",
+        "probit": f"probit buy {rhs}, nolog",
     }
 
 
@@ -64,7 +68,7 @@ def do_file(n, k, models, threads, version):
             f"mata: R{i}=R{i},J(rows(R{i}),1,timer_value(1)[1])",
             f"assert e(N)=={n}",
         ])
-        if name == "logit":
+        if name in ("logit", "probit"):
             code.append("assert e(converged)==1")
     blocks = " \\ ".join(f"R{i}" for i in range(len(models)))
     code.append(f"mata: results=({blocks})")
@@ -153,7 +157,7 @@ def main():
     parser.add_argument("--pin", action="store_true", help="use the first N allowed CPUs on Linux")
     parser.add_argument("--rows", type=int, nargs="+", default=[100_000, 1_000_000, 10_000_000])
     parser.add_argument("--columns", type=int, nargs="+", default=[10, 50, 100])
-    parser.add_argument("--models", nargs="+", choices=list(commands(3)), default=list(commands(3)))
+    parser.add_argument("--models", nargs="+", choices=list(commands(3)), default=DEFAULT_MODELS)
     parser.add_argument("--rounds", type=int, default=1, help="reverse build order on even rounds")
     args = parser.parse_args()
     if min(args.rounds, *args.threads) < 1 or min(args.columns) < 3:

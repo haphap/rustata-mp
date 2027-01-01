@@ -129,3 +129,15 @@ fn serial_within_reloads_packed_columns_after_a_partial_batch() {
         }
     }
 }
+
+#[test]
+fn standalone_binary_fits_refill_columns_and_match_upstream_after_edits() {
+    compare(&[
+        "gen int q = mod(_n,103)\ngen float r = mod(_n,79)/11\ngen byte t = mod(_n,61)\ngen byte w = 1 + mod(firm,3)\nlogit buy x a b c d q r t, nolog",
+        "replace q = -10 in 71/100\nprobit buy r q t d c b a x [fw=w], nolog",
+        "replace a = .a in 13/17\nlogit buy x a b c d q r t, vce(robust) nolog",
+        "replace a = 21 in 13/17\nprobit buy t r q a b c d x if _n>1, vce(cluster firm) nolog",
+        "logit buy x a b c d q r t x, nolog",
+        "regress y t a c q r",
+    ]);
+}

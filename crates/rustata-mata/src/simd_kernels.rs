@@ -3758,6 +3758,122 @@ impl WithSimd for QuadScoreInfoOp<'_> {
     }
 }
 
+/// Keep a small strip of the information matrix and a panel of observations hot together.
+/// Pairing observations only saves loads and stores: each lane updates (sum, comp)
+/// twice in the original order, including the skip for zero information weights.
+struct BlockedScoreInfo<'a>(QuadScoreInfoOp<'a>);
+
+impl WithSimd for BlockedScoreInfo<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, simd: S) {
+        const STRIP: usize = 8;
+        const PAIR: usize = 2;
+        let lanes = S::F64_LANES;
+        if !self.0.stride.is_multiple_of(lanes) {
+            return self.0.with_simd(simd);
+        }
+        let QuadScoreInfoOp {
+            x,
+            stride,
+            g,
+            h,
+            first,
+            sum,
+            comp,
+        } = self.0;
+        // Target 16 KiB of input, leaving space for the sum and correction strips.
+        let height = (2048 / stride).clamp(PAIR, 64) & !1;
+        for (block, panel) in x.chunks(height * stride).enumerate() {
+            let strips = sum
+                .chunks_mut(STRIP * stride)
+                .zip(comp.chunks_mut(STRIP * stride));
+            for (part, (sums, comps)) in strips.enumerate() {
+                for (pair, input) in panel.chunks(PAIR * stride).enumerate() {
+                    let i = block * height + pair * PAIR;
+                    let rows = input.len() / stride;
+                    let xs: [&[f64]; PAIR] = std::array::from_fn(|j| {
+                        if j < rows {
+                            &input[j * stride..(j + 1) * stride]
+                        } else {
+                            &[]
+                        }
+                    });
+                    let outputs = sums
+                        .chunks_exact_mut(stride)
+                        .zip(comps.chunks_exact_mut(stride));
+                    for (offset, (s, c)) in outputs.enumerate() {
+                        let a = first + part * STRIP + offset;
+                        let len = if a == 0 {
+                            stride
+                        } else {
+                            a.next_multiple_of(lanes)
+                        };
+                        let weights: [f64; PAIR] = std::array::from_fn(|j| {
+                            if j >= rows {
+                                0.0
+                            } else if a == 0 {
+                                g[i + j]
+                            } else {
+                                h[i + j] * xs[j][a - 1]
+                            }
+                        });
+                        if rows == PAIR && (a == 0 || weights.iter().all(|&v| v != 0.0)) {
+                            let scales = weights.map(|v| simd.splat_f64s(v));
+                            let rhs = xs.map(|x| S::as_simd_f64s(&x[..len]).0);
+                            let sv = S::as_mut_simd_f64s(&mut s[..len]).0;
+                            let cv = S::as_mut_simd_f64s(&mut c[..len]).0;
+                            for (k, (dst, correction)) in sv.iter_mut().zip(cv).enumerate() {
+                                let (mut acc, mut err) = (*dst, *correction);
+                                for j in 0..PAIR {
+                                    let prod = simd.mul_f64s(scales[j], rhs[j][k]);
+                                    (acc, err) = quad_add_vec(simd, acc, err, prod);
+                                }
+                                (*dst, *correction) = (acc, err);
+                            }
+                        } else {
+                            for j in 0..rows {
+                                if a == 0 || weights[j] != 0.0 {
+                                    quad_axpy_row(
+                                        simd,
+                                        &mut s[..len],
+                                        &mut c[..len],
+                                        weights[j],
+                                        &xs[j][..len],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn quad_score_info_blocked(
+    x: &[f64],
+    stride: usize,
+    g: &[f64],
+    h: &[f64],
+    first: usize,
+    sum: &mut [f64],
+    comp: &mut [f64],
+) {
+    if stride != 0 {
+        arch().dispatch(BlockedScoreInfo(QuadScoreInfoOp {
+            x,
+            stride,
+            g,
+            h,
+            first,
+            sum,
+            comp,
+        }));
+    }
+}
+
 /// Accumulate `g_i * x_i` into row 0 and `(h_i * x_ia) * x_i` into row `a + 1` of the `stride`-wide
 /// `(sum, comp)` rows, in ascending `i`. Only columns `0..=a` of row `a + 1` are meaningful.
 /// `sum` and `comp` hold the rows from row `first` on.
@@ -8052,6 +8168,52 @@ f_seq()
                     let bm = Matrix::from_vec(panels.len(), k, out).unwrap();
                     assert_real_bits_eq(&format!("panelsum {label} k={k}"), &bm, &ref_m);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_score_info_preserves_sum_and_correction_in_partial_panels() {
+        for p in [3usize, 8, 17, 32, 101, 257] {
+            let stride = crate::linalg::QuadScoreInfo::stride(p);
+            let n = 131;
+            let x: Vec<_> = (0..stride * n)
+                .map(|i| {
+                    if i % stride >= p {
+                        0.0
+                    } else {
+                        ((i * 7 % 31) as f64 - 15.0) / 13.0
+                    }
+                })
+                .collect();
+            let g: Vec<_> = (0..n).map(|i| (i as f64).cos()).collect();
+            let h: Vec<_> = (0..n).map(|i| (i % 11) as f64 / 17.0).collect();
+            for first in [0, 1, p / 2, p] {
+                let size = (p + 1 - first) * stride;
+                let run = |blocked| {
+                    let (mut sum, mut comp) = (vec![0.; size], vec![0.; size]);
+                    let kernel = if blocked {
+                        quad_score_info_blocked
+                    } else {
+                        quad_score_info
+                    };
+                    for range in [0..43, 43..n] {
+                        kernel(
+                            &x[range.start * stride..range.end * stride],
+                            stride,
+                            &g[range.clone()],
+                            &h[range],
+                            first,
+                            &mut sum,
+                            &mut comp,
+                        );
+                    }
+                    sum.into_iter()
+                        .chain(comp)
+                        .map(f64::to_bits)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(run(false), run(true), "p={p}, first={first}");
             }
         }
     }
