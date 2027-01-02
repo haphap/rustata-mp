@@ -140,11 +140,11 @@ Rustata/MP accelerates regressions, matrix products and loops in Stata do-files 
 
 ### Commands
 
-**OLS (262,147 rows, 2 predictors)** · 79.61× vs. Stata/SE 17 · **1.40× vs. Rustata**
+**Loop (6,400 iterations)** · 330.76× vs. Stata/SE 17 · **1.19× vs. Rustata**
 
 <picture>
   <source media="(max-width: 680px)" srcset="docs/images/mp-performance-commands-mobile.svg">
-  <img src="docs/images/mp-performance-commands.svg" width="880" alt="Commands. OLS (262,147 rows, 2 predictors) took 17.00 ms in Stata/SE 14.2, 15.38 ms in Stata/SE 17, 0.270 ms in upstream Rustata and 0.193 ms in Rustata/MP. Rustata used Default and Rustata/MP used Auto.">
+  <img src="docs/images/mp-performance-commands.svg" width="880" alt="Commands. The 6,400-iteration loop took 1,071.67 ms in Stata/SE 14.2, 1,027.00 ms in Stata/SE 17, 3.69 ms in upstream Rustata and 3.10 ms in Rustata/MP. Rustata used Default and Rustata/MP used Auto.">
 </picture>
 
 <details>
@@ -152,10 +152,16 @@ Rustata/MP accelerates regressions, matrix products and loops in Stata do-files 
 
 | Workload | Engine | 1 | 8 | 16 | 32 | Default / Auto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Loop · 400 | Rustata | 0.357 | 0.488 | 0.506 | 0.488 | 0.499 |
-|  | Rustata/MP | 0.351 | 0.503 | 0.481 | 0.484 | 0.488 |
-| Loop · 800 | Rustata | 0.992 | 1.29 | 1.28 | 1.30 | 1.31 |
-|  | Rustata/MP | 0.950 | 1.27 | 1.24 | 1.26 | 1.24 |
+| Loop · 400 | Rustata | 0.363 | 0.497 | 0.497 | 0.488 | 0.495 |
+|  | Rustata/MP | 0.366 | 0.380 | 0.384 | 0.383 | 0.381 |
+| Loop · 800 | Rustata | 0.993 | 1.27 | 1.26 | 1.27 | 1.26 |
+|  | Rustata/MP | 0.991 | 1.03 | 1.03 | 1.03 | 1.04 |
+| Loop · 1,600 | Rustata | 3.03 | 3.60 | 3.63 | 3.63 | 3.72 |
+|  | Rustata/MP | 3.06 | 0.767 | 0.559 | 0.527 | 0.507 |
+| Loop · 3,200 | Rustata | 10.35 | 2.29 | 1.59 | 1.40 | 1.38 |
+|  | Rustata/MP | 10.13 | 2.00 | 1.34 | 1.15 | 1.14 |
+| Loop · 6,400 | Rustata | 37.50 | 6.92 | 4.43 | 3.63 | 3.69 |
+|  | Rustata/MP | 36.92 | 6.22 | 3.85 | 3.13 | 3.10 |
 | Sort twice | Rustata | 7.04 | 3.28 | 5.67 | 7.28 | 7.48 |
 |  | Rustata/MP | 7.38 | 3.41 | 4.88 | 7.55 | 7.30 |
 | Cross-product | Rustata | 0.846 | 0.877 | 0.852 | 0.875 | 0.951 |

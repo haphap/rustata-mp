@@ -4,9 +4,9 @@
 
 All times are **median milliseconds**. The charts divide each reference median by the MP median before rounding. Values below 1× favor the reference. Small differences can vary between runs.
 
-Stata/SE 14.2 and 17.0 used one CPU. We built [upstream Rustata `263bde6`](https://github.com/AIEconomist/rustata/commit/263bde6a485c85d5d3aa09f1098be95f08e8b825) and [Rustata/MP `1a81f95`](https://github.com/haphap/rustata-mp/commit/1a81f9591564a1c60fcd125d998e957c7b50056c) in release mode with Rust 1.94.1 on Linux x86-64. The Ryzen 9 7950X has 16 physical cores and 32 logical CPUs. Standalone Logit, Probit, their two-model workflow, matrix products and non-OLS commands retain the measurements for the unchanged paths in [MP `56ffc63`](https://github.com/haphap/rustata-mp/commit/56ffc63f10d9c0a998264af4d14ccae9d2afdcd6).
+Stata/SE 14.2 and 17.0 used one CPU. We built [upstream Rustata `263bde6`](https://github.com/AIEconomist/rustata/commit/263bde6a485c85d5d3aa09f1098be95f08e8b825) and [Rustata/MP `1a81f95`](https://github.com/haphap/rustata-mp/commit/1a81f9591564a1c60fcd125d998e957c7b50056c) in release mode with Rust 1.94.1 on Linux x86-64. The Ryzen 9 7950X has 16 physical cores and 32 logical CPUs. Loop timings use [MP `08c56a0`](https://github.com/haphap/rustata-mp/commit/08c56a0de550a6f837d0223779c0bad5f02c1456). Standalone Logit, Probit, their two-model workflow, matrix products, sorting, cross-product and prediction retain the measurements from [MP `56ffc63`](https://github.com/haphap/rustata-mp/commit/56ffc63f10d9c0a998264af4d14ccae9d2afdcd6).
 
-The numbers 1, 8, 16 and 32 set thread limits. **Default** means omitting `--threads` on upstream Rustata. **Auto** means passing `--threads auto` to Rustata/MP. Both detected 32 CPUs. We left CPU affinity unrestricted for standalone OLS and automatic runs. Other fixed Rust runs used the first N available CPUs.
+The numbers 1, 8, 16 and 32 set thread limits. **Default** means omitting `--threads` on upstream Rustata. **Auto** means passing `--threads auto` to Rustata/MP. Both detected 32 CPUs. We left CPU affinity unrestricted for standalone OLS, loops and automatic runs. Other fixed Rust runs used the first N available CPUs.
 
 ## Regressions
 
@@ -161,18 +161,32 @@ Times exclude setup and represent one product after warm-up. Dimensions describe
 
 ## Commands
 
-The loops have increasing work per iteration. Sorting permutes and restores 262,147 rows. Cross-product and prediction use a 32,768 × 32 matrix. We used the same round counts as for small matrix products. OLS uses the [262,147 × 2 design](#ols).
+The Mata loop sums `sqrt(i*j)` for `j = 1…i` at each outer iteration `i`. Each engine ran 11 rounds. For 400, 800 and 1,600 iterations we warmed up five times and timed 120, 52 and 16 calls respectively. For 3,200 and 6,400 we warmed up twice and timed five and three calls. The 3,200 result is sensitive to batch length. In longer runs upstream Rustata sometimes reverted to serial execution.
+
+Sorting permutes and restores 262,147 rows. Cross-product and prediction use a 32,768 × 32 matrix. These three commands use the same round counts as small matrix products. OLS uses the [262,147 × 2 design](#ols).
 
 | Workload | Engine | 1 | 8 | 16 | 32 | Default / Auto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Loop · 400 | Stata/SE 14 | 4.25 | — | — | — | — |
-|  | Stata/SE 17 | 4.06 | — | — | — | — |
-|  | Rustata | 0.357 | 0.488 | 0.506 | 0.488 | 0.499 |
-|  | Rustata/MP | 0.351 | 0.503 | 0.481 | 0.484 | 0.488 |
-| Loop · 800 | Stata/SE 14 | 16.75 | — | — | — | — |
-|  | Stata/SE 17 | 15.88 | — | — | — | — |
-|  | Rustata | 0.992 | 1.29 | 1.28 | 1.30 | 1.31 |
-|  | Rustata/MP | 0.950 | 1.27 | 1.24 | 1.26 | 1.24 |
+| Loop · 400 | Stata/SE 14 | 4.24 | — | — | — | — |
+|  | Stata/SE 17 | 4.07 | — | — | — | — |
+|  | Rustata | 0.363 | 0.497 | 0.497 | 0.488 | 0.495 |
+|  | Rustata/MP | 0.366 | 0.380 | 0.384 | 0.383 | 0.381 |
+| Loop · 800 | Stata/SE 14 | 16.83 | — | — | — | — |
+|  | Stata/SE 17 | 16.13 | — | — | — | — |
+|  | Rustata | 0.993 | 1.27 | 1.26 | 1.27 | 1.26 |
+|  | Rustata/MP | 0.991 | 1.03 | 1.03 | 1.03 | 1.04 |
+| Loop · 1,600 | Stata/SE 14 | 66.69 | — | — | — | — |
+|  | Stata/SE 17 | 64.50 | — | — | — | — |
+|  | Rustata | 3.03 | 3.60 | 3.63 | 3.63 | 3.72 |
+|  | Rustata/MP | 3.06 | 0.767 | 0.559 | 0.527 | 0.507 |
+| Loop · 3,200 | Stata/SE 14 | 267.40 | — | — | — | — |
+|  | Stata/SE 17 | 256.80 | — | — | — | — |
+|  | Rustata | 10.35 | 2.29 | 1.59 | 1.40 | 1.38 |
+|  | Rustata/MP | 10.13 | 2.00 | 1.34 | 1.15 | 1.14 |
+| Loop · 6,400 | Stata/SE 14 | 1,071.67 | — | — | — | — |
+|  | Stata/SE 17 | 1,027.00 | — | — | — | — |
+|  | Rustata | 37.50 | 6.92 | 4.43 | 3.63 | 3.69 |
+|  | Rustata/MP | 36.92 | 6.22 | 3.85 | 3.13 | 3.10 |
 | Sort twice | Stata/SE 14 | 119.00 | — | — | — | — |
 |  | Stata/SE 17 | 42.33 | — | — | — | — |
 |  | Rustata | 7.04 | 3.28 | 5.67 | 7.28 | 7.48 |
@@ -196,7 +210,9 @@ For all 13 standalone OLS designs, both Rust builds agreed bit for bit across al
 
 The six-model runs matched the upstream coefficients and covariance entries bit for bit. All six models passed the `1e-10` scaled tolerance against both Stata versions. See [model checks](mp-binary-scheduling.md#numerical-checks) and [peak memory for the binary scheduling benchmarks](mp-binary-scheduling.md#individual-runs).
 
-For matrix products and non-OLS commands, the workload driver checked the sum of each result with relative and absolute tolerances of `1e-12`. We also verified all seven square-product totals against independent integer calculations. These checksums cannot establish elementwise equality. The [earlier matrix validation](https://github.com/haphap/rustata-mp/blob/059d7585d4154bb755b8e15a3489adf6e2cd5f7e/README.md#numerical-checks) used different builds.
+All five loop totals matched bit for bit across Stata/SE 14.2, Stata/SE 17.0 and both Rust builds at every tested thread setting.
+
+For matrix products, sorting, cross-product and prediction, the workload driver checked the sum of each result with relative and absolute tolerances of `1e-12`. We also verified all seven square-product totals against independent integer calculations. These checksums cannot establish elementwise equality. The [earlier matrix validation](https://github.com/haphap/rustata-mp/blob/059d7585d4154bb755b8e15a3489adf6e2cd5f7e/README.md#numerical-checks) used different builds.
 
 ## Reproduce
 
@@ -204,6 +220,12 @@ Regenerate the README charts and timing tables from the [published medians](benc
 
 ```sh
 python3 scripts/plot-mp-performance.py --snapshot docs/benchmarks/mp-performance.json --tables timings.md
+```
+
+To repeat the five loop comparisons, point `UPSTREAM` and `MP` at the release binaries and supply both local Stata/SE commands.
+
+```sh
+python3 scripts/bench-mp-workloads.py "$UPSTREAM" "$MP" --loops-only --stata-se stata14 stata17 > loops.csv
 ```
 
 To collect fresh three-way results for the standard workloads, use Linux, NumPy, pandas and a licensed Stata/SE 17.0 command. Set `UPSTREAM` and `MP` to the release executables. These drivers cover the six-model workflow and command benchmarks. The separate 13-design OLS measurements and Stata/SE 14 results are included in the published medians.
@@ -230,7 +252,7 @@ A session shares up to 1 GiB of empty column buffers across these fits. Each fit
 
 On large dense binary models, the solver transposes small tiles and processes observations in ordered panels shared across independent gradient and information rows. The [scheduler](mp-binary-scheduling.md#what-changed) can use more workers for the gradient and Hessian than for lighter passes over the same rows. Each fit reuses squared column norms and preserves the original summation order. The session limit bounds all stages.
 
-For loops with increasing iteration costs, MP supplements the initial timing with a sample three quarters of the way through the remaining iterations. The session limit also applies to these loops.
+MP skips repeated parallel checks for short scalar reductions with a working numeric translation. For growing loops it samples the cost three quarters of the way through the remaining iterations. Workers store results in per-thread buffers. The main thread applies updates in the original iteration order.
 
 ## Earlier results
 

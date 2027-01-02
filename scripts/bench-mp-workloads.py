@@ -30,6 +30,8 @@ real scalar mp_sum(real scalar n) {
 }
 end
 """
+# Outer iterations -> (warm-up calls, timed calls) for each engine.
+LOOP_BATCHES = {400: (5, 120), 800: (5, 52), 1600: (5, 16), 3200: (2, 5), 6400: (2, 3)}
 DATA = """clear all
 quietly set obs 262147
 quietly generate double id = _n
@@ -71,8 +73,8 @@ def workloads(square_sizes=None, *, for_stata=False):
     design = MATA + "mata: X=mod((1::32768)*(1..32),113):-56\n"
     yield "cross", design, "mata: C=X'*X\n", 8, ""
     yield "predict", design + "mata: b=(1::32)\n", "mata: C=X*b\n", 32, ""
-    for n in (400, 800):
-        yield f"loop{n}", MATA + LOOP, f"mata: C=mp_sum({n})\n", 16, ""
+    for n, (_, reps) in LOOP_BATCHES.items():
+        yield f"loop{n}", MATA + LOOP, f"mata: C=mp_sum({n})\n", reps, ""
     yield "sort", DATA, "sort k\nsort id\n", 4, (
         'assert id == _n\nassert k == mod(id*65537, 262147)\nmata: C=st_data(.,("id","k"))\n'
     )
@@ -84,7 +86,7 @@ def stata_workloads(square_sizes=None):
     # Use identical batches for the Stata, fixed-thread and MP auto comparisons.
     repeat = {
         "tall": 12, "wide": 12, "long_dot": 12, "cross": 16, "predict": 128,
-        "loop800": 8, "sort": 3,
+        "sort": 3,
     }
     for name, setup, op, reps, capture in workloads(square_sizes, for_stata=True):
         yield name, setup, op, repeat.get(name, reps), capture
@@ -116,6 +118,8 @@ def run(binary, threads, case, stata_version=None, *, upstream_auto=False):
     # A two-predictor fit can take less than a millisecond. Warm the worker
     # pool before comparing steady-state times across fresh processes.
     warmups = 64 if name == "ols" else 1
+    if name.startswith("loop"):
+        warmups = LOOP_BATCHES[int(name.removeprefix("loop"))][0]
     source = (
         setup + op * warmups + "timer clear 1\ntimer on 1\n" + op * reps + "timer off 1\n"
         + capture + 'mata: st_numscalar("seconds",timer_value(1)[1])\n'
@@ -125,7 +129,7 @@ def run(binary, threads, case, stata_version=None, *, upstream_auto=False):
         source += (
             'display "THREADS " c(processors)\n'
             'display "TIME " %21.12f scalar(seconds)\n'
-            'display "CHECK " %24.16g scalar(check)\n'
+            'display "CHECK " %24.17g scalar(check)\n'
         )
         if threads is None and not upstream_auto:
             source += 'display "MODE " c(mpthreads_setting)\ndisplay "LIMIT " c(mpthreads)\n'
@@ -168,26 +172,31 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--stata-workloads", action="store_true",
-        help="use the 16 Stata comparison workloads for both Rustata builds, without Stata",
+        help="use the Stata comparison workloads for both Rustata builds, without Stata",
     )
     mode.add_argument(
         "--mp-auto-only", action="store_true",
-        help="run just Rustata/MP on the 16 Stata workloads with --threads auto",
+        help="run just Rustata/MP on the Stata workloads with --threads auto",
     )
     parser.add_argument("--threads", type=int, nargs="+")
     mode.add_argument(
         "--stata-se", nargs=2, metavar=("STATA14", "STATA17"),
-        help="compare all four builds at one thread using local Stata/SE 14.2 and 17.0",
+        help="include Stata/SE 14.2 and 17.0 at one thread",
     )
     mode.add_argument("--stata17", metavar="PATH",
-                      help="include Stata/SE 17 on one CPU and both Rust builds on auto")
-    parser.add_argument(
+                      help="include Stata/SE 17 on one CPU, upstream Default and MP Auto")
+    subset = parser.add_mutually_exclusive_group()
+    subset.add_argument(
+        "--loops-only", action="store_true",
+        help="benchmark just the five Mata loops, including Default and Auto",
+    )
+    subset.add_argument(
         "--square-sizes", type=int, nargs="+", metavar="N",
         help="run only the selected square products, e.g. 2048 4096 or 1023 1024 1025",
     )
     parser.add_argument(
         "--rounds", type=int,
-        help="override rounds per workload (default 15, 24 for OLS, 5 for 4096 × 4096)",
+        help="override rounds per workload (default 15, 11 for loops, 24 for OLS, 5 for 4096 × 4096)",
     )
     parser.add_argument("--pin", action="store_true", help="use the first N allowed CPUs on Linux")
     args = parser.parse_args()
@@ -196,15 +205,16 @@ def main():
             parser.error("--mp-auto-only needs the MP binary without an upstream binary or CPU limits")
     elif not args.upstream:
         parser.error("provide both the upstream and MP binaries")
+    full_grid = bool(args.stata17) or (args.loops_only and not args.mp_auto_only)
     if args.threads is None:
         args.threads = [1] if args.stata_se else [1, 8, 32]
-        if args.stata17:
+        if full_grid:
             args.threads = [1, 8, 16, 32]
     if len(args.threads) != len(set(args.threads)):
         parser.error("thread limits must be distinct")
-    if args.stata17 and 1 not in args.threads:
-        parser.error("--stata17 needs 1 in the thread list for the Stata reference")
-    if args.stata_se and args.threads != [1]:
+    if (args.stata17 or args.stata_se) and 1 not in args.threads:
+        parser.error("include 1 in the thread list for the Stata reference")
+    if args.stata_se and not args.loops_only and args.threads != [1]:
         parser.error("--stata-se requires a single thread for all engines")
     if args.square_sizes:
         if min(args.square_sizes) < 1 or len(set(args.square_sizes)) != len(args.square_sizes):
@@ -232,11 +242,14 @@ def main():
     use_stata_cases = args.stata_se or args.stata_workloads or args.mp_auto_only or args.stata17
     cases = (stata_workloads if use_stata_cases else workloads)(args.square_sizes)
     limits = [None] if args.mp_auto_only else args.threads
-    if args.stata17:
+    if full_grid:
         limits = [*limits, None]
     pairs = []
     for case in cases:
-        count = args.rounds or {"square4096": 5, "ols": 24}.get(case[0], 15)
+        if args.loops_only and not case[0].startswith("loop"):
+            continue
+        default = 11 if case[0].startswith("loop") else {"square4096": 5, "ols": 24}.get(case[0], 15)
+        count = args.rounds or default
         pairs.extend((case, n, count) for n in limits)
     rounds = max(count for _, _, count in pairs)
     writer = csv.writer(sys.stdout, lineterminator="\n")
@@ -254,16 +267,21 @@ def main():
             for label, binary, version in builds:
                 if version and n != 1:
                     continue
-                if args.stata17 and n is None:
+                if full_grid and n is None:
                     ms, check, actual = run(binary, n, case, upstream_auto=label == "Rustata")
-                    label += " auto"
+                    label += " default" if label == "Rustata" else " auto"
                 else:
                     ms, check, actual = run(binary, n, case, version)
                 reference = checks.setdefault(case[0], check)
-                if not math.isclose(check, reference, rel_tol=1e-12, abs_tol=1e-12):
+                # The ordered loop totals must round-trip exactly, including from Rustata's display.
+                if case[0].startswith("loop"):
+                    matches = check.hex() == reference.hex()
+                else:
+                    matches = math.isclose(check, reference, rel_tol=1e-12, abs_tol=1e-12)
+                if not matches:
                     raise ValueError(f"{case[0]}: {check} differs from {reference}")
                 writer.writerow([rd, case[0], actual, label, case[3], f"{ms:.9f}", check])
-                if args.stata17:
+                if full_grid:
                     sys.stdout.flush()
         sys.stdout.flush()
         print(f"Completed round {rd}/{rounds}", file=sys.stderr)

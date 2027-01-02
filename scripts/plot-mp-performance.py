@@ -21,7 +21,8 @@ PRODUCTS = {
     "long_dot": "128 × 128 · k=8,192",
 }
 COMMANDS = {
-    "loop400": "Loop · 400", "loop800": "Loop · 800", "sort": "Sort twice",
+    **{f"loop{n}": f"Loop · {n:,}" for n in (400, 800, 1600, 3200, 6400)},
+    "sort": "Sort twice",
     "cross": "Cross-product", "predict": "Prediction", "ols": "OLS · 2 predictors",
 }
 OLS = {
@@ -74,8 +75,10 @@ def read(path, fits):
                         times[model] = row[model + "_ms"]
             else:
                 engine = row["build"]
-                build = ENGINES.index(engine.removesuffix(" auto").removesuffix(".0"))
-                mode = "auto" if engine.endswith(" auto") else row["threads"]
+                # Earlier CSVs called the upstream default "Rustata auto".
+                name = engine.removesuffix(" default").removesuffix(" auto")
+                build = ENGINES.index(name.removesuffix(".0"))
+                mode = "auto" if engine.endswith((" default", " auto")) else row["threads"]
                 if mode == "auto":
                     limits.add(int(row["threads"]))
                 item = row["workload"]
