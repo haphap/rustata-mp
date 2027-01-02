@@ -6,6 +6,8 @@
 //! rows `lo..hi` of a column in a small buffer that stays in the cache, so it computes with the same
 //! values in the same order as with a stored column.
 
+use super::design_scratch::Packed;
+use super::ols_panel::{Column, Input};
 use std::ops::Index;
 use std::sync::{Arc, OnceLock};
 
@@ -126,6 +128,15 @@ pub(crate) fn for_each_listed(rows: &[u32], values: &[f64], mut f: impl FnMut(us
 pub(crate) trait DesignColumn<'a>: Copy + Sync + From<&'a [f64]> {
     fn n_rows(self) -> usize;
 
+    fn panel(self) -> Option<Packed<'a>> {
+        None
+    }
+
+    /// A slice that already exists, without expanding cells or packed columns.
+    fn stored(self) -> Option<&'a [f64]> {
+        None
+    }
+
     /// The whole column as a slice; a [`CellColumn`] writes it out.
     fn whole(self) -> &'a [f64];
 
@@ -141,6 +152,9 @@ pub(crate) trait DesignColumn<'a>: Copy + Sync + From<&'a [f64]> {
     where
         'a: 'b,
     {
+        if let Some(input) = self.panel() {
+            return input.part(lo, hi, buffer);
+        }
         let Some((rows, values)) = self.listed(lo, hi) else {
             return &self.whole()[lo..hi];
         };
@@ -154,6 +168,15 @@ pub(crate) trait DesignColumn<'a>: Copy + Sync + From<&'a [f64]> {
     #[inline]
     fn for_each_value(self, rows: Option<&[u32]>, mut f: impl FnMut(usize, f64)) {
         let n = self.n_rows();
+        if let Some(input) = self.panel() {
+            match rows {
+                Some(rows) => rows
+                    .iter()
+                    .for_each(|&row| f(row as usize, input.at(row as usize))),
+                None => (0..n).for_each(|i| f(i, input.at(i))),
+            }
+            return;
+        }
         let Some((listed, values)) = self.listed(0, n) else {
             let all = self.whole();
             match rows {
@@ -189,6 +212,9 @@ pub(crate) trait DesignColumn<'a>: Copy + Sync + From<&'a [f64]> {
 
     #[inline]
     fn at(self, row: usize) -> f64 {
+        if let Some(input) = self.panel() {
+            return input.at(row);
+        }
         match self.listed(row, row + 1) {
             None => self.whole()[row],
             Some(([], _)) => 0.0,
@@ -198,6 +224,11 @@ pub(crate) trait DesignColumn<'a>: Copy + Sync + From<&'a [f64]> {
 }
 
 impl<'a> DesignColumn<'a> for &'a [f64] {
+    #[inline]
+    fn stored(self) -> Option<&'a [f64]> {
+        Some(self)
+    }
+
     #[inline]
     fn n_rows(self) -> usize {
         self.len()
@@ -223,6 +254,7 @@ impl<'a> DesignColumn<'a> for &'a [f64] {
 #[derive(Clone, Copy)]
 pub(crate) enum ColumnRef<'a> {
     Stored(&'a [f64]),
+    Stream(&'a Column<'a>),
     Cell {
         column: &'a CellColumn,
         rows: &'a [u32],
@@ -249,9 +281,27 @@ impl<'a> From<&'a CellColumn> for ColumnRef<'a> {
 
 impl<'a> DesignColumn<'a> for ColumnRef<'a> {
     #[inline]
+    fn stored(self) -> Option<&'a [f64]> {
+        match self {
+            Self::Stored(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn panel(self) -> Option<Packed<'a>> {
+        if let Self::Stream(column) = self {
+            Some(column.input)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     fn n_rows(self) -> usize {
         match self {
             Self::Stored(values) => values.len(),
+            Self::Stream(column) => column.input.len(),
             Self::Cell { column, .. } => column.term.n_rows,
         }
     }
@@ -260,6 +310,7 @@ impl<'a> DesignColumn<'a> for ColumnRef<'a> {
     fn whole(self) -> &'a [f64] {
         match self {
             Self::Stored(values) => values,
+            Self::Stream(column) => column.whole(),
             Self::Cell { column, .. } => column.whole(),
         }
     }
@@ -267,7 +318,7 @@ impl<'a> DesignColumn<'a> for ColumnRef<'a> {
     #[inline]
     fn listed(self, lo: usize, hi: usize) -> Option<(&'a [u32], &'a [f64])> {
         match self {
-            Self::Stored(_) => None,
+            Self::Stored(_) | Self::Stream(_) => None,
             Self::Cell { rows, values, .. } => {
                 let from = rows.partition_point(|&row| (row as usize) < lo);
                 let rows = &rows[from..];
@@ -299,6 +350,7 @@ impl Index<usize> for ColumnRef<'_> {
     fn index(&self, row: usize) -> &f64 {
         match self {
             Self::Stored(values) => &values[row],
+            Self::Stream(column) => &column.whole()[row],
             Self::Cell { column, .. } => &column.whole()[row],
         }
     }
@@ -313,13 +365,12 @@ pub(crate) fn write_centered<'a, C: DesignColumn<'a>>(
     mean: f64,
     out: &mut [f64],
 ) {
+    if let Some(input) = column.panel() {
+        return Input::Packed(input).center(lo, pivot, mean, out);
+    }
     let hi = lo + out.len();
     match column.listed(lo, hi) {
-        None => {
-            for (o, &v) in out.iter_mut().zip(&column.whole()[lo..hi]) {
-                *o = (v - pivot) - mean;
-            }
-        }
+        None => Input::Double(column.whole()).center(lo, pivot, mean, out),
         Some((rows, values)) => {
             out.fill((0.0 - pivot) - mean);
             for_each_listed(rows, values, |row, v| out[row - lo] = (v - pivot) - mean);

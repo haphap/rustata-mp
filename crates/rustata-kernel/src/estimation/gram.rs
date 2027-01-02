@@ -322,6 +322,12 @@ fn constant_on<'a, C: DesignColumn<'a>>(column: C, lo: usize, hi: usize) -> Opti
     if let Some((rows, _)) = column.listed(lo, hi) {
         return rows.is_empty().then_some(0.0);
     }
+    if let Some(input) = column.panel() {
+        let first = input.at(lo);
+        return (lo + 1..hi)
+            .all(|i| input.at(i).to_bits() == first.to_bits())
+            .then_some(first);
+    }
     let values = &column.whole()[lo..hi];
     let first = values[0].to_bits();
     values
@@ -345,6 +351,7 @@ fn add_centered_products<'a, C: DesignColumn<'a>>(
     mu: &[f64],
     lo: usize,
     hi: usize,
+    panel: &mut Option<Mat<f64>>,
 ) -> bool {
     const GEMM_DEPTH: usize = 512;
     let p = cols.len();
@@ -352,7 +359,7 @@ fn add_centered_products<'a, C: DesignColumn<'a>>(
         return false;
     }
     let tile_rows = tile_rows_for_width(p);
-    let mut buffer = Mat::<f64>::zeros(GEMM_DEPTH.min(hi - lo), p);
+    let buffer = panel.get_or_insert_with(|| Mat::zeros(GEMM_DEPTH.min(hi - lo), p));
     let mut gathered = vec![0.0f64; p];
     let tiles = (lo..hi).step_by(tile_rows);
     let blocks = tiles.flat_map(|t| {
@@ -361,7 +368,35 @@ fn add_centered_products<'a, C: DesignColumn<'a>>(
             .step_by(GEMM_DEPTH)
             .map(move |b| b..(b + GEMM_DEPTH).min(end))
     });
+    let dense = cols
+        .iter()
+        .all(|c| c.stored().is_some() || c.panel().is_some());
     for block in blocks {
+        // Different first values prove a column cannot be constant on this
+        // block. Once >90% are nonconstant, grouping cannot be selected.
+        // Avoid allocating two sets of per-column vectors in the dense case.
+        if dense && block.len() >= 2 {
+            let mut different = 0;
+            for col in cols {
+                let a = col.at(block.start).to_bits();
+                if a != col.at(block.start + 1).to_bits() || a != col.at(block.end - 1).to_bits() {
+                    different += 1;
+                }
+            }
+            if different * 10 > p * 9 {
+                for (j, &col) in cols.iter().enumerate() {
+                    write_centered(
+                        col,
+                        block.start,
+                        pivots[j],
+                        mu[j],
+                        &mut buffer.col_as_slice_mut(j)[..block.len()],
+                    );
+                }
+                add_cross_products(s, buffer.as_ref().submatrix(0, 0, block.len(), p));
+                continue;
+            }
+        }
         // The class of every column, and the columns of every class.
         let mut constants: HashMap<u64, usize> = HashMap::new();
         let mut place = Vec::with_capacity(p);
@@ -424,6 +459,7 @@ fn add_centered_products<'a, C: DesignColumn<'a>>(
     _: &[f64],
     _: usize,
     _: usize,
+    _: &mut Option<Mat<f64>>,
 ) -> bool {
     false
 }
@@ -444,6 +480,17 @@ fn row_index(rows: Option<&[usize]>, pos: usize) -> usize {
     }
 }
 
+// Each Rayon job can reuse these temporary tiles across its chunks.
+// Output slots and the deterministic Chan merge tree stay in observation order.
+#[derive(Default)]
+struct GramWork {
+    column: Vec<f64>,
+    narrow: Vec<f64>,
+    panel: Option<Mat<f64>>,
+    tile: Option<Mat<f64>>,
+    upper: Option<Mat<f64>>,
+}
+
 fn compute_chan_chunk<'a, C: DesignColumn<'a>>(
     cols: &[C],
     rows: Option<&[usize]>,
@@ -451,6 +498,7 @@ fn compute_chan_chunk<'a, C: DesignColumn<'a>>(
     pivots: &[f64],
     lo: usize,
     hi: usize,
+    work: &mut GramWork,
 ) -> ChunkChanState {
     let p = cols.len();
     let len = hi - lo;
@@ -460,7 +508,7 @@ fn compute_chan_chunk<'a, C: DesignColumn<'a>>(
 
     let cols: Vec<C> = cols.iter().map(|c| c.within(lo, hi)).collect();
     // Values of columns that are not stored.
-    let mut buffer = Vec::new();
+    let buffer = &mut work.column;
 
     // 1. Compute chunk weight sum and shifted sums over `lo..hi`.
     let mut w_sum = 0.0f64;
@@ -486,7 +534,7 @@ fn compute_chan_chunk<'a, C: DesignColumn<'a>>(
                     sums[j] = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
                     continue;
                 }
-                let slice = cols[j].part(lo, hi, &mut buffer);
+                let slice = cols[j].part(lo, hi, buffer);
                 let mut lanes = [0.0f64; 4];
                 let mut largest = [0.0f64; 4];
                 let (fours, rest) = slice.as_chunks::<4>();
@@ -528,7 +576,7 @@ fn compute_chan_chunk<'a, C: DesignColumn<'a>>(
                     });
                     continue;
                 }
-                let slice = cols[j].part(lo, hi, &mut buffer);
+                let slice = cols[j].part(lo, hi, buffer);
                 let mut acc = 0.0f64;
                 let mut ma = 0.0f64;
                 for i in 0..len {
@@ -599,13 +647,13 @@ fn compute_chan_chunk<'a, C: DesignColumn<'a>>(
         let mut acc = 0.0f64;
         match (rows, weights) {
             (None, None) => {
-                for &v in cols[0].part(lo, hi, &mut buffer) {
+                for &v in cols[0].part(lo, hi, buffer) {
                     let d = (v - p0) - m0;
                     acc += d * d;
                 }
             }
             (None, Some(ws)) => {
-                let col = cols[0].part(lo, hi, &mut buffer);
+                let col = cols[0].part(lo, hi, buffer);
                 let wslice = &ws[lo..hi];
                 for i in 0..len {
                     let wi = wslice[i];
@@ -644,7 +692,8 @@ fn compute_chan_chunk<'a, C: DesignColumn<'a>>(
 
     if p <= SMALL_SYRK_MAX_P {
         let tile_cap = SMALL_SYRK_TILE_ROWS.min(len);
-        let mut tile_buf = vec![0.0f64; p * tile_cap];
+        let tile_buf = &mut work.narrow;
+        tile_buf.resize(p * tile_cap, 0.0);
         let mut sqrt_w_buf = if weights.is_some() {
             vec![0.0f64; tile_cap]
         } else {
@@ -675,7 +724,7 @@ fn compute_chan_chunk<'a, C: DesignColumn<'a>>(
                     let dst = &mut tile_buf[j * tile_cap..j * tile_cap + tlen];
                     match rows {
                         None => {
-                            let src = cols[j].part(cursor, t_hi, &mut buffer);
+                            let src = cols[j].part(cursor, t_hi, buffer);
                             for i in 0..tlen {
                                 dst[i] = sqrt_w_buf[i] * ((src[i] - p0) - mj);
                             }
@@ -708,7 +757,7 @@ fn compute_chan_chunk<'a, C: DesignColumn<'a>>(
                     }
                 }
             }
-            accumulate_syrk_upper_direct(&tile_buf, tile_cap, tlen, p, &mut s);
+            accumulate_syrk_upper_direct(tile_buf, tile_cap, tlen, p, &mut s);
             cursor = t_hi;
         }
         for i in 0..p {
@@ -726,8 +775,8 @@ fn compute_chan_chunk<'a, C: DesignColumn<'a>>(
 
     // L2-tiled `faer` upper-triangular SYRK (`tile' * tile`) for wide designs (`p > SMALL_SYRK_MAX_P`).
     let tile_cap = tile_rows_for_width(p).min(len);
-    let mut tile = Mat::<f64>::zeros(tile_cap, p);
-    let mut s_mat = Mat::<f64>::zeros(p, p);
+    let s_mat = work.upper.get_or_insert_with(|| Mat::zeros(p, p));
+    s_mat.as_mut().fill(0.0);
     let mut sqrt_w_buf = if weights.is_some() {
         vec![0.0f64; tile_cap]
     } else {
@@ -736,9 +785,10 @@ fn compute_chan_chunk<'a, C: DesignColumn<'a>>(
 
     let done = weights.is_none()
         && rows.is_none()
-        && add_centered_products(&mut s_mat, &cols, pivots, &mu, lo, hi);
+        && add_centered_products(s_mat, &cols, pivots, &mu, lo, hi, &mut work.panel);
     let mut cursor = if done { hi } else { lo };
     while cursor < hi {
+        let tile = work.tile.get_or_insert_with(|| Mat::zeros(tile_cap, p));
         let tlen = (hi - cursor).min(tile_cap);
         let t_hi = cursor + tlen;
         if let Some(ws) = weights {
@@ -762,7 +812,7 @@ fn compute_chan_chunk<'a, C: DesignColumn<'a>>(
                 let dst = tile.col_as_slice_mut(j);
                 match rows {
                     None => {
-                        let src = cols[j].part(cursor, t_hi, &mut buffer);
+                        let src = cols[j].part(cursor, t_hi, buffer);
                         for i in 0..tlen {
                             dst[i] = sqrt_w_buf[i] * ((src[i] - p0) - mj);
                         }
@@ -796,7 +846,7 @@ fn compute_chan_chunk<'a, C: DesignColumn<'a>>(
             }
         }
 
-        add_cross_products(&mut s_mat, tile.as_ref().subrows(0, tlen));
+        add_cross_products(s_mat, tile.as_ref().subrows(0, tlen));
         cursor = t_hi;
     }
     clear_upper_avx_state();
@@ -859,7 +909,15 @@ fn stream_centered_gram_with_pivots<'a, C: DesignColumn<'a>>(
             }
             let lo = chunk_idx * CHUNK_SIZE;
             let hi = (lo + CHUNK_SIZE).min(n_rows);
-            out.push(compute_chan_chunk(cols, rows, weights, &pivots, lo, hi));
+            out.push(compute_chan_chunk(
+                cols,
+                rows,
+                weights,
+                &pivots,
+                lo,
+                hi,
+                &mut GramWork::default(),
+            ));
         }
         Ok(out)
     };
@@ -868,15 +926,21 @@ fn stream_centered_gram_with_pivots<'a, C: DesignColumn<'a>>(
     let chunk_states = if threads > 1 && n_rows >= PARALLEL_OLS_ROW_THRESHOLD && n_chunks > 1 {
         use rayon::prelude::*;
         let par_opt = try_run_in_pool(threads, || {
+            // Keep chunks independently schedulable. A slow worker must
+            // not hold a fixed group of chunks while others are idle.
+            // map_init only shares scratch within one job. Indexed output
+            // order and the Chan reduction below stay unchanged.
             (0..n_chunks)
                 .into_par_iter()
-                .map(|chunk_idx| {
+                .map_init(GramWork::default, |work, chunk_idx| {
                     if cancel.is_cancelled() {
                         return Err(SessionError::interrupted());
                     }
                     let lo = chunk_idx * CHUNK_SIZE;
                     let hi = (lo + CHUNK_SIZE).min(n_rows);
-                    Ok(compute_chan_chunk(cols, rows, weights, &pivots, lo, hi))
+                    Ok(compute_chan_chunk(
+                        cols, rows, weights, &pivots, lo, hi, work,
+                    ))
                 })
                 .collect::<Result<Vec<ChunkChanState>, SessionError>>()
         });
@@ -4504,7 +4568,7 @@ mod tests {
             let mu: Vec<f64> = (0..p).map(|j| 1.0 / (300 + j % 7) as f64).collect();
             let start = Mat::<f64>::from_fn(p, p, |i, j| if i <= j { 0.1 * i as f64 } else { 0.0 });
             let mut got = start.clone();
-            if !add_centered_products(&mut got, &cols, &pivots, &mu, 0, rows) {
+            if !add_centered_products(&mut got, &cols, &pivots, &mu, 0, rows, &mut None) {
                 return;
             }
             let mut full = start;

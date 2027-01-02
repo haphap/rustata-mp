@@ -141,3 +141,94 @@ fn standalone_binary_fits_refill_columns_and_match_upstream_after_edits() {
         "regress y t a c q r",
     ]);
 }
+
+fn compare_streamed(input: &str, commands: &[String]) {
+    let mut mp = StataSession::new(".");
+    mp.set_processors(2).unwrap();
+    mp.run_script(input).unwrap();
+    let mut original = mp.clone();
+    original.set_mp_threads("1".parse().unwrap());
+    for command in commands {
+        for session in [&mut original, &mut mp] {
+            session.run_script(command).unwrap();
+        }
+        assert_eq!(mp.e_sample().unwrap(), original.e_sample().unwrap());
+        for name in ["b", "V"] {
+            let a = original.e_returns().get_matrix(name).unwrap();
+            let b = mp.e_returns().get_matrix(name).unwrap();
+            assert_eq!(a.col_stripes, b.col_stripes);
+            assert_eq!(a.row_stripes, b.row_stripes);
+            assert_eq!(a.values.len(), b.values.len());
+            for (i, (x, y)) in a.values.iter().zip(&b.values).enumerate() {
+                match (x, y) {
+                    (MatrixCell::Finite(x), MatrixCell::Finite(y)) => {
+                        assert_eq!(x.to_bits(), y.to_bits(), "{command} {name}[{i}]")
+                    }
+                    _ => assert_eq!(x, y),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn streamed_ols_reuses_tiles_with_a_three_row_tail_and_refreshes_the_sample() {
+    // Four complete 16K blocks and three extra rows. Two workers reuse
+    // their own scratch on both sides of the two product-kernel cutoffs.
+    let mut input = String::from("set obs 65539\ngen double y = mod(_n,107)/7\n");
+    let mut cmds = Vec::new();
+    let mut rhs = String::new();
+    for i in 1..=40 {
+        let storage = ["byte", "int", "long", "float", "double"][i % 5];
+        let denom = if i % 5 == 3 || i % 5 == 4 { "/7" } else { "" };
+        input.push_str(&format!(
+            "gen {storage} p{i} = (mod(_n,{})-50){denom}\n",
+            60 + i
+        ));
+        rhs.push_str(&format!(" p{i}"));
+        if [4, 23, 24, 38, 39, 40].contains(&i) {
+            cmds.push(format!("regress y{rhs}"));
+        }
+    }
+    cmds.extend([
+        "replace p1=21 in 65539\nregress y p1 p2 p3 p4 p5 p1".into(),
+        "replace p3=.a in 2\nregress y p1 p2 p3 p4 p5".into(),
+        "replace p3=1.25 in 2\nreplace y=p1+p2/10+p3/7+mod(_n,5)/100\nregress y p1 p2 p3 p4 p5"
+            .into(),
+    ]);
+    compare_streamed(&input, &cmds);
+}
+
+#[test]
+fn streamed_ols_keeps_sparse_and_constant_columns_in_their_original_order() {
+    let mut input = String::from("set obs 32769\ngen double y = mod(_n,89)\ngen byte z = 0\n");
+    let mut command = String::from("regress y z");
+    for i in 1..=64 {
+        input.push_str(&format!("gen byte p{i}=mod(_n,67)=={i}\n"));
+        command.push_str(&format!(" p{i}"));
+    }
+    compare_streamed(&input, &[command]);
+}
+
+#[test]
+fn double_ols_matches_the_reference_across_dynamic_chunks_and_storage_changes() {
+    // Six complete blocks and a short tail, on both sides of the small SYRK cutoff.
+    let mut input =
+        String::from("set obs 98880\ngen int y = mod(_n, 113) - 57\ngen byte b = mod(_n, 37)\n");
+    let mut commands = Vec::new();
+    let mut rhs = String::new();
+    for i in 1..=32 {
+        input.push_str(&format!("gen double d{i} = (mod(_n, {}) - 50)/7\n", 61 + i));
+        rhs.push_str(&format!(" d{i}"));
+        if i == 10 || i == 32 {
+            commands.push(format!("regress y{rhs}"));
+        }
+    }
+    commands.extend([
+        format!("regress y b{rhs} d3"),
+        format!("replace d1 = 1e8 in 98880\nregress y{rhs}"),
+        format!("replace d1 = .a in 4\nregress y{rhs}"),
+        format!("replace d1 = 0.375 in 4\nregress y{rhs}"),
+    ]);
+    compare_streamed(&input, &commands);
+}

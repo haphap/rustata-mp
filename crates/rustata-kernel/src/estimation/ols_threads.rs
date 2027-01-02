@@ -40,8 +40,15 @@ fn physical_budget(limit: usize) -> usize {
     })
 }
 
-pub(super) fn for_fit(rows: usize, slopes: usize, limit: usize) -> usize {
-    let count = workers(rows, slopes, limit);
+pub(super) fn for_fit(rows: usize, slopes: usize, limit: usize, packed: bool) -> usize {
+    // Converting a short packed design adds work but no longer needs a
+    // separate parallel pass. Keep two adjacent row blocks per worker
+    // for narrow designs. Wider products have enough work per block.
+    let count = if packed && slopes <= 12 {
+        workers(rows, 3, limit)
+    } else {
+        workers(rows, slopes, limit)
+    };
     #[cfg(target_os = "linux")]
     if count > 1 {
         return physical_budget(count);

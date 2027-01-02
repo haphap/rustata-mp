@@ -3820,6 +3820,7 @@ pub(super) fn expand_design_with_work<'a>(
         include_constant,
         Caller::Other,
         work,
+        None,
     )
 }
 
@@ -3849,6 +3850,7 @@ pub(crate) fn expand_design_matrix_with_bases(
         include_constant,
         caller,
         None,
+        None,
     )
     .map(BorrowedDesignMatrix::into_owned)
 }
@@ -3862,7 +3864,7 @@ pub(crate) fn expand_design_matrix_of_regress<'a>(
     parsed: &ParsedTermList,
     include_constant: bool,
 ) -> Result<BorrowedDesignMatrix<'a>, SessionError> {
-    expand_ols_design(dataset, sample, parsed, include_constant, None)
+    expand_ols_design(dataset, sample, parsed, include_constant, None, None)
 }
 
 pub(super) fn expand_ols_design<'a>(
@@ -3871,6 +3873,7 @@ pub(super) fn expand_ols_design<'a>(
     parsed: &ParsedTermList,
     include_constant: bool,
     work: Option<&mut super::design_scratch::Work>,
+    panels: Option<&mut Vec<Option<super::ols_panel::Column<'a>>>>,
 ) -> Result<BorrowedDesignMatrix<'a>, SessionError> {
     expand_terms(
         dataset,
@@ -3880,9 +3883,11 @@ pub(super) fn expand_ols_design<'a>(
         include_constant,
         Caller::Regress,
         work,
+        panels,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_terms<'a>(
     dataset: &'a StataDataset,
     sample: &SampleIndexMap,
@@ -3891,6 +3896,7 @@ fn expand_terms<'a>(
     include_constant: bool,
     caller: Caller,
     work: Option<&mut super::design_scratch::Work>,
+    panels: Option<&mut Vec<Option<super::ols_panel::Column<'a>>>>,
 ) -> Result<BorrowedDesignMatrix<'a>, SessionError> {
     let n_rows = sample.n_kept();
     let kept_rows = sample.kept_rows();
@@ -4004,7 +4010,19 @@ fn expand_terms<'a>(
             full_columns.push(DesignColumnView::Constant);
         }
         if let Some(work) = work {
-            work.fill(&mut full_columns, pending, n_rows)?;
+            if let Some(panel) = panels {
+                // Only pending slots need a panel. Even a mixed design keeps
+                // its double columns as directly borrowed slices.
+                work.discard();
+                if !pending.is_empty() {
+                    panel.resize_with(full_columns.len(), || None);
+                    for (slot, input) in pending {
+                        panel[slot] = Some(super::ols_panel::Column::new(input));
+                    }
+                }
+            } else {
+                work.fill(&mut full_columns, pending, n_rows)?;
+            }
         }
         return Ok(BorrowedDesignMatrix {
             spec: FittedDesignSpec {
@@ -6509,6 +6527,49 @@ pub(crate) fn eval_factor_expr(
 mod tests {
     use super::*;
     use crate::dataset::{StataStorageType, StataVariable};
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ols_panels_only_hold_columns_that_need_widening() {
+        use crate::estimation::design_scratch::Work;
+        let mut session = crate::session::StataSession::new(".");
+        session
+            .run_script("set obs 65539\ngen double x = _n/7\ngen byte b = mod(_n, 5)")
+            .unwrap();
+        let n = session.dataset().n_obs();
+        let sample = SampleIndexMap::from_kept_rows(n, (0..n).collect());
+        for (limit, rhs) in [(1, "x b x"), (2, "x"), (2, "x b x")] {
+            session.set_processors(limit).unwrap();
+            let mut work = Work::take(&mut session, n);
+            assert_eq!(work.is_some(), session.mp_threads() > 1);
+            let mut panels = Vec::new();
+            let design = expand_ols_design(
+                session.dataset(),
+                &sample,
+                &parse_factor_varlist(rhs).unwrap(),
+                true,
+                work.as_mut(),
+                Some(&mut panels),
+            )
+            .unwrap();
+            assert!(matches!(
+                design.full_columns[0],
+                DesignColumnView::Borrowed(_)
+            ));
+            if rhs == "x" || work.is_none() {
+                assert!(panels.is_empty());
+                if rhs != "x" {
+                    assert!(matches!(design.full_columns[1], DesignColumnView::Owned(_)));
+                }
+            } else {
+                assert_eq!(
+                    panels.iter().map(Option::is_some).collect::<Vec<_>>(),
+                    [false, true, false, false]
+                );
+                assert!(matches!(design.full_columns[2], DesignColumnView::Zero));
+            }
+        }
+    }
 
     fn make_test_dataset() -> StataDataset {
         let mut ds = StataDataset::with_obs(4);

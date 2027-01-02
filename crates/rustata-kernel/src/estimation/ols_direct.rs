@@ -1565,6 +1565,7 @@ fn exec_regress_from_parts(
     // An if-expression may already have requested the session-sized pool
     // to evaluate its mask. Reuse it across fits with that filter.
     let mut threads = session.processors();
+    let mut stream = false;
     if threads > 1
         && only.is_none()
         && sample_spec.if_expr.is_none()
@@ -1573,7 +1574,22 @@ fn exec_regress_from_parts(
         && session.mp_threads_setting() == crate::parallel::MpThreads::Auto
         && !has_factor_terms(parsed_rhs)
     {
-        threads = super::ols_threads::for_fit(n_rows, parsed_rhs.terms.len(), threads);
+        let width = parsed_rhs.terms.len();
+        stream = include_constant
+            && !hascons
+            && !depvar_omitted
+            && weight.is_none()
+            && sample.weight_kind().is_none()
+            && n_rows == session.dataset().n_obs()
+            && (1..=127).contains(&width)
+            && n_rows.saturating_mul(width) >= 256 * 1024;
+        let packed = stream
+            && parsed_rhs.terms.iter().any(|term| {
+                matches!(term.atoms.first(), Some(FactorAtom::Continuous { var, .. })
+                if session.dataset().variable(var).is_some_and(|v|
+                    super::design_scratch::Packed::finite(v.data()).is_some()))
+            });
+        threads = super::ols_threads::for_fit(n_rows, width, threads, packed);
     }
     let mut work = if only.is_none() && !other_rules {
         super::design_scratch::Work::take(session, n_rows)
@@ -1585,10 +1601,18 @@ fn exec_regress_from_parts(
         work.limit_pool(threads);
     }
     let data = only.as_ref().map_or(session.dataset(), |only| only.data);
+    let mut panels = Vec::new();
     let mut expanded = if other_rules {
         expand_design_matrix_borrowed(data, sample, parsed_rhs, "", include_constant)?
     } else {
-        expand_ols_design(data, sample, parsed_rhs, include_constant, work.as_mut())?
+        expand_ols_design(
+            data,
+            sample,
+            parsed_rhs,
+            include_constant,
+            work.as_mut(),
+            (stream && threads > 1).then_some(&mut panels),
+        )?
     };
 
     // Borrow dependent variable zero-copy for missing-free `Double` when `all_rows == true`.
@@ -1662,6 +1686,15 @@ fn exec_regress_from_parts(
             threads,
             &cancel,
         )?;
+    // Pending packed slots belong to the private panel. The expansion
+    // object contains the ordinary stripes and any materialized columns.
+    let read_slope = |idx: usize| {
+        if let Some(Some(column)) = panels.get(idx) {
+            Some(ColumnRef::Stream(column))
+        } else {
+            expanded.full_columns[idx].as_column()
+        }
+    };
     let active_before = expanded.spec.active_col_indices();
     let cons_full_idx = if include_constant {
         Some(expanded.spec.n_cols() - 1)
@@ -1767,30 +1800,54 @@ fn exec_regress_from_parts(
             .copied()
             .filter(|&idx| Some(idx) != cons_full_idx && !omitted_beside_cons.contains(&idx))
             .collect();
-        let slope_columns: Vec<ColumnRef<'_>> = slope_candidates
-            .iter()
-            .map(|&idx| {
-                expanded.full_columns[idx]
-                    .as_column()
-                    .expect("active slope column has values")
-            })
-            .collect();
-
-        let sol = solve_ols_by_class(
-            &slope_candidates,
-            &slope_columns,
-            &y_vals,
-            w_eff.as_deref(),
-            true,
-            if hascons {
-                RegressScreen::Passed
-            } else {
-                screen
-            },
-            |c| screen_class(&expanded.spec.columns[c]),
-            threads,
-            &cancel,
-        )?;
+        // Specialize the solver once per fit. A borrowed double design
+        // needs no per-tile dispatch through ColumnRef or packed panels.
+        let borrowed: Option<Vec<_>> = if stream && threads > 1 && panels.is_empty() {
+            slope_candidates
+                .iter()
+                .map(|&idx| match &expanded.full_columns[idx] {
+                    DesignColumnView::Borrowed(values) => Some(*values),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            None
+        };
+        let rule = if hascons {
+            RegressScreen::Passed
+        } else {
+            screen
+        };
+        let class = |c: usize| screen_class(&expanded.spec.columns[c]);
+        let sol = if let Some(cols) = borrowed {
+            solve_ols_by_class(
+                &slope_candidates,
+                &cols,
+                &y_vals,
+                w_eff.as_deref(),
+                true,
+                rule,
+                class,
+                threads,
+                &cancel,
+            )
+        } else {
+            let cols: Vec<_> = slope_candidates
+                .iter()
+                .map(|&idx| read_slope(idx).expect("active slope column has values"))
+                .collect();
+            solve_ols_by_class(
+                &slope_candidates,
+                &cols,
+                &y_vals,
+                w_eff.as_deref(),
+                true,
+                rule,
+                class,
+                threads,
+                &cancel,
+            )
+        }?;
         let dropped = [omitted_beside_cons, sol.dropped_full_indices].concat();
 
         for (&full_idx, &sq) in slope_candidates.iter().zip(&sol.x_centered_sq_norms) {
@@ -1872,11 +1929,7 @@ fn exec_regress_from_parts(
             };
             let kept_raw_cols: Vec<ColumnRef<'_>> = kept_full_slopes
                 .iter()
-                .map(|&idx| {
-                    expanded.full_columns[idx]
-                        .as_column()
-                        .expect("kept slope column")
-                })
+                .map(|&idx| read_slope(idx).expect("kept slope column"))
                 .collect();
             let mut rss_acc = 0.0f64;
             if r_s == 0 {
@@ -2058,11 +2111,7 @@ fn exec_regress_from_parts(
             } else {
                 let active_columns: Vec<ColumnRef<'_>> = active_before
                     .iter()
-                    .map(|&idx| {
-                        expanded.full_columns[idx]
-                            .as_column()
-                            .expect("active column has values")
-                    })
+                    .map(|&idx| read_slope(idx).expect("active column has values"))
                     .collect();
                 let sol = solve_ols_by_class(
                     &active_before,
@@ -2113,11 +2162,7 @@ fn exec_regress_from_parts(
             let mut rss_acc = 0.0f64;
             let kept_cols: Vec<ColumnRef<'_>> = kept_indices
                 .iter()
-                .map(|&idx| {
-                    expanded.full_columns[idx]
-                        .as_column()
-                        .expect("kept uncentered column")
-                })
+                .map(|&idx| read_slope(idx).expect("kept uncentered column"))
                 .collect();
             const RESID_TILE_ROWS: usize = 512;
             let compute_chunk_rss_uncentered =
@@ -2276,8 +2321,7 @@ fn exec_regress_from_parts(
             let sx = if !col_spec.is_omitted {
                 match cached_slope_sq_norms.get(&j).copied() {
                     Some(sq) if sq.is_finite() && sq > 0.0 => Some(sq.sqrt()),
-                    _ => expanded.full_columns[j]
-                        .as_column()
+                    _ => read_slope(j)
                         .and_then(|c| weighted_centered_norm(c, w_eff.as_deref(), n_eff)),
                 }
             } else {
@@ -2666,6 +2710,11 @@ fn exec_regress_from_parts(
             df_r = g_count.saturating_sub(1) as f64;
         }
         Mat::<f64>::zeros(design_rank, design_rank)
+    } else if matches!(effective_vce, RegressVce::Ols) {
+        // Conventional VCE needs only the inverse and residual variance.
+        // No reason to consult or widen any of the packed columns here.
+        let s2 = if mse1 { 1.0 } else { rss_clean / df_resid };
+        Mat::<f64>::from_fn(design_rank, design_rank, |r, c| s2 * xtx_inv[(r, c)])
     } else {
         let kept_raw_for_vce: Vec<ColumnRef<'_>> = match &influence_src {
             InfluenceSource::Centered {
@@ -2709,10 +2758,7 @@ fn exec_regress_from_parts(
             },
         };
         match &effective_vce {
-            RegressVce::Ols => {
-                let s2 = if mse1 { 1.0 } else { rss_clean / df_resid };
-                Mat::<f64>::from_fn(design_rank, design_rank, |r, c| s2 * xtx_inv[(r, c)])
-            }
+            RegressVce::Ols => unreachable!("handled above"),
             RegressVce::Robust => {
                 let q = n_eff / df_resid;
                 compute_robust_vce(

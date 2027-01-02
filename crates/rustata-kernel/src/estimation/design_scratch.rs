@@ -123,8 +123,8 @@ impl Work {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Packed<'a> {
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Packed<'a> {
     Byte(&'a [PackedByte]),
     Int(&'a [PackedInt]),
     Long(&'a [PackedLong]),

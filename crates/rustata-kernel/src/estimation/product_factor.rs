@@ -297,9 +297,9 @@ pub(super) fn is_beyond_plain(products: &[f64], regressors: usize) -> bool {
 pub(crate) fn mostly_zero<'a, C: DesignColumn<'a>>(cols: &[C]) -> bool {
     let few = |column: &&C| {
         column.listed(0, 0).is_some() || {
-            let values = column.whole();
-            let sample = values.iter().step_by((values.len() / 256).max(1));
-            sample.clone().filter(|&&v| v != 0.0).count() * FEW <= sample.len()
+            let n = column.n_rows();
+            let sample = (0..n).step_by((n / 256).max(1));
+            sample.clone().filter(|&i| column.at(i) != 0.0).count() * FEW <= sample.len()
         }
     };
     2 * cols.iter().filter(few).count() >= cols.len()
@@ -471,19 +471,26 @@ impl<'a> Listed<'a> {
             return (rows.len() <= n / FEW).then_some(Self { rows, values });
         }
         let (mut rows, mut values) = (Vec::new(), Vec::new());
-        for (part, from) in column.whole().chunks(16).zip((0u32..).step_by(16)) {
-            // Most parts of such a column are zero.
-            if part.iter().fold(0, |bits, v| bits | v.to_bits()) << 1 == 0 {
-                continue;
-            }
-            for (&v, row) in part.iter().zip(from..) {
-                if v != 0.0 {
-                    rows.push(row);
-                    values.push(v);
+        // Read a panel at a time when a mostly-sparse design triggers the
+        // exact factor. Hold no fully widened columns in the sparse scan.
+        let mut buffer = Vec::new();
+        for start in (0..n).step_by(4096) {
+            let part = column.part(start, (start + 4096).min(n), &mut buffer);
+            for (offset, part) in part.chunks(16).enumerate() {
+                let from = (start + offset * 16) as u32;
+                // Most parts of such a column are zero.
+                if part.iter().fold(0, |bits, v| bits | v.to_bits()) << 1 == 0 {
+                    continue;
                 }
-            }
-            if rows.len() > n / FEW {
-                return None;
+                for (&v, row) in part.iter().zip(from..) {
+                    if v != 0.0 {
+                        rows.push(row);
+                        values.push(v);
+                    }
+                }
+                if rows.len() > n / FEW {
+                    return None;
+                }
             }
         }
         if values.iter().all(|&v| v == 1.0) {
@@ -536,7 +543,7 @@ impl<'d, 'a, C: DesignColumn<'a>> Design<'d, 'a, C> {
             }
             dense.push(j);
             if centered {
-                pivots[j] = pivot(cols[j].whole());
+                pivots[j] = pivot(cols[j]);
             }
         }
         if centered {
@@ -566,6 +573,9 @@ impl<'d, 'a, C: DesignColumn<'a>> Design<'d, 'a, C> {
         'a: 'b,
     {
         if let Some(column) = self.cols.get(j) {
+            if let Some(values) = column.stored() {
+                return &values[lo..hi];
+            }
             return column.part(lo, hi, buffer);
         }
         buffer.clear();
@@ -936,8 +946,8 @@ impl<'d, 'a, C: DesignColumn<'a>> Design<'d, 'a, C> {
                 }
                 Err(_) => {
                     let pivot = self.pivots[slot];
-                    let values = left.iter_mut().zip(self.cols[slot].whole());
-                    values.for_each(|(left, &v)| *left += factor * (v - pivot));
+                    self.cols[slot]
+                        .for_each_value(None, |row, v| left[row] += factor * (v - pivot));
                 }
             }
         }
@@ -957,8 +967,16 @@ impl<'d, 'a, C: DesignColumn<'a>> Design<'d, 'a, C> {
 
 /// A multiple of a power of two that is not larger than the spread of the values, near their mean.
 /// About 500 of the values are enough to find one.
-fn pivot(values: &[f64]) -> f64 {
-    let sample = || values.iter().step_by((values.len() / 512).max(1));
+fn pivot<'a, C: DesignColumn<'a>>(values: C) -> f64 {
+    if let Some(slice) = values.stored() {
+        sampled_pivot(slice.len(), |i| slice[i])
+    } else {
+        sampled_pivot(values.n_rows(), |i| values.at(i))
+    }
+}
+
+fn sampled_pivot(n: usize, at: impl Fn(usize) -> f64) -> f64 {
+    let sample = || (0..n).step_by((n / 512).max(1)).map(&at);
     let count = sample().count() as f64;
     let mean = sample().sum::<f64>() / count;
     let spread = (sample().map(|v| (v - mean) * (v - mean)).sum::<f64>() / count).sqrt();
@@ -966,7 +984,7 @@ fn pivot(values: &[f64]) -> f64 {
         return 0.0;
     }
     if spread <= 1e-14 * mean.abs() {
-        return values[0];
+        return at(0);
     }
     let unit = 2f64.powi(spread.log2().floor() as i32);
     (mean / unit).round() * unit
