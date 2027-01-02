@@ -6,7 +6,7 @@ All times are **median milliseconds**. The charts divide each reference median b
 
 Stata/SE 14.2 and 17.0 used one CPU. We built [upstream Rustata `263bde6`](https://github.com/AIEconomist/rustata/commit/263bde6a485c85d5d3aa09f1098be95f08e8b825) and [Rustata/MP `1a81f95`](https://github.com/haphap/rustata-mp/commit/1a81f9591564a1c60fcd125d998e957c7b50056c) in release mode with Rust 1.94.1 on Linux x86-64. The Ryzen 9 7950X has 16 physical cores and 32 logical CPUs. Standalone Logit, Probit, their two-model workflow, matrix products and non-OLS commands retain the measurements for the unchanged paths in [MP `56ffc63`](https://github.com/haphap/rustata-mp/commit/56ffc63f10d9c0a998264af4d14ccae9d2afdcd6).
 
-The numbers 1, 8, 16 and 32 set thread limits. For `auto` we omitted the option on upstream and passed `--threads auto` to MP. Both detected 32 CPUs. We left CPU affinity unrestricted for standalone OLS and automatic runs. Other fixed Rust runs used the first N available CPUs.
+The numbers 1, 8, 16 and 32 set thread limits. **Default** means omitting `--threads` on upstream Rustata. **Auto** means passing `--threads auto` to Rustata/MP. Both detected 32 CPUs. We left CPU affinity unrestricted for standalone OLS and automatic runs. Other fixed Rust runs used the first N available CPUs.
 
 ## Regressions
 
@@ -14,7 +14,7 @@ One million rows and 100 predictors. OLS, Logit and Probit show standalone fits.
 
 For the workflows and binary models we used six rounds for upstream, Stata/SE 17 and the unchanged MP paths. We measured Stata/SE 14 and the new MP six-model workflow for three rounds each on the same panel. Standalone OLS follows the protocol below.
 
-| Workload | Engine | 1 | 8 | 16 | 32 | Auto |
+| Workload | Engine | 1 | 8 | 16 | 32 | Default / Auto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | OLS | Stata/SE 14 | 3,849.00 | — | — | — | — |
 |  | Stata/SE 17 | 3,205.00 | — | — | — | — |
@@ -57,7 +57,7 @@ Each Rust process warmed up for 3–64 fits, then timed 10–128 fits. We divide
 
 On this machine MP selected 4 workers for 65,536 rows, 8 for 262,147 × 2 and 16 for the remaining designs on `auto`. The session limit stayed at 32.
 
-| Rows × predictors | Engine | 1 | 8 | 16 | 32 | Auto |
+| Rows × predictors | Engine | 1 | 8 | 16 | 32 | Default / Auto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 65,536 × 2 | Stata/SE 14 | 6.12 | — | — | — | — |
 |  | Stata/SE 17 | 5.88 | — | — | — | — |
@@ -116,7 +116,7 @@ On this machine MP selected 4 workers for 65,536 rows, 8 for 262,147 × 2 and 16
 
 Times exclude setup and represent one product after warm-up. Dimensions describe the result. For square matrices both inputs have the same dimensions. Where shown, `k` counts terms in each dot product. We used three rounds per setting for the Rust builds and Stata/SE 17. Stata/SE 14 used 15 rounds, or five for 4,096 × 4,096.
 
-| Workload | Engine | 1 | 8 | 16 | 32 | Auto |
+| Workload | Engine | 1 | 8 | 16 | 32 | Default / Auto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 64 × 64 | Stata/SE 14 | 0.0723 | — | — | — | — |
 |  | Stata/SE 17 | 0.0200 | — | — | — | — |
@@ -163,7 +163,7 @@ Times exclude setup and represent one product after warm-up. Dimensions describe
 
 The loops have increasing work per iteration. Sorting permutes and restores 262,147 rows. Cross-product and prediction use a 32,768 × 32 matrix. We used the same round counts as for small matrix products. OLS uses the [262,147 × 2 design](#ols).
 
-| Workload | Engine | 1 | 8 | 16 | 32 | Auto |
+| Workload | Engine | 1 | 8 | 16 | 32 | Default / Auto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Loop · 400 | Stata/SE 14 | 4.25 | — | — | — | — |
 |  | Stata/SE 17 | 4.06 | — | — | — | — |

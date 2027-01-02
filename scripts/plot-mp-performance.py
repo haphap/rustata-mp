@@ -168,7 +168,7 @@ def draw(path, title, rows, mobile):
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" role="img" aria-labelledby="title desc">',
         f'<title id="title">{escape(title)}</title>',
-        f'<desc id="desc">Median milliseconds for Stata/SE {versions} on one CPU and both Rust builds on auto. '
+        f'<desc id="desc">Median milliseconds for Stata/SE {versions} on one CPU, upstream Rustata on Default and Rustata/MP on Auto. '
         'Speedups compare MP with Stata/SE 17 and upstream Rustata. Each column has a labeled linear scale.</desc>',
         '<style>' + STYLE + ('.value { font-size: 12px } .name, .caption { font-size: 12px }' if mobile else '') + '</style>',
     ]
@@ -195,7 +195,7 @@ def draw(path, title, rows, mobile):
         pos = (85, 175, 266) if mobile else (269, 402, 540)
         engines, colors = engines[1:], colors[1:]
     text(8 if mobile else 166, 22, "Median time · ms", "caption")
-    text(pos[-1], 22, "Rustata & MP · auto", "caption", "end")
+    text(pos[-1], 22, "Rustata Default · MP Auto", "caption", "end")
     text(split + (8 if mobile else 14), 22, "MP speedup vs." if mobile else "Rustata/MP speedup", "caption")
     if not mobile:
         text(16, 50, "Rows × predictors" if title == "OLS" else "Workload", "name")
@@ -233,7 +233,7 @@ def draw(path, title, rows, mobile):
 
 def table(data, items, *, rust_only=False):
     column = "Rows × predictors" if items is OLS else "Workload"
-    lines = [f"| {column} | Engine | 1 | 8 | 16 | 32 | Auto |",
+    lines = [f"| {column} | Engine | 1 | 8 | 16 | 32 | Default / Auto |",
              "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
     for key, name in items.items():
         engines = [(1, "Rustata"), (2, "Rustata/MP")]

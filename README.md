@@ -6,7 +6,7 @@ Rustata/MP accelerates regressions, matrix products and loops in Stata do-files 
 
 ## Performance
 
-**Stata/SE 14.2 and 17.0** ran on one CPU. **Upstream Rustata** and **Rustata/MP** used `auto` on a Ryzen 9 7950X with 32 logical CPUs. Each chart shows median times in milliseconds. Expand the tables to compare thread limits.
+**Stata/SE 14.2 and 17.0** ran on one CPU. **Upstream Rustata** used **Default** (no thread flag) and **Rustata/MP** used **Auto** (`--threads auto`) on a Ryzen 9 7950X with 32 logical CPUs. Each chart shows median times in milliseconds. Expand the tables to compare thread limits.
 
 <a name="regression-benchmarks"></a>
 <a name="logit-and-probit"></a>
@@ -19,13 +19,13 @@ Rustata/MP accelerates regressions, matrix products and loops in Stata do-files 
 
 <picture>
   <source media="(max-width: 680px)" srcset="docs/images/mp-performance-regressions-mobile.svg">
-  <img src="docs/images/mp-performance-regressions.svg" width="880" alt="Regressions. OLS (1 million rows, 100 predictors) took 3,849.00 ms in Stata/SE 14.2, 3,205.00 ms in Stata/SE 17, 163.78 ms in upstream Rustata and 97.74 ms in Rustata/MP. Both Rust builds used auto.">
+  <img src="docs/images/mp-performance-regressions.svg" width="880" alt="Regressions. OLS (1 million rows, 100 predictors) took 3,849.00 ms in Stata/SE 14.2, 3,205.00 ms in Stata/SE 17, 163.78 ms in upstream Rustata and 97.74 ms in Rustata/MP. Rustata used Default and Rustata/MP used Auto.">
 </picture>
 
 <details>
-<summary><strong>Upstream Rustata vs. Rustata/MP · 1, 8, 16, 32 threads and auto (ms)</strong></summary>
+<summary><strong>Upstream Rustata vs. Rustata/MP · 1, 8, 16, 32 threads and Default / Auto (ms)</strong></summary>
 
-| Workload | Engine | 1 | 8 | 16 | 32 | Auto |
+| Workload | Engine | 1 | 8 | 16 | 32 | Default / Auto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | OLS | Rustata | 666.61 | 369.99 | 337.03 | 170.39 | 163.78 |
 |  | Rustata/MP | 645.29 | 131.54 | 98.08 | 98.31 | 97.74 |
@@ -51,10 +51,10 @@ Rustata/MP accelerates regressions, matrix products and loops in Stata do-files 
 
 <picture>
   <source media="(max-width: 680px)" srcset="docs/images/mp-performance-ols-mobile.svg">
-  <img src="docs/images/mp-performance-ols.svg" width="880" alt="OLS median times for 13 combinations of rows and predictors. Stata/SE 14.2 and 17 ran on one CPU. Rustata and Rustata/MP used auto.">
+  <img src="docs/images/mp-performance-ols.svg" width="880" alt="OLS median times for 13 combinations of rows and predictors. Stata/SE 14.2 and 17 ran on one CPU. Rustata used Default and Rustata/MP used Auto.">
 </picture>
 
-| Rows × predictors | Engine | 1 | 8 | 16 | 32 | Auto |
+| Rows × predictors | Engine | 1 | 8 | 16 | 32 | Default / Auto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 65,536 × 2 | Rustata | 0.166 | 0.0877 | 0.0913 | 0.0924 | 0.0925 |
 |  | Rustata/MP | 0.166 | 0.0836 | 0.0842 | 0.0822 | 0.0840 |
@@ -103,13 +103,13 @@ Rustata/MP accelerates regressions, matrix products and loops in Stata do-files 
 
 <picture>
   <source media="(max-width: 680px)" srcset="docs/images/mp-performance-matrix-products-mobile.svg">
-  <img src="docs/images/mp-performance-matrix-products.svg" width="880" alt="Matrix products. 4,096 × 4,096 product took 23,586.00 ms in Stata/SE 14.2, 1,783.00 ms in Stata/SE 17, 8,464.79 ms in upstream Rustata and 379.24 ms in Rustata/MP. Both Rust builds used auto.">
+  <img src="docs/images/mp-performance-matrix-products.svg" width="880" alt="Matrix products. 4,096 × 4,096 product took 23,586.00 ms in Stata/SE 14.2, 1,783.00 ms in Stata/SE 17, 8,464.79 ms in upstream Rustata and 379.24 ms in Rustata/MP. Rustata used Default and Rustata/MP used Auto.">
 </picture>
 
 <details>
-<summary><strong>Upstream Rustata vs. Rustata/MP · 1, 8, 16, 32 threads and auto (ms)</strong></summary>
+<summary><strong>Upstream Rustata vs. Rustata/MP · 1, 8, 16, 32 threads and Default / Auto (ms)</strong></summary>
 
-| Workload | Engine | 1 | 8 | 16 | 32 | Auto |
+| Workload | Engine | 1 | 8 | 16 | 32 | Default / Auto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 64 × 64 | Rustata | 0.0116 | 0.0121 | 0.0119 | 0.0116 | 0.0122 |
 |  | Rustata/MP | 0.0109 | 0.0112 | 0.0113 | 0.0110 | 0.0111 |
@@ -144,13 +144,13 @@ Rustata/MP accelerates regressions, matrix products and loops in Stata do-files 
 
 <picture>
   <source media="(max-width: 680px)" srcset="docs/images/mp-performance-commands-mobile.svg">
-  <img src="docs/images/mp-performance-commands.svg" width="880" alt="Commands. OLS (262,147 rows, 2 predictors) took 17.00 ms in Stata/SE 14.2, 15.38 ms in Stata/SE 17, 0.270 ms in upstream Rustata and 0.193 ms in Rustata/MP. Both Rust builds used auto.">
+  <img src="docs/images/mp-performance-commands.svg" width="880" alt="Commands. OLS (262,147 rows, 2 predictors) took 17.00 ms in Stata/SE 14.2, 15.38 ms in Stata/SE 17, 0.270 ms in upstream Rustata and 0.193 ms in Rustata/MP. Rustata used Default and Rustata/MP used Auto.">
 </picture>
 
 <details>
-<summary><strong>Upstream Rustata vs. Rustata/MP · 1, 8, 16, 32 threads and auto (ms)</strong></summary>
+<summary><strong>Upstream Rustata vs. Rustata/MP · 1, 8, 16, 32 threads and Default / Auto (ms)</strong></summary>
 
-| Workload | Engine | 1 | 8 | 16 | 32 | Auto |
+| Workload | Engine | 1 | 8 | 16 | 32 | Default / Auto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Loop · 400 | Rustata | 0.357 | 0.488 | 0.506 | 0.488 | 0.499 |
 |  | Rustata/MP | 0.351 | 0.503 | 0.481 | 0.484 | 0.488 |

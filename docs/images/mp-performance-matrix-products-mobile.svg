@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="398" height="755" viewBox="0 0 398 755" role="img" aria-labelledby="title desc">
 <title id="title">Matrix products</title>
-<desc id="desc">Median milliseconds for Stata/SE 14.2 and 17.0 on one CPU and both Rust builds on auto. Speedups compare MP with Stata/SE 17 and upstream Rustata. Each column has a labeled linear scale.</desc>
+<desc id="desc">Median milliseconds for Stata/SE 14.2 and 17.0 on one CPU, upstream Rustata on Default and Rustata/MP on Auto. Speedups compare MP with Stata/SE 17 and upstream Rustata. Each column has a labeled linear scale.</desc>
 <style>
 text { font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #202a3a }
 .paper { fill: #ffffff }
@@ -32,7 +32,7 @@ text { font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-ser
 <rect x="0" y="0" width="398.000" height="79" rx="9" class="header"/>
 <rect x="0" y="69" width="398.000" height="10" rx="0" class="header"/>
 <text x="8" y="22" class="caption" text-anchor="start">Median time · ms</text>
-<text x="273" y="22" class="caption" text-anchor="end">Rustata &amp; MP · auto</text>
+<text x="273" y="22" class="caption" text-anchor="end">Rustata Default · MP Auto</text>
 <text x="286" y="22" class="caption" text-anchor="start">MP speedup vs.</text>
 <text x="69" y="50" class="name se" text-anchor="end">SE 14</text>
 <text x="137" y="50" class="name se" text-anchor="end">SE 17</text>
