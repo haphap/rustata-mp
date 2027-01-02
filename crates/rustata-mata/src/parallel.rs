@@ -5415,6 +5415,60 @@ pub(crate) struct ReductionDelta {
     pub(crate) kind: ReductionDeltaKind,
 }
 
+/// Keep the common first scalar operand in the output itself. Any additional
+/// operations are still staged in program order, including repeated writes to
+/// the same local. The capture budget is charged identically for both forms.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct ReductionDeltas {
+    first: Option<(u16, OrderedReductionOp, MataReal)>,
+    rest: Vec<ReductionDelta>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReductionDeltas {
+    fn push(&mut self, delta: ReductionDelta) -> bool {
+        if self.first.is_none()
+            && self.rest.is_empty()
+            && let ReductionDeltaKind::Binary(op, ReductionDeltaVal::RealScalar(rhs)) = delta.kind
+            && op.family() == 0
+        {
+            self.first = Some((delta.local, op, rhs));
+            return true;
+        }
+        if !try_reserve_fallible(&mut self.rest, 1) {
+            return false;
+        }
+        self.rest.push(delta);
+        true
+    }
+
+    /// Only a single, infallible register update with no other writes can
+    /// bypass the staging and rollback buffers. Slots use the ordinary VM.
+    fn commit_scalar(&mut self, sc: &mut BcExecScratch) {
+        if let Some((local, op, rhs)) = self.first
+            && self.rest.is_empty()
+            && sc.local_birth[local as usize] != 0
+            && let BcReg::Real(lhs) = &mut sc.regs[local as usize]
+            && let Some(value) = scalar_binary_real(op.to_binary_op(), *lhs, rhs)
+        {
+            *lhs = value;
+            self.first = None;
+        }
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = ReductionDelta> + '_ {
+        self.first
+            .take()
+            .map(|(local, op, rhs)| ReductionDelta {
+                local,
+                kind: ReductionDeltaKind::Binary(op, ReductionDeltaVal::RealScalar(rhs)),
+            })
+            .into_iter()
+            .chain(self.rest.drain(..))
+    }
+}
+
 /// Per-PC intercept action inside `exec_bc_loop::<true>` for `OrderedReduction` sites.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
@@ -5928,7 +5982,7 @@ pub(crate) struct ParallelIterCapture<'a> {
     current_iter: usize,
     pub(crate) budget_exceeded: bool,
     pub(crate) disjoint_writes: Vec<DisjointWrite>,
-    pub(crate) reduction_deltas: Vec<ReductionDelta>,
+    reduction_deltas: ReductionDeltas,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -5955,7 +6009,7 @@ impl<'a> ParallelIterCapture<'a> {
             current_iter,
             budget_exceeded: false,
             disjoint_writes: Vec::new(),
-            reduction_deltas: Vec::new(),
+            reduction_deltas: ReductionDeltas::default(),
         }
     }
 
@@ -6073,14 +6127,13 @@ impl<'a> ParallelIterCapture<'a> {
         }
         let bytes = std::mem::size_of::<ReductionDelta>().saturating_add(d.payload_bytes());
         self.charge_bytes(bytes)?;
-        if !try_reserve_fallible(&mut self.reduction_deltas, 1) {
+        if !self.reduction_deltas.push(d) {
             self.budget_exceeded = true;
             return Err(MataError::host(
                 3900,
                 "parallel capture memory budget exceeded",
             ));
         }
-        self.reduction_deltas.push(d);
         Ok(())
     }
 
@@ -6226,7 +6279,7 @@ enum RoSnapshot {
 #[cfg(not(target_arch = "wasm32"))]
 struct IterOutput {
     disjoint_writes: Vec<DisjointWrite>,
-    reduction_deltas: Vec<ReductionDelta>,
+    reduction_deltas: ReductionDeltas,
     live_out_privates: Vec<(u16, MataValue)>,
     traces: Vec<WorkerTraceEvent>,
     counters: crate::vm::MataExecCounters,
@@ -6997,13 +7050,15 @@ fn apply_single_reduction_delta(
     }
 }
 
-/// Ultra-fast (~1.5–4 ns) pre-check rejecting tiny `trips < 16` counted loops (such as nested
-/// `for (j = 1; j <= 3; j++)`, `for (j = 1; j <= k; j++)`, or `for (j = 1; j <= cols(X); j++)`
-/// where `k`/`X` may live in either a register or a `BcReg::Slot`) BEFORE running full
-/// `validate_loop_runtime_preconditions`. Only returns `true` when `trips < 16` is guaranteed.
+/// Conservative shortcut for simple bounds, before full runtime validation.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-fn fast_trip_count_under_min(vm: &MataVm, plan: &ParallelLoopPlan, regs: &[BcReg]) -> bool {
+fn fast_trip_count_under_min(
+    vm: &MataVm,
+    plan: &ParallelLoopPlan,
+    regs: &[BcReg],
+    min: usize,
+) -> bool {
     let start_r = match regs[plan.induction.iv_local as usize] {
         BcReg::Real(r) => r,
         BcReg::Slot(id) => {
@@ -7070,13 +7125,14 @@ fn fast_trip_count_under_min(vm: &MataVm, plan: &ParallelLoopPlan, regs: &[BcReg
         return false;
     };
     // Fast 2-comparison unit-step path (zero `i128` division).
-    if b.abs() <= (1i64 << 52) {
+    if b.unsigned_abs() <= (1u64 << 52) {
+        let margin = min as i64 - 2;
         let sf = start_r.to_stata_double();
         if s == 1 && matches!(plan.induction.cmp, LoopCmpOp::Le | LoopCmpOp::Lt) {
-            return sf >= ((b - 14) as f64);
+            return sf >= ((b - margin) as f64);
         }
         if s == -1 && matches!(plan.induction.cmp, LoopCmpOp::Ge | LoopCmpOp::Gt) {
-            return sf <= ((b + 14) as f64);
+            return sf <= ((b + margin) as f64);
         }
     }
     let Some(start) = exact_i64_from_real(start_r) else {
@@ -7084,7 +7140,7 @@ fn fast_trip_count_under_min(vm: &MataVm, plan: &ParallelLoopPlan, regs: &[BcReg
     };
     matches!(
         compute_counted_trips(start, b, s, plan.induction.cmp),
-        Some(t) if t < 16
+        Some(t) if t < min
     )
 }
 
@@ -7534,9 +7590,24 @@ pub(crate) fn try_exec_parallel_for(
         return Ok(None);
     };
 
-    // 0. Ultra-fast `trips < 16` short-circuit (avoids full precondition scan on hot nested
-    //    micro-loops like `for (j = 1; j <= 3; j++)`, `j <= k`, or `j <= cols(X)`).
-    if fast_trip_count_under_min(vm, plan, &sc.regs) {
+    #[cfg(test)]
+    let force_dispatch = vm.parallel_force_dispatch;
+    #[cfg(not(test))]
+    let force_dispatch = false;
+
+    // A translated scalar reduction often runs inside a helper called
+    // once per row. Even a one-trip pilot on every call is expensive.
+    // Recheck the current bound so a later, longer call remains eligible.
+    let short_scalar = !force_dispatch
+        && !plan.has_inner_loop
+        && !plan.reductions.is_empty()
+        && bf
+            .number_loops
+            .at(plan.exit_pc as usize - 1)
+            .is_some_and(|lp| lp.has_simple_scalar_plan())
+        && host.mp_threads() > 1;
+    let min_trips = if short_scalar { 4096 } else { 16 };
+    if fast_trip_count_under_min(vm, plan, &sc.regs, min_trips) {
         return Ok(None);
     }
 
@@ -7544,14 +7615,9 @@ pub(crate) fn try_exec_parallel_for(
     let Ok(entry) = validate_loop_runtime_preconditions(vm, plan, &sc.regs) else {
         return Ok(None);
     };
-    if entry.trips < 16 {
+    if entry.trips < min_trips {
         return Ok(None);
     }
-    #[cfg(test)]
-    let force_dispatch = vm.parallel_force_dispatch;
-    #[cfg(not(test))]
-    let force_dispatch = false;
-
     // 2. Cached transitive callee purity & symbolic fixed-draw RNG schedule (invalidated on any
     //    function/struct/class/scope mutation via `MataVm::invalidate_call_cache`).
     let Ok(purity) = vm.cached_parallel_purity(fn_id, plan_idx, bf, plan) else {
@@ -8094,7 +8160,9 @@ pub(crate) fn try_exec_parallel_for(
         // 7. Deterministic thread-0 ordered merge over `0..commit_limit`.
         let err_idx = earliest_err.load(Ordering::Acquire).min(batch_len);
         let mut earliest_err_kind: Option<WorkerErr> = None;
-        let mut ordered: Vec<Option<IterOutput>> = Vec::new();
+        // Index the worker buffers in iteration order without copying a full
+        // IterOutput twice per trip. The pool is joined and each slot is unique.
+        let mut ordered: Vec<Option<&mut IterOutput>> = Vec::new();
         if !try_reserve_fallible(&mut ordered, err_idx) {
             drop(worker_slots);
             reconcile_rng_after_commit(host, saved_rng_state, 0, &schedule)?;
@@ -8104,9 +8172,9 @@ pub(crate) fn try_exec_parallel_for(
 
         let mut total_worker_ns: u128 = 0;
         let mut total_completed_in_batch: usize = 0;
-        for slot in worker_slots {
-            let mut res = slot
-                .into_inner()
+        for slot in &mut worker_slots {
+            let res = slot
+                .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             total_worker_ns = total_worker_ns.saturating_add(res.exec_ns);
             total_completed_in_batch = total_completed_in_batch.saturating_add(res.outputs.len());
@@ -8115,9 +8183,9 @@ pub(crate) fn try_exec_parallel_for(
             {
                 earliest_err_kind = Some(err);
             }
-            for (idx, out) in res.outputs {
-                if idx < err_idx {
-                    ordered[idx] = Some(out);
+            for (idx, out) in &mut res.outputs {
+                if *idx < err_idx {
+                    ordered[*idx] = Some(out);
                 }
             }
         }
@@ -8149,7 +8217,7 @@ pub(crate) fn try_exec_parallel_for(
                     merge_cancelled = true;
                     break;
                 }
-                let mut out = item.take().expect("contiguous prefix");
+                let out = item.take().expect("contiguous prefix");
 
                 // Atomic step 0: pre-prepare & detach any live-out struct shells BEFORE mutating
                 // parent registers (if `prepare_struct_copy` hits OOM or a live-out is a scalar
@@ -8173,8 +8241,11 @@ pub(crate) fn try_exec_parallel_for(
                 // values BEFORE mutating any parent register!
                 let mut staged_reds: Vec<(u16, MataValue)> = Vec::new();
                 let mut red_err = false;
-                if !out.reduction_deltas.is_empty() {
-                    for delta in out.reduction_deltas {
+                if out.disjoint_writes.is_empty() {
+                    out.reduction_deltas.commit_scalar(sc);
+                }
+                if out.reduction_deltas.first.is_some() || !out.reduction_deltas.rest.is_empty() {
+                    for delta in out.reduction_deltas.drain() {
                         let existing_pos = staged_reds.iter().position(|&(l, _)| l == delta.local);
                         let cur_val = if let Some(pos) = existing_pos {
                             std::mem::replace(&mut staged_reds[pos].1, MataValue::Void)
@@ -8244,7 +8315,7 @@ pub(crate) fn try_exec_parallel_for(
                     }
                 }
                 if !write_failed {
-                    for w in out.disjoint_writes {
+                    for w in out.disjoint_writes.drain(..) {
                         if apply_disjoint_write_on_parent(vm, &mut sc.regs, w).is_err() {
                             write_failed = true;
                             break;
@@ -8269,7 +8340,7 @@ pub(crate) fn try_exec_parallel_for(
                     traced_header_dims = true;
                     replay_dim_builtin_traces(vm, host, bf, &plan.induction.header_dim_builtins);
                 }
-                for ev in out.traces {
+                for ev in out.traces.drain(..) {
                     vm.replay_worker_trace_event(host, ev);
                 }
                 if !traced_latch_dims {
@@ -8277,7 +8348,7 @@ pub(crate) fn try_exec_parallel_for(
                     replay_dim_builtin_traces(vm, host, bf, &plan.induction.latch_dim_builtins);
                 }
                 if !out.live_out_privates.is_empty() {
-                    last_live_outs = out.live_out_privates;
+                    last_live_outs = std::mem::take(&mut out.live_out_privates);
                 }
                 vm.merge_worker_counters(&out.counters);
                 if out.sorted_rows > 0 {
@@ -8288,6 +8359,7 @@ pub(crate) fn try_exec_parallel_for(
         }
         // Release batch capture buffers immediately before continuing or reconciling.
         drop(ordered);
+        drop(worker_slots);
         drop(pre_drawn);
 
         // Infallibly write pre-prepared live-out privates for the last committed iteration.
@@ -8439,6 +8511,80 @@ mod tests {
     use crate::vm::RunOptions;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn short_translated_reductions_do_not_reprobe_each_call() {
+        let source = r#"
+real scalar rowcost(real scalar n) {
+    real scalar j, t
+    t = 0
+    for (j=1; j<=n; j++) t = t + sqrt(j*n)
+    return(t)
+}
+"#;
+        for (bound, n) in [("j<=n", 4095), ("j<=n-1", 4096), ("j<n", 4096)] {
+            let mut vm = define_vm(&source.replace("j<=n", bound));
+            let id = vm.lookup_function_in_scope("rowcost", None).unwrap().id;
+            let mut serial = ParallelMockHost::new(1, 1);
+            vm.run(
+                &mut serial,
+                format!("A = rowcost({n})"),
+                &RunOptions::abort(),
+            )
+            .unwrap();
+            let mut parallel = ParallelMockHost::new(1, 4);
+            vm.run(
+                &mut parallel,
+                format!("B = rowcost({n})"),
+                &RunOptions::abort(),
+            )
+            .unwrap();
+            assert_values_bit_identical(vm.global("A").unwrap(), vm.global("B").unwrap(), "row");
+            assert!(vm.parallel_site_backoff_state(id, 0).is_none(), "{bound}");
+            vm.set_collect_counters(true);
+            vm.set_parallel_force_dispatch(true);
+            vm.run(
+                &mut parallel,
+                format!("C = rowcost({n})"),
+                &RunOptions::abort(),
+            )
+            .unwrap();
+            assert_values_bit_identical(vm.global("A").unwrap(), vm.global("C").unwrap(), "forced");
+            assert_eq!(vm.exec_counters().parallel_loop_iters, 4095);
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn inline_reduction_preserves_order_when_more_updates_follow() {
+        let mut deltas = ReductionDeltas::default();
+        let mut sc = BcExecScratch::default();
+        sc.regs.push(BcReg::Real(MataReal::ONE));
+        sc.local_birth.push(1);
+        let add = |x| ReductionDelta {
+            local: 0,
+            kind: ReductionDeltaKind::Binary(
+                OrderedReductionOp::Add,
+                ReductionDeltaVal::RealScalar(MataReal::new(x)),
+            ),
+        };
+        assert!(deltas.push(add(2.0)));
+        assert_eq!(deltas.rest.capacity(), 0);
+        deltas.commit_scalar(&mut sc);
+        assert!(matches!(sc.regs[0], BcReg::Real(r) if r == MataReal::new(3.0)));
+        assert!(deltas.push(add(1e25)));
+        assert!(deltas.push(add(-1e25)));
+        assert!(deltas.push(add(1.0)));
+        deltas.commit_scalar(&mut sc);
+        assert!(matches!(sc.regs[0], BcReg::Real(r) if r == MataReal::new(3.0)));
+        let mut vm = MataVm::new();
+        let mut value = MataValue::real(3.0);
+        for d in deltas.drain() {
+            value = apply_single_reduction_delta(&mut vm, value, d.kind).unwrap();
+        }
+        assert_eq!(value.as_real_scalar(), Some(MataReal::ONE));
+    }
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))]

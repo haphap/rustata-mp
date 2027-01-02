@@ -2445,6 +2445,26 @@ impl NumberLoop {
         }
     }
 
+    /// Do not compile a loop just to decide whether to run a parallel pilot.
+    /// Only reuse a working scalar translation. A failed translation backs off
+    /// and the ordinary scheduler can then try the loop again.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_simple_scalar_plan(&self) -> bool {
+        let Some(Some(plan)) = self.plan.get() else {
+            return false;
+        };
+        self.wait.load(Ordering::Relaxed) == 0
+            && self.failures.load(Ordering::Relaxed) == 0
+            && plan.code.len() <= 24
+            && plan.own.is_empty()
+            && plan.read.is_empty()
+            && plan.calls.len() <= 2
+            && plan
+                .calls
+                .iter()
+                .all(|c| !matches!(c.list, ListFunction::Other))
+    }
+
     /// Counts a pass. True if the translation is to run the next one.
     #[inline]
     pub(crate) fn is_due(&self) -> bool {

@@ -70,11 +70,34 @@ pub(super) fn follow<'a>(
 /// [`follow`] if no number is missing or gets too large. False if one does, or if a step is another
 /// one than those above: then `out` holds nothing.
 fn follow_finite<'a>(
-    mut links: impl Iterator<Item = Now<'a>>,
+    mut links: impl Iterator<Item = Now<'a>> + Clone,
     start: MataReal,
     stages: &mut Stages,
     out: &mut [MataReal],
 ) -> bool {
+    // For a plain running sum the inputs already form the entire list
+    // of addends. Avoid building and scanning two more arrays (1 and by).
+    // Keep every prefix in order and retry with scalar semantics on missing
+    // operands or overflow, even if a subsequent sum is back in range.
+    let mut candidate = links.clone();
+    if let Some(Now {
+        change: Change::First(Arithmetic::Add) | Change::Second(Arithmetic::Add),
+        by: Operand::Each(values),
+        mask: None,
+    }) = candidate.next()
+        && candidate.next().is_none()
+        && values.len() >= out.len()
+    {
+        let mut sum = start.to_stata_double();
+        let mut valid = true;
+        for (dst, term) in out.iter_mut().zip(values) {
+            let term = term.to_stata_double();
+            sum += term;
+            valid &= (term <= MAX_MATA_DOUBLE) & (sum.abs() <= MAX_MATA_DOUBLE);
+            *dst = finite(sum);
+        }
+        return valid;
+    }
     stages.make_room();
     let stages = &mut stages.0;
     let n = out.len();
@@ -289,5 +312,44 @@ impl Stage {
             };
         }
         true
+    }
+}
+
+#[test]
+fn running_add_keeps_each_prefix_and_retries_missing_or_overflow() {
+    for change in [
+        Change::First(Arithmetic::Add),
+        Change::Second(Arithmetic::Add),
+    ] {
+        for raw in [
+            [-0.0, 1e25, 1.0, -1e25, 1.0],
+            [MAX_MATA_DOUBLE, MAX_MATA_DOUBLE, -MAX_MATA_DOUBLE, 0.0, 2.0],
+            [
+                -MAX_MATA_DOUBLE,
+                MataReal::MISSING.to_stata_double(),
+                1.0,
+                2.0,
+                3.0,
+            ],
+        ] {
+            let terms = raw.map(MataReal::from_canonical_raw);
+            let mut out = [MataReal::ZERO; 5];
+            let mut x = MataReal::new(-0.0);
+            let mut stages = Stages::default();
+            let link = || Now {
+                change,
+                by: Operand::Each(&terms),
+                mask: None,
+            };
+            follow(std::iter::once_with(link), x, &mut stages, &mut out);
+            assert!(stages.0.is_empty());
+            for (term, actual) in terms.into_iter().zip(out) {
+                x = change.of(x, term);
+                assert_eq!(
+                    actual.to_stata_double().to_bits(),
+                    x.to_stata_double().to_bits()
+                );
+            }
+        }
     }
 }
