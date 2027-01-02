@@ -140,11 +140,11 @@ Rustata/MP accelerates regressions, matrix products and loops in Stata do-files 
 
 ### Commands
 
-**Loop (6,400 iterations)** · 330.76× vs. Stata/SE 17 · **1.19× vs. Rustata**
+**Loop (12,800 iterations)** · 975.16× vs. Stata/SE 17 · **2.69× vs. Rustata**
 
 <picture>
   <source media="(max-width: 680px)" srcset="docs/images/mp-performance-commands-mobile.svg">
-  <img src="docs/images/mp-performance-commands.svg" width="880" alt="Commands. The 6,400-iteration loop took 1,071.67 ms in Stata/SE 14.2, 1,027.00 ms in Stata/SE 17, 3.69 ms in upstream Rustata and 3.10 ms in Rustata/MP. Rustata used Default and Rustata/MP used Auto.">
+  <img src="docs/images/mp-performance-commands.svg" width="880" alt="Commands. The 12,800-iteration loop took 4,452.00 ms in Stata/SE 14.2, 4,271.00 ms in Stata/SE 17, 11.79 ms in upstream Rustata and 4.38 ms in Rustata/MP. Rustata used Default and Rustata/MP used Auto.">
 </picture>
 
 <details>
@@ -152,16 +152,20 @@ Rustata/MP accelerates regressions, matrix products and loops in Stata do-files 
 
 | Workload | Engine | 1 | 8 | 16 | 32 | Default / Auto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Loop · 400 | Rustata | 0.363 | 0.497 | 0.497 | 0.488 | 0.495 |
-|  | Rustata/MP | 0.366 | 0.380 | 0.384 | 0.383 | 0.381 |
-| Loop · 800 | Rustata | 0.993 | 1.27 | 1.26 | 1.27 | 1.26 |
-|  | Rustata/MP | 0.991 | 1.03 | 1.03 | 1.03 | 1.04 |
-| Loop · 1,600 | Rustata | 3.03 | 3.60 | 3.63 | 3.63 | 3.72 |
-|  | Rustata/MP | 3.06 | 0.767 | 0.559 | 0.527 | 0.507 |
-| Loop · 3,200 | Rustata | 10.35 | 2.29 | 1.59 | 1.40 | 1.38 |
-|  | Rustata/MP | 10.13 | 2.00 | 1.34 | 1.15 | 1.14 |
-| Loop · 6,400 | Rustata | 37.50 | 6.92 | 4.43 | 3.63 | 3.69 |
-|  | Rustata/MP | 36.92 | 6.22 | 3.85 | 3.13 | 3.10 |
+| Loop · 400 | Rustata | 0.373 | 0.503 | 0.501 | 0.507 | 0.505 |
+|  | Rustata/MP | 0.302 | 0.314 | 0.312 | 0.314 | 0.315 |
+| Loop · 800 | Rustata | 1.01 | 1.29 | 1.29 | 1.30 | 1.30 |
+|  | Rustata/MP | 0.694 | 0.717 | 0.714 | 0.718 | 0.715 |
+| Loop · 1,600 | Rustata | 3.17 | 3.72 | 3.74 | 3.74 | 3.72 |
+|  | Rustata/MP | 1.76 | 0.402 | 0.375 | 0.366 | 0.375 |
+| Loop · 3,200 | Rustata | 10.83 | 2.33 | 1.64 | 1.48 | 1.46 |
+|  | Rustata/MP | 5.05 | 0.971 | 0.792 | 0.679 | 0.723 |
+| Loop · 6,400 | Rustata | 39.02 | 6.96 | 4.52 | 3.86 | 3.85 |
+|  | Rustata/MP | 16.00 | 2.95 | 2.09 | 1.59 | 1.56 |
+| Loop · 9,600 | Rustata | 84.50 | 14.29 | 8.73 | 7.32 | 7.28 |
+|  | Rustata/MP | 33.03 | 5.27 | 3.66 | 2.89 | 2.91 |
+| Loop · 12,800 | Rustata | 147.30 | 23.54 | 14.35 | 11.63 | 11.79 |
+|  | Rustata/MP | 56.18 | 8.51 | 5.70 | 4.35 | 4.38 |
 | Sort twice | Rustata | 7.04 | 3.28 | 5.67 | 7.28 | 7.48 |
 |  | Rustata/MP | 7.38 | 3.41 | 4.88 | 7.55 | 7.30 |
 | Cross-product | Rustata | 0.846 | 0.877 | 0.852 | 0.875 | 0.951 |

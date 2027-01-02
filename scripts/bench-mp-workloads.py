@@ -30,8 +30,16 @@ real scalar mp_sum(real scalar n) {
 }
 end
 """
-# Outer iterations -> (warm-up calls, timed calls) for each engine.
-LOOP_BATCHES = {400: (5, 120), 800: (5, 52), 1600: (5, 16), 3200: (2, 5), 6400: (2, 3)}
+# Outer iterations -> (warm-up calls, timed calls) for the release builds.
+LOOP_BATCHES = {
+    400: (12, 240), 800: (12, 104), 1600: (12, 48), 3200: (8, 20),
+    6400: (8, 12), 9600: (6, 8), 12800: (6, 6),
+}
+# One large loop already takes seconds on SE. In the dedicated comparison,
+# warm up once and time at least about half a second per Stata batch.
+SE_LOOP_REPS = {400: 120, 800: 32, 1600: 8, 3200: 2, 6400: 1, 9600: 1, 12800: 1}
+LOOP_ROUNDS = 17
+SE_LOOP_ROUNDS = 5
 DATA = """clear all
 quietly set obs 262147
 quietly generate double id = _n
@@ -83,7 +91,7 @@ def workloads(square_sizes=None, *, for_stata=False):
 
 def stata_workloads(square_sizes=None):
     # Amortize Stata's millisecond timer resolution on short operations.
-    # Use identical batches for the Stata, fixed-thread and MP auto comparisons.
+    # The full workload comparison uses the same batches for each engine.
     repeat = {
         "tall": 12, "wide": 12, "long_dot": 12, "cross": 16, "predict": 128,
         "sort": 3,
@@ -113,13 +121,14 @@ def run_stata(binary, version, path):
     return struct.unpack("<dd", output.read_bytes())
 
 
-def run(binary, threads, case, stata_version=None, *, upstream_auto=False):
+def run(binary, threads, case, stata_version=None, *, upstream_auto=False, warmups=None):
     name, setup, op, reps, capture = case
     # A two-predictor fit can take less than a millisecond. Warm the worker
     # pool before comparing steady-state times across fresh processes.
-    warmups = 64 if name == "ols" else 1
-    if name.startswith("loop"):
-        warmups = LOOP_BATCHES[int(name.removeprefix("loop"))][0]
+    if warmups is None:
+        warmups = 64 if name == "ols" else 1
+        if name.startswith("loop"):
+            warmups = LOOP_BATCHES[int(name.removeprefix("loop"))][0]
     source = (
         setup + op * warmups + "timer clear 1\ntimer on 1\n" + op * reps + "timer off 1\n"
         + capture + 'mata: st_numscalar("seconds",timer_value(1)[1])\n'
@@ -188,7 +197,7 @@ def main():
     subset = parser.add_mutually_exclusive_group()
     subset.add_argument(
         "--loops-only", action="store_true",
-        help="benchmark just the five Mata loops, including Default and Auto",
+        help="benchmark the seven Mata loops, including Default and Auto",
     )
     subset.add_argument(
         "--square-sizes", type=int, nargs="+", metavar="N",
@@ -196,7 +205,8 @@ def main():
     )
     parser.add_argument(
         "--rounds", type=int,
-        help="override rounds per workload (default 15, 11 for loops, 24 for OLS, 5 for 4096 × 4096)",
+        help="override rounds for all engines (default 15, 17 for loops, 5 for SE with "
+             "--loops-only, 24 for OLS, 5 for 4096 × 4096)",
     )
     parser.add_argument("--pin", action="store_true", help="use the first N allowed CPUs on Linux")
     args = parser.parse_args()
@@ -248,7 +258,9 @@ def main():
     for case in cases:
         if args.loops_only and not case[0].startswith("loop"):
             continue
-        default = 11 if case[0].startswith("loop") else {"square4096": 5, "ols": 24}.get(case[0], 15)
+        default = {"square4096": 5, "ols": 24}.get(case[0], 15)
+        if case[0].startswith("loop"):
+            default = LOOP_ROUNDS
         count = args.rounds or default
         pairs.extend((case, n, count) for n in limits)
     rounds = max(count for _, _, count in pairs)
@@ -267,7 +279,15 @@ def main():
             for label, binary, version in builds:
                 if version and n != 1:
                     continue
-                if full_grid and n is None:
+                reps = case[3]
+                if version and args.loops_only:
+                    if rd > (args.rounds or SE_LOOP_ROUNDS):
+                        continue
+                    name, setup, op, _, capture = case
+                    reps = SE_LOOP_REPS[int(name.removeprefix("loop"))]
+                    batch = (name, setup, op, reps, capture)
+                    ms, check, actual = run(binary, n, batch, version, warmups=1)
+                elif full_grid and n is None:
                     ms, check, actual = run(binary, n, case, upstream_auto=label == "Rustata")
                     label += " default" if label == "Rustata" else " auto"
                 else:
@@ -280,7 +300,7 @@ def main():
                     matches = math.isclose(check, reference, rel_tol=1e-12, abs_tol=1e-12)
                 if not matches:
                     raise ValueError(f"{case[0]}: {check} differs from {reference}")
-                writer.writerow([rd, case[0], actual, label, case[3], f"{ms:.9f}", check])
+                writer.writerow([rd, case[0], actual, label, reps, f"{ms:.9f}", check])
                 if full_grid:
                     sys.stdout.flush()
         sys.stdout.flush()

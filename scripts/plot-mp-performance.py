@@ -21,7 +21,7 @@ PRODUCTS = {
     "long_dot": "128 × 128 · k=8,192",
 }
 COMMANDS = {
-    **{f"loop{n}": f"Loop · {n:,}" for n in (400, 800, 1600, 3200, 6400)},
+    **{f"loop{n}": f"Loop · {n:,}" for n in (400, 800, 1600, 3200, 6400, 9600, 12800)},
     "sort": "Sort twice",
     "cross": "Cross-product", "predict": "Prediction", "ols": "OLS · 2 predictors",
 }
