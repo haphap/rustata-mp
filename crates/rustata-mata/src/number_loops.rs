@@ -2693,6 +2693,23 @@ st_matrix("z", z)
         (end.map_or_else(|e| e.stata_rc(), |_| 0), held, has_run)
     }
 
+    #[test]
+    fn ordered_roots_match_one_pass_at_a_time() {
+        for body in [
+            "z=0; n=641; for (i=1; i<=n; i++) z=z+sqrt(n*i)",
+            "z=1e17; n=640; for (i=1; i<=n; i++) z=sqrt(i*n)+z",
+            "z=-1e18; n=519; for (i=1; i<n; i++) z=z+sqrt(i)",
+            "n=525; for (i=1; i<=n; i++) z=z+sqrt(-1*i)",
+            "n=529; for (i=1; i<=n; i++) z=z+sqrt(1e307*i)",
+            "n=523; for (i=1; i<=n; i++) z=z+sqrt(.b*i)",
+        ] {
+            let (rc, expected, _) = end_of(MataEngineMode::Ast, body);
+            let (got, actual, _) = end_of(MataEngineMode::Bytecode, body);
+            assert_eq!(rc, 0, "{body}");
+            assert_eq!((got, actual), (rc, expected), "{body}");
+        }
+    }
+
     /// Statements, return code, and whether there must be a translated loop.
     #[test]
     fn a_loop_does_what_its_statements_mean() {

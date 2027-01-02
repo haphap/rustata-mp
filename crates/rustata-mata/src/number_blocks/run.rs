@@ -56,6 +56,11 @@ impl Blocks {
         memory: &mut Memory,
         stop: &mut Stop,
     ) -> BlockEnd {
+        if let Some(roots) = self.roots
+            && let Some(end) = roots.run(most.min(BLOCK), numbers, around, stop)
+        {
+            return end;
+        }
         memory.make_room(self);
         memory.writes.clear();
         memory.called.clear();

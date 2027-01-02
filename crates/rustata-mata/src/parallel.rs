@@ -6277,6 +6277,7 @@ enum RoSnapshot {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
 struct IterOutput {
     disjoint_writes: Vec<DisjointWrite>,
     reduction_deltas: ReductionDeltas,
@@ -6295,8 +6296,21 @@ enum WorkerErr {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+type ScalarDelta = (u16, OrderedReductionOp, MataReal);
+
+#[cfg(not(target_arch = "wasm32"))]
+enum Pending<'a> {
+    Scalar(&'a ScalarDelta),
+    Full(&'a mut IterOutput),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct WorkerBatchResult {
+    // Reuse outside the pool only within the same invocation. A failed
+    // batch never lends its speculative VM to a retry.
+    workspace: Option<Box<(MataVm, BcExecScratch)>>,
+    scalars: Vec<(usize, ScalarDelta)>,
     outputs: Vec<(usize, IterOutput)>,
     earliest_err: Option<(usize, WorkerErr)>,
     exec_ns: u128,
@@ -7284,6 +7298,70 @@ enum MidProbeOutcome {
     StaySerial,
 }
 
+/// When later passes cost more, give workers longer runs at the start
+/// and smaller ones at the tail. Tickets are claimed dynamically. Map
+/// contiguous ticket boundaries, not execution order, to loop indices.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct LoopTiles {
+    len: usize,
+    width: usize,
+    growing: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LoopTiles {
+    fn new(len: usize, workers: usize, growing: bool) -> Self {
+        let width = (len / (workers * 8)).clamp(1, 64);
+        Self {
+            len,
+            width,
+            growing: growing && width >= 2,
+        }
+    }
+
+    fn boundary(self, ticket: usize) -> usize {
+        let x = ticket * self.width;
+        if !self.growing || x >= self.len {
+            return x.min(self.len);
+        }
+        // Piecewise-linear approximation to the inverse of cumulative
+        // work. With a linear cost ramp the last quarter is most expensive.
+        let eighth = self.len / 8;
+        if x <= eighth {
+            2 * x
+        } else if x <= self.len - 2 * eighth {
+            x + eighth
+        } else {
+            self.len - (self.len - x).div_ceil(2)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn single_real_reduction(metas: &[ReductionAccMeta]) -> bool {
+    matches!(
+        metas,
+        [ReductionAccMeta {
+            kind: ReductionAccKind::Real,
+            rows: 1,
+            cols: 1,
+            ..
+        }]
+    )
+}
+
+/// Budget roughly 256 compact deltas per worker, rounding up for a
+/// power-of-two capacity. The byte limit and actual captures still win.
+#[cfg(not(target_arch = "wasm32"))]
+fn scalar_batch_limit(workers: usize) -> usize {
+    workers
+        .clamp(1, 64)
+        .next_power_of_two()
+        .saturating_mul(256)
+        .max(4096)
+}
+
 /// A probe at 3/4 of the remaining range gives the cost of a late iteration.
 /// For linear growth the mean is at 1/2, two thirds of the way from the
 /// pilot to the probe. Cap a noisy pilot at the confirmed probe time.
@@ -7662,6 +7740,12 @@ pub(crate) fn try_exec_parallel_for(
     let mut traced_latch_dims = false;
 
     let mut grew_at_probe = false;
+    let compact = host.mp_threads() > 1
+        && schedule.is_empty()
+        && plan.reductions.len() == 1
+        && plan.disjoint_outputs.is_empty()
+        && plan.live_out_privates.is_empty()
+        && !vm.collect_counters();
     let mut cached_snaps: Option<ParallelExecSnapshots> = None;
 
     // 4. Adaptive serial pilot + syntax-agnostic 75% growing-cost dry-run probe:
@@ -7793,10 +7877,21 @@ pub(crate) fn try_exec_parallel_for(
                 if let Some(snaps) = build_parallel_exec_snapshots(vm, &sc.regs, plan) {
                     let mp_threads = host.mp_threads().min(threads);
                     // Upstream only takes a second sample above twice the floor.
+                    // Compact scalar results cost little to commit. A faster
+                    // translated inner loop can now fall below the old sample
+                    // floor even when the remaining total easily pays for the pool.
+                    let compact_floor = if compact
+                        && remaining >= 1024
+                        && single_real_reduction(&snaps.reduction_metas)
+                    {
+                        MIN_PARALLEL_ITER_DISJOINT_NS
+                    } else {
+                        min_iter_ns
+                    };
                     let probe_floor = if mp_threads <= 1 {
                         min_iter_ns.saturating_mul(2)
                     } else {
-                        min_iter_ns
+                        compact_floor
                     };
                     match probe_mid_iter_cost(
                         vm,
@@ -7821,7 +7916,18 @@ pub(crate) fn try_exec_parallel_for(
                                 probe_ns,
                                 remaining,
                                 min_iter_ns,
-                            ) {
+                            )
+                            .or_else(|| {
+                                (compact_floor < min_iter_ns
+                                    && growing_loop_worth_dispatching(
+                                        pilot_ns_per_iter,
+                                        probe_ns,
+                                        remaining,
+                                        compact_floor,
+                                        loop_min_total_ns(mp_threads, remaining),
+                                    ))
+                                .then_some(mp_threads)
+                            }) {
                                 threads = workers;
                                 probe_passed = true;
                                 grew_at_probe = true;
@@ -7866,6 +7972,11 @@ pub(crate) fn try_exec_parallel_for(
         est_capture_per_iter,
     } = snaps;
 
+    let scalar_batch = compact && single_real_reduction(&reduction_metas);
+    if scalar_batch {
+        max_batch_iters = scalar_batch_limit(threads);
+    }
+
     // Proactively cap initial `max_batch_iters` against the 16 MiB capture budget using known
     // output row/col sizes and post-pilot reduction matrix sizes (targets 75% = 12 MiB so wide
     // dense/triangular fills never waste work or fall back to serial at 8T/16T!).
@@ -7876,12 +7987,15 @@ pub(crate) fn try_exec_parallel_for(
     }
     let rng_or_hard_max_batch = if !schedule.is_empty() {
         (MAX_PREDRAW_FLOATS_PER_BATCH / schedule.total_per_iter()).min(MAX_ITERS_PER_BATCH)
+    } else if scalar_batch {
+        scalar_batch_limit(threads)
     } else if !plan.reductions.is_empty() || !plan.live_out_privates.is_empty() {
         4096.min(MAX_ITERS_PER_BATCH)
     } else {
         MAX_ITERS_PER_BATCH
     };
 
+    let mut worker_slots: Vec<Mutex<WorkerBatchResult>> = Vec::new();
     let cancel_poll = host.cancel_poll();
     let mut batches_run: usize = 0;
     let mut checked_batch_timing = false;
@@ -7948,9 +8062,11 @@ pub(crate) fn try_exec_parallel_for(
         let earliest_err = AtomicUsize::new(batch_len);
         let batch_unvalidated_red = AtomicUsize::new(batch_len);
         let capture_bytes = AtomicUsize::new(0);
-        let tile = (batch_len / (n_workers * 8)).clamp(1, 64);
-        let mut worker_slots: Vec<Mutex<WorkerBatchResult>> = Vec::new();
-        if !try_reserve_fallible(&mut worker_slots, n_workers) {
+        let tiles = LoopTiles::new(batch_len, n_workers, grew_at_probe && scalar_batch);
+        if worker_slots.len() != n_workers {
+            worker_slots.clear();
+        }
+        if worker_slots.is_empty() && !try_reserve_fallible(&mut worker_slots, n_workers) {
             reconcile_rng_after_commit(host, saved_rng_state, 0, &schedule)?;
             break;
         }
@@ -7974,13 +8090,27 @@ pub(crate) fn try_exec_parallel_for(
         // cleanly before unwinding propagates.
         let pool_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             host.try_run_in_pool(n_workers, &|wid| {
-                let mut w_vm = vm_ref.spawn_parallel_worker(per_worker_scratch, num_locals);
-                let mut w_sc = BcExecScratch::default();
+                let (workspace, mut scalars) = if batches_run > 0 && scalar_batch {
+                    let mut slot = worker_slots[wid]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (slot.workspace.take(), std::mem::take(&mut slot.scalars))
+                } else {
+                    (None, Vec::new())
+                };
+                let (mut w_vm, mut w_sc) = match workspace {
+                    Some(pair) => *pair,
+                    None => (
+                        vm_ref.spawn_parallel_worker(per_worker_scratch, num_locals),
+                        BcExecScratch::default(),
+                    ),
+                };
                 let mut local_outputs: Vec<(usize, IterOutput)> = Vec::new();
                 let mut local_err: Option<(usize, WorkerErr)> = None;
                 let mut worker_exec_ns: u128 = 0;
-                if !try_reserve_fallible(&mut w_sc.regs, num_regs)
-                    || !try_reserve_fallible(&mut w_sc.local_birth, num_locals)
+                if (w_sc.regs.is_empty() && !try_reserve_fallible(&mut w_sc.regs, num_regs))
+                    || (w_sc.local_birth.is_empty()
+                        && !try_reserve_fallible(&mut w_sc.local_birth, num_locals))
                 {
                     earliest_err.fetch_min(0, Ordering::AcqRel);
                     local_err = Some((0, WorkerErr::SpeculativeFallback));
@@ -7993,11 +8123,12 @@ pub(crate) fn try_exec_parallel_for(
 
                     loop {
                         let err_bound = earliest_err.load(Ordering::Acquire);
-                        let t_start = next_iter.fetch_add(tile, Ordering::Relaxed);
+                        let ticket = next_iter.fetch_add(1, Ordering::Relaxed);
+                        let t_start = tiles.boundary(ticket);
                         if t_start >= batch_len || t_start >= err_bound {
                             break;
                         }
-                        let t_end = (t_start + tile).min(batch_len);
+                        let t_end = tiles.boundary(ticket + 1);
                         let mut aborted = false;
 
                         for local_i in t_start..t_end {
@@ -8071,6 +8202,32 @@ pub(crate) fn try_exec_parallel_for(
                                         aborted = true;
                                         break;
                                     }
+                                    // Keep only the incoming scalar. Trace events, counters
+                                    // and widened or multiple writes use the general path.
+                                    if scalar_batch
+                                        && traces.is_empty()
+                                        && w_host.sorted_rows == 0
+                                        && cap.disjoint_writes.is_empty()
+                                        && live_outs.is_empty()
+                                        && cap.reduction_deltas.rest.is_empty()
+                                        && let Some(delta) = cap.reduction_deltas.first
+                                    {
+                                        let bytes = std::mem::size_of::<(usize, ScalarDelta)>();
+                                        if capture_bytes
+                                            .fetch_add(bytes, Ordering::Relaxed)
+                                            .saturating_add(bytes)
+                                            > MAX_CAPTURE_BYTES_PER_BATCH
+                                            || !try_reserve_fallible(&mut scalars, 1)
+                                        {
+                                            earliest_err.fetch_min(local_i, Ordering::AcqRel);
+                                            local_err =
+                                                Some((local_i, WorkerErr::CaptureBudgetExceeded));
+                                            aborted = true;
+                                            break;
+                                        }
+                                        scalars.push((local_i, delta));
+                                        continue;
+                                    }
                                     // Live-out storage & payload bytes were already charged inside
                                     // `exec_bc_parallel_iter`; charge remaining `IterOutput` &
                                     // trace wrapper overhead here.
@@ -8134,6 +8291,10 @@ pub(crate) fn try_exec_parallel_for(
                     let mut guard = slot
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if scalar_batch && remaining > batch_len && local_err.is_none() {
+                        guard.workspace = Some(Box::new((w_vm, w_sc)));
+                    }
+                    guard.scalars = scalars;
                     guard.outputs = local_outputs;
                     guard.earliest_err = local_err;
                     guard.exec_ns = worker_exec_ns;
@@ -8162,7 +8323,7 @@ pub(crate) fn try_exec_parallel_for(
         let mut earliest_err_kind: Option<WorkerErr> = None;
         // Index the worker buffers in iteration order without copying a full
         // IterOutput twice per trip. The pool is joined and each slot is unique.
-        let mut ordered: Vec<Option<&mut IterOutput>> = Vec::new();
+        let mut ordered: Vec<Option<Pending<'_>>> = Vec::new();
         if !try_reserve_fallible(&mut ordered, err_idx) {
             drop(worker_slots);
             reconcile_rng_after_commit(host, saved_rng_state, 0, &schedule)?;
@@ -8177,7 +8338,13 @@ pub(crate) fn try_exec_parallel_for(
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             total_worker_ns = total_worker_ns.saturating_add(res.exec_ns);
-            total_completed_in_batch = total_completed_in_batch.saturating_add(res.outputs.len());
+            total_completed_in_batch =
+                total_completed_in_batch.saturating_add(res.outputs.len() + res.scalars.len());
+            for (idx, delta) in &res.scalars {
+                if *idx < err_idx {
+                    ordered[*idx] = Some(Pending::Scalar(delta));
+                }
+            }
             if let Some((ei, err)) = res.earliest_err.take()
                 && ei == err_idx
             {
@@ -8185,7 +8352,7 @@ pub(crate) fn try_exec_parallel_for(
             }
             for (idx, out) in &mut res.outputs {
                 if *idx < err_idx {
-                    ordered[*idx] = Some(out);
+                    ordered[*idx] = Some(Pending::Full(out));
                 }
             }
         }
@@ -8202,7 +8369,7 @@ pub(crate) fn try_exec_parallel_for(
             for d in &plan.disjoint_outputs {
                 let any_write = ordered[..commit_limit].iter().any(|o| {
                     o.as_ref()
-                        .is_some_and(|io| io.disjoint_writes.iter().any(|w| w.local == d.local))
+                        .is_some_and(|io| matches!(io, Pending::Full(out) if out.disjoint_writes.iter().any(|w| w.local == d.local)))
                 });
                 if any_write && ensure_disjoint_unique(vm, &mut sc.regs, d.local).is_err() {
                     cow_ok = false;
@@ -8217,7 +8384,27 @@ pub(crate) fn try_exec_parallel_for(
                     merge_cancelled = true;
                     break;
                 }
-                let out = item.take().expect("contiguous prefix");
+                let mut expanded;
+                let out = match item.take().expect("contiguous prefix") {
+                    Pending::Full(out) => out,
+                    Pending::Scalar(&delta) => {
+                        let (local, op, rhs) = delta;
+                        if traced_header_dims
+                            && traced_latch_dims
+                            && sc.local_birth[local as usize] != 0
+                            && let BcReg::Real(lhs) = &mut sc.regs[local as usize]
+                            && let Some(value) = scalar_binary_real(op.to_binary_op(), *lhs, rhs)
+                        {
+                            *lhs = value;
+                            committed += 1;
+                            continue;
+                        }
+                        // A prior pass may have changed the accumulator's type.
+                        expanded = IterOutput::default();
+                        expanded.reduction_deltas.first = Some(delta);
+                        &mut expanded
+                    }
+                };
 
                 // Atomic step 0: pre-prepare & detach any live-out struct shells BEFORE mutating
                 // parent registers (if `prepare_struct_copy` hits OOM or a live-out is a scalar
@@ -8359,7 +8546,17 @@ pub(crate) fn try_exec_parallel_for(
         }
         // Release batch capture buffers immediately before continuing or reconciling.
         drop(ordered);
-        drop(worker_slots);
+        if scalar_batch && committed == batch_len && done + committed < total_trips {
+            for slot in &mut worker_slots {
+                let res = slot
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                res.outputs = Vec::new();
+                res.scalars.clear();
+            }
+        } else {
+            worker_slots.clear();
+        }
         drop(pre_drawn);
 
         // Infallibly write pre-prepared live-out privates for the last committed iteration.
@@ -8588,6 +8785,73 @@ real scalar rowcost(real scalar n) {
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
+    fn compact_reductions_reuse_workers_without_reordering_or_leaking_state() {
+        let source = r#"
+real scalar total(real scalar n, real scalar seed) {
+    real scalar i, s
+    s=seed
+    for (i=1; i<=n; i++) s=s+sqrt(i*n)
+    return(s)
+}
+a=total(9017,1e19)
+b=total(8201,-3.5)
+"#;
+        let run = |n| {
+            let mut host = ParallelMockHost::new(17, n);
+            let mut vm = MataVm::new();
+            vm.set_collect_counters(false);
+            vm.set_parallel_force_dispatch(true);
+            let options = RunOptions {
+                source_sha256: Some("compact-loop-test".to_string()),
+                ..RunOptions::abort()
+            };
+            vm.run(&mut host, source, &options).unwrap();
+            (vm, host)
+        };
+        let (one, serial) = run(1);
+        let (many, threaded) = run(4);
+        assert_eq!(threaded.batches.load(Ordering::Relaxed), 6);
+        assert_eq!(
+            threaded
+                .traces
+                .iter()
+                .filter(|(name, _)| name == "sqrt")
+                .count(),
+            1
+        );
+        assert_eq!(serial.traces, threaded.traces);
+        for name in ["a", "b"] {
+            assert_values_bit_identical(
+                one.global(name).unwrap(),
+                many.global(name).unwrap(),
+                name,
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn adaptive_tiles_cover_every_trip_once() {
+        for len in [1, 15, 129, 511, 512, 513, 1599, 3200, 6403, 8193, 16384] {
+            for workers in [1, 2, 5, 8, 16, 32, 64] {
+                let tiles = LoopTiles::new(len, workers, true);
+                let mut at = 0;
+                for ticket in 0..len.div_ceil(tiles.width) {
+                    assert_eq!(tiles.boundary(ticket), at);
+                    let end = tiles.boundary(ticket + 1);
+                    assert!(end > at && end <= len);
+                    at = end;
+                }
+                assert_eq!(at, len);
+            }
+        }
+        assert_eq!(scalar_batch_limit(8), 4096);
+        assert_eq!(scalar_batch_limit(32), 8192);
+        assert_eq!(scalar_batch_limit(127), MAX_ITERS_PER_BATCH);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn growing_loop_estimates_the_midpoint_and_respects_both_cost_limits() {
         // Linear cost 1 -> 5 microseconds. At 75% it costs 4 and the mean is 3.
         let run = growing_loop_worth_dispatching;
@@ -8625,6 +8889,7 @@ real scalar rowcost(real scalar n) {
         panic_in_pool: bool,
         cancel_after_pool_join: bool,
         cancel_after_polls: Option<usize>,
+        batches: AtomicUsize,
         poll_hits: Arc<AtomicUsize>,
         cancelled: Arc<AtomicBool>,
         traces: Vec<(String, String)>,
@@ -8640,6 +8905,7 @@ real scalar rowcost(real scalar n) {
                 panic_in_pool: false,
                 cancel_after_pool_join: false,
                 cancel_after_polls: None,
+                batches: AtomicUsize::new(0),
                 poll_hits: Arc::new(AtomicUsize::new(0)),
                 cancelled: Arc::new(AtomicBool::new(false)),
                 traces: Vec::new(),
@@ -8890,6 +9156,7 @@ real scalar rowcost(real scalar n) {
             if threads <= 1 {
                 return false;
             }
+            self.batches.fetch_add(1, Ordering::Relaxed);
             std::thread::scope(|s| {
                 for wid in 1..threads {
                     s.spawn(move || worker(wid));

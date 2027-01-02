@@ -22,6 +22,7 @@ mod lanes;
 mod lists;
 mod numbers;
 mod pass;
+mod roots;
 mod run;
 mod running;
 mod writer;
@@ -243,6 +244,7 @@ struct End {
 /// The passes of a loop.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Blocks {
+    roots: Option<roots::RootSum>,
     ops: Vec<Op>,
     links: Vec<Link>,
     meetings: Vec<Meeting>,
@@ -295,6 +297,7 @@ impl Blocks {
             match Writer::write(&pass, sizes) {
                 Ok(mut blocks) => {
                     blocks.functions = calls.iter().map(|call| call.list).collect();
+                    blocks.roots = roots::RootSum::recognize(&blocks);
                     blocks.share_lanes();
                     return Some(blocks);
                 }
